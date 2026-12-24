@@ -8,8 +8,8 @@
 
 use super::super::ssh::{
     RemoteSourceAuthorityLock, acquire_remote_source_authority_lock,
-    canonical_source_authority_root, run_offload_preflight_script, source_namespace_control_script,
-    validate_source_authority_intent,
+    canonical_source_authority_root, lost_before_upload, run_offload_preflight_script,
+    source_namespace_control_script, validate_source_authority_intent,
 };
 use super::{PathTopologyPolicy, SyncClosurePlanEntry, WorkerConfig};
 use anyhow::Context as _;
@@ -167,7 +167,7 @@ pub(super) async fn acquire_source_authority_with_retry(
             Err(error) if retryable_source_admission_error(&error) => {
                 return Err(overlapping_owner_outlived_wait(error, worker));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(lost_before_upload(error, &worker.id)),
         }
     }
 }
@@ -323,7 +323,8 @@ pub(super) async fn initialize_worker_namespace(
         &script,
         rch_common::timing::scale_duration(Duration::from_secs(50)),
     )
-    .await?;
+    .await
+    .map_err(|error| lost_before_upload(error, &worker.id))?;
     if output.status.success() && output.stdout.as_slice() == b"RCH_TOPOLOGY_OK\n" {
         return Ok(output
             .stderr
@@ -1147,6 +1148,213 @@ mod tests {
             assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
             assert!(format!("{error:#}").contains("RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED"));
         }
+    }
+
+    /// bd-bwf18: a build ended because the worker's ssh server dropped its
+    /// connection, although it had not even reached the upload.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_step_before_the_upload_survives_a_dropped_login() {
+        use super::super::super::ssh;
+        use crate::hook::PlacementRefusal;
+        use crate::transfer::{ConnectionLostBeforeUpload, SshNeverLoggedIn};
+        use rch_common::OutputVisibility;
+
+        let _guard = rch_common::test_guard!();
+        const DIR_ENV: &str = "RCH_DROPPED_LOGIN_TEST_DIR";
+        const RESET: &str = "kex_exchange_identification: read: Connection reset by peer\r\n\
+                             Connection reset by 192.0.2.1 port 22\r\n";
+
+        // The child test finds the stand-in ssh first in its own PATH.
+        if let Some(dir) = std::env::var_os(DIR_ENV) {
+            let dir = PathBuf::from(dir);
+            // The stand-in drops this many logins to `host`, then answers 73.
+            let worker = |host: &str, drops: u32, message: &str| {
+                std::fs::create_dir(dir.join(host)).unwrap();
+                std::fs::write(dir.join(host).join("drops"), drops.to_string()).unwrap();
+                std::fs::write(dir.join(host).join("message"), message).unwrap();
+                WorkerConfig {
+                    id: WorkerId::new(host),
+                    host: host.into(),
+                    user: "login-test".into(),
+                    ..WorkerConfig::default()
+                }
+            };
+            let calls = |worker: &WorkerConfig| {
+                std::fs::read_to_string(dir.join(&worker.host).join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count()
+            };
+            let limit = Duration::from_secs(60);
+            let policy = PathTopologyPolicy::new(dir.join("projects"), dir.join("alias"));
+            let roots = [dir.join("projects/a").display().to_string()];
+            let pair = roots[0].as_str();
+            let current = ssh::SourceAuthorityNamespace::Current;
+
+            let recovered = worker("recovered", 1, RESET);
+            let output = run_offload_preflight_script(&recovered, "true\n", limit)
+                .await
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73));
+            assert_eq!(calls(&recovered), 2);
+
+            let recovered = worker("recovered-lock", 1, RESET);
+            let error = ssh::acquire_clean_overlay_source_pair(&recovered, pair, "abc", limit)
+                .await
+                .err()
+                .expect("the stand-in grants no lock");
+            assert!(error.to_string().contains("after login"), "{error:#}");
+            assert!(!error.is::<SshNeverLoggedIn>(), "{error:#}");
+            assert_eq!(calls(&recovered), 2);
+
+            for (host, message, tries) in [
+                ("dropped", RESET, 3),
+                (
+                    "down",
+                    "ssh: connect to host 192.0.2.1 port 22: Connection refused\r\n",
+                    1,
+                ),
+                // This session did log in, so its command may have run.
+                (
+                    "closed",
+                    "Connection to 192.0.2.1 closed by remote host.\r\n",
+                    1,
+                ),
+            ] {
+                let never_logged_in = host != "closed";
+                let step = |name: &str| worker(&format!("{host}-{name}"), 9, message);
+                let reporter = crate::hook::HookReporter::new(OutputVisibility::None);
+                let workers = [
+                    step("namespace"),
+                    step("topology"),
+                    step("pair"),
+                    step("sources"),
+                    step("old-pair"),
+                    step("old-sources"),
+                ];
+                let [
+                    namespace,
+                    topology,
+                    new_pair,
+                    sources,
+                    old_pair,
+                    old_sources,
+                ] = &workers;
+                let paths = roots.each_ref().map(PathBuf::from);
+                let errors = tokio::join!(
+                    async {
+                        initialize_worker_namespace(namespace, &policy, "abc", &paths)
+                            .await
+                            .err()
+                    },
+                    async {
+                        ssh::ensure_worker_projects_topology(
+                            topology, &reporter, &policy, &paths, None, false,
+                        )
+                        .await
+                        .err()
+                    },
+                    async {
+                        ssh::acquire_clean_overlay_source_pair(new_pair, pair, "abc", limit)
+                            .await
+                            .err()
+                    },
+                    async {
+                        acquire_source_authority_with_retry(sources, &roots, None, "abc", limit)
+                            .await
+                            .err()
+                    },
+                    async {
+                        ssh::recover_clean_overlay_source_pair(old_pair, pair, "abc", current)
+                            .await
+                            .err()
+                    },
+                    async {
+                        ssh::recover_remote_source_authority_lock(
+                            old_sources,
+                            &roots,
+                            None,
+                            "abc",
+                            current,
+                        )
+                        .await
+                        .err()
+                    },
+                );
+                let errors: [_; 6] = errors.into();
+                for (worker, error) in workers.iter().zip(errors) {
+                    let id = &worker.id;
+                    let error = error.unwrap_or_else(|| panic!("{id}: the step cannot pass"));
+                    // Reattaching to a build that may have run proves nothing.
+                    let before_upload = !id.as_str().contains("-old-");
+                    assert_eq!(calls(worker), tries, "{id}: {error:#}");
+                    assert_eq!(error.is::<SshNeverLoggedIn>(), never_logged_in, "{id}");
+                    assert_eq!(
+                        error.is::<ConnectionLostBeforeUpload>(),
+                        never_logged_in && before_upload,
+                        "{id}: {error:#}"
+                    );
+                    assert_eq!(
+                        PlacementRefusal::from_error(&error, true).is_some(),
+                        never_logged_in && before_upload,
+                        "{id}: {error:#}"
+                    );
+                    assert!(format!("{error:#}").contains(message.trim()), "{error:#}");
+                }
+            }
+            std::fs::write(dir.join("finished"), "ok").unwrap();
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let stand_in = bin.join("ssh");
+        std::fs::write(
+            &stand_in,
+            r#"#!/bin/sh
+for arg; do
+    case "$arg" in login-test@*) host=${arg#login-test@} ;; esac
+done
+cd "$RCH_DROPPED_LOGIN_TEST_DIR/$host" || exit 90
+echo call >> calls
+if [ "$(wc -l < calls)" -le "$(cat drops)" ]; then
+    cat message >&2
+    exit 255
+fi
+echo "refused after login" >&2
+exit 73
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(bin).chain(std::env::split_paths(&old_path));
+        let name = concat!(
+            module_path!(),
+            "::a_step_before_the_upload_survives_a_dropped_login"
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                .env(DIR_ENV, dir.path())
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .env("RCH_MOCK_SSH", "0")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the child test timed out")
+        .expect("start the child test");
+        assert!(
+            output.status.success() && dir.path().join("finished").is_file(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

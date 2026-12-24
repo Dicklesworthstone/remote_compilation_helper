@@ -1563,12 +1563,6 @@ fn admitted_execution_disk_budget(
     Ok(budget)
 }
 
-/// This refusal precedes source preparation and any content receipt. Receipt
-/// mode may safely request cold admission here without emitting two proofs.
-#[derive(Debug, thiserror::Error)]
-#[error("source preparation requires a cold disk reservation")]
-pub(super) struct ColdDiskPreparationRequired;
-
 fn require_guarded_warm_source_mode(
     worker_id: &WorkerId,
     budget: Option<rch_common::BuildDiskBudget>,
@@ -1599,7 +1593,7 @@ fn require_guarded_warm_source_mode(
                 .to_owned(),
             exit_code: None,
         })
-        .context(ColdDiskPreparationRequired),
+        .context("source preparation requires a cold disk reservation"),
     )
 }
 
@@ -7503,7 +7497,6 @@ mod tests {
         super::require_guarded_warm_source_mode(&worker, Some(warm), true).unwrap();
         let error =
             super::require_guarded_warm_source_mode(&worker, Some(warm), false).unwrap_err();
-        assert!(error.is::<super::ColdDiskPreparationRequired>());
         let refusal = error
             .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
             .unwrap();

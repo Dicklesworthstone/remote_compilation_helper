@@ -299,11 +299,20 @@ impl DiskCapacityObservation {
     /// then still refuses the launch, after the upload.
     pub(crate) fn ledger_cpu(&self, worker_id: &str) -> Option<LedgerCpu> {
         let cpu = self.cpu.filter(|_| self.is_current(worker_id))?;
-        let others = cpu.reserved_slots.saturating_sub(self.own_slots.into());
         Some(LedgerCpu {
             capacity: cpu.capacity_slots,
-            others: u32::try_from(others).unwrap_or(u32::MAX),
+            others: self.last_slots_elsewhere()?,
         })
+    }
+
+    /// Slots that other dispatchers' builds held when this report was taken,
+    /// even if it is outdated by now. `None` if the worker does not count them.
+    pub(crate) fn last_slots_elsewhere(&self) -> Option<u32> {
+        let others = self
+            .cpu?
+            .reserved_slots
+            .saturating_sub(self.own_slots.into());
+        Some(u32::try_from(others).unwrap_or(u32::MAX))
     }
 
     /// The admission view of this sample while its worker holds space for

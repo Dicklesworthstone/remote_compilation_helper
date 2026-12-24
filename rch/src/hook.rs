@@ -20,7 +20,9 @@ use anyhow::Context;
 #[cfg(test)]
 use rch_common::HookInput;
 use rch_common::errors::catalog::ErrorCode;
-pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
+pub(crate) use rch_common::hook_decision::{
+    ConfigLocalPolicy, command_local_policy, config_local_policy,
+};
 use rch_common::hook_decision::{HOOK_INPUT_LIMIT, env_flag_enabled, inline_remote_program};
 #[cfg(test)]
 use rch_common::hook_decision::{
@@ -2232,10 +2234,11 @@ struct PrelaunchDiskRefusal {
 }
 
 /// The worker refused this project's source before granting it, was too slow to
-/// prepare for it, had its CPU slots taken by builds this daemon cannot see, or
-/// lost the source upload (bd-08me2), so nothing ran there. The placement was wrong,
-/// not the build, and a fleet that is busy at that instant must not turn it into
-/// a lost build (bd-1tash).
+/// prepare for it, had its CPU slots taken by builds this daemon cannot see,
+/// could not count them, or lost the source upload (bd-08me2) or the connection
+/// before it (bd-bwf18), so nothing ran there. The placement was wrong, not the
+/// build, and a fleet that is busy at that instant must not turn it into a lost
+/// build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
@@ -2253,22 +2256,24 @@ impl PlacementRefusal {
             return None;
         }
         let live_checkout = crate::transfer::sync_refused_by_live_checkout(error);
-        // Only a measured shortage. A worker that could not read its own load
-        // is faulty, and waiting for others would hide that.
-        let cpu_busy = error
+        let cpu_refusal = error
             .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
-            .is_some_and(|refusal| !refusal.started && refusal.reason == "capacity_busy");
+            .filter(|refusal| !refusal.started);
+        let cpu_busy = cpu_refusal.is_some_and(|refusal| refusal.reason == "capacity_busy");
         (live_checkout
-            || cpu_busy
+            || cpu_refusal.is_some()
             || crate::transfer::source_authority_busy(error)
             || error.is::<crate::transfer::SourceSetupTimedOut>()
+            || error.is::<crate::transfer::ConnectionLostBeforeUpload>()
             // Not a stalled upload: after three of those in a row this machine
             // or its network is the likely cause, and each took minutes.
             || crate::transfer::find_remote_upload_disk_full(error).is_some()
             || crate::transfer::source_upload_lost_transport(error))
         .then_some(Self {
             preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
-            allow_queue_on_busy,
+            // A worker that could not read its own load is faulty, and waiting
+            // for others would hide that.
+            allow_queue_on_busy: allow_queue_on_busy && (cpu_busy || cpu_refusal.is_none()),
             cpu_busy,
         })
     }
@@ -2394,13 +2399,25 @@ impl RetryableRemoteFault {
     /// The worker measured that it had no room for the build. It is busy like
     /// any other full worker, so the build may queue for it again. A worker too
     /// slow to measure may be broken, and is left alone.
-    fn worker_was_full(&self) -> bool {
-        self.disk_refusal
-            .is_some_and(|refusal| refusal.is_admission_contention)
-            || self
-                .placement_refusal
-                .is_some_and(|refusal| refusal.cpu_busy)
+    fn full_worker(&self) -> Option<FullWorker> {
+        let lacked_disk = self
+            .disk_refusal
+            .is_some_and(|refusal| refusal.is_admission_contention);
+        let lacked_cpu = self
+            .placement_refusal
+            .is_some_and(|refusal| refusal.cpu_busy);
+        (lacked_disk || lacked_cpu).then(|| FullWorker {
+            id: self.failed_worker.clone(),
+            lacked_cpu,
+        })
     }
+}
+
+/// A worker that had no room for the build.
+struct FullWorker {
+    id: WorkerId,
+    /// It had too few free CPU slots, and not too little disk.
+    lacked_cpu: bool,
 }
 
 /// Topology preflight can reject a worker without granting source ownership or
@@ -2413,7 +2430,7 @@ struct RemoteRetryBudget {
     spare_placements: u32,
     source_content_receipt: bool,
     /// Tried workers whose latest refusal was a lack of CPU slots or disk.
-    full_workers: Vec<WorkerId>,
+    full_workers: Vec<FullWorker>,
     /// Since when the build has been waiting for a worker that runs it.
     waiting_since: Instant,
     restart: RetryRestartWait,
@@ -2456,10 +2473,32 @@ impl RetryRestartWait {
 }
 
 impl RemoteRetryBudget {
+    /// A receipt command gets the same limits as any other build. What it may
+    /// not repeat is decided for each fault in [`Self::next_attempt`].
+    /// `configured` is the value of `RCH_MAX_REMOTE_ATTEMPTS`.
+    fn new(
+        configured: Option<&str>,
+        source_content_receipt: bool,
+        waiting_since: Instant,
+        restart: RetryRestartWait,
+    ) -> Self {
+        let (max_attempts, spare_placements) = remote_attempt_limits(configured);
+        Self {
+            attempt: 1,
+            max_attempts,
+            spare_placements,
+            source_content_receipt,
+            full_workers: Vec::new(),
+            waiting_since,
+            restart,
+        }
+    }
+
     fn next_attempt(&mut self, fault: &RetryableRemoteFault) -> Option<u32> {
-        // Receipt mode is tied to one worker and root set, independently of
-        // whether that worker reached command execution.
-        if self.source_content_receipt {
+        // A receipt describes the only run of its command, so a command that may
+        // have run is never repeated. A worker that refused it before the start
+        // produced neither a run nor a receipt (bd-1qu8a).
+        if self.source_content_receipt && !fault.refused_before_start() {
             return None;
         }
         if matches!(
@@ -2561,10 +2600,8 @@ async fn try_retry_on_bigger_worker(
     };
     budget
         .full_workers
-        .retain(|worker| *worker != fault.failed_worker);
-    if fault.worker_was_full() {
-        budget.full_workers.push(fault.failed_worker.clone());
-    }
+        .retain(|worker| worker.id != fault.failed_worker);
+    budget.full_workers.extend(fault.full_worker());
     // A build that a worker refused keeps its age in the queue, or it would
     // queue behind everything that came after it and lose its hold (bd-4irrn).
     // A build that ran has had its turn.
@@ -2719,23 +2756,43 @@ async fn try_retry_on_bigger_worker(
     let may_queue = fault.allows_queued_retry_on_busy() || restart.may_queue();
     let mut queue_for = busy_workers.clone();
     let mut queue_cores = busy_cores;
-    if queue_for.is_empty() && may_queue {
-        for full in snapshots
-            .iter()
-            .filter(|worker| budget.full_workers.contains(&worker.id))
-        {
-            queue_for.push(full.id.clone());
-            queue_cores = queue_cores.max(queued_cores(full));
-        }
-        if !queue_for.is_empty() {
-            reporter.summary(&format!(
-                "[RCH] no other worker can take this build; waiting for room on {}",
-                queue_for
-                    .iter()
-                    .map(WorkerId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+    if may_queue {
+        let full_workers = snapshots.iter().filter_map(|worker| {
+            let full = budget
+                .full_workers
+                .iter()
+                .find(|full| full.id == worker.id)?;
+            Some((worker, full.lacked_cpu))
+        });
+        if busy_workers.is_empty() {
+            for (full, _) in full_workers {
+                queue_for.push(full.id.clone());
+                queue_cores = queue_cores.max(queued_cores(full));
+            }
+            if !queue_for.is_empty() {
+                reporter.summary(&format!(
+                    "[RCH] no other worker can take this build; waiting for room on {}",
+                    queue_for
+                        .iter()
+                        .map(WorkerId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        } else {
+            // A worker without free CPU slots may have some before the busy
+            // ones do (bd-is4t8). It must count every dispatcher's slots:
+            // otherwise rchd would offer it again at once, and use up the
+            // attempts. The same goes for a worker that lacked disk, because
+            // its reports do not cover every filesystem that a launch checks.
+            // The build keeps the cores it asks of the busy ones. rchd does not
+            // shrink a build for a named worker, so more would shut out a
+            // smaller one.
+            queue_for.extend(
+                full_workers
+                    .filter(|(worker, lacked_cpu)| *lacked_cpu && worker.reports_all_slots)
+                    .map(|(worker, _)| worker.id.clone()),
+            );
         }
     }
     if !queue_for.is_empty()
@@ -6398,12 +6455,13 @@ pub async fn run_exec(
     // explicit `rch exec`. Explicit config outranks the shim's baked
     // RCH_REQUIRE_REMOTE=1, but never a mode whose guarantee cannot be met by
     // a local run (clean overlay, source-content receipt).
-    if let Some(policy) = config_local_policy(&config, classification.kind) {
+    let caller_requires_remote = caller_requires_remote || required_tools_requested;
+    if let Some(policy) = command_local_policy(&config, &classification, caller_requires_remote) {
         let reporter = HookReporter::new(config.output.visibility);
         let reason = policy.reason();
         let refuse_local = local_fallback_forbidden(
             Some(policy),
-            caller_requires_remote || required_tools_requested,
+            caller_requires_remote,
             require_remote || role_requires_remote(config.general.role),
         );
         if policy.overrides_require_remote() && require_remote && !refuse_local {
@@ -6902,23 +6960,12 @@ pub async fn run_exec(
     // `compilation.allow_local_fallback`. Genuine build/test failures and
     // SSH-timeout fail-closed cases stay terminal (retrying wastes fleet cycles).
     let allow_local_fallback = config.compilation.allow_local_fallback;
-    // A source-content receipt is bound to one selected worker and one remote
-    // root set. Retrying on another worker would emit multiple competing proof
-    // envelopes for one invocation, so proof mode is deliberately single-shot.
-    let (max_attempts, spare_placements) = if source_content_receipt {
-        (1, 0)
-    } else {
-        remote_attempt_limits(std::env::var(RCH_MAX_REMOTE_ATTEMPTS_ENV).ok().as_deref())
-    };
-    let mut retry_budget = RemoteRetryBudget {
-        attempt: 1,
-        max_attempts,
-        spare_placements,
+    let mut retry_budget = RemoteRetryBudget::new(
+        std::env::var(RCH_MAX_REMOTE_ATTEMPTS_ENV).ok().as_deref(),
         source_content_receipt,
-        full_workers: Vec::new(),
-        waiting_since: admission_start,
-        restart: RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
-    };
+        admission_start,
+        RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
+    );
     let mut tried_workers: Vec<WorkerId> = Vec::new();
     let mut attempts = Vec::new();
     let mut cold_disk_retried = false;
@@ -7503,8 +7550,6 @@ pub async fn run_exec(
         // If it changed since learning, obtain a NEW, fully funded reservation;
         // never increase the worker's allowance behind durable admission's back.
         if let Err(error) = result.as_ref()
-            && (!source_content_receipt
-                || error.is::<transfer_orchestration::ColdDiskPreparationRequired>())
             && let Some(cold_gib) =
                 cold_disk_retry_gib(error, &worker, release_acknowledged, cold_disk_retried)
         {
@@ -7545,12 +7590,6 @@ pub async fn run_exec(
             // or after a later failure, would end it.
             source_mode.cold_budget_only = true;
             let same_worker = std::slice::from_ref(&worker.id);
-            // A receipt stays bound to the worker selected for it.
-            let allowed_workers = if source_content_receipt {
-                same_worker
-            } else {
-                &preferred_workers
-            };
             let released_build = release_acknowledged.then_some(remote_build_id);
             let ask = async |workers: &[WorkerId], wait: bool| {
                 select_for_retry(
@@ -7593,7 +7632,7 @@ pub async fn run_exec(
                 .await
             };
             if let Some((next_response, workers)) =
-                readmit_with_full_disk_budget(same_worker, allowed_workers, wait_for_worker, ask)
+                readmit_with_full_disk_budget(same_worker, &preferred_workers, wait_for_worker, ask)
                     .await?
             {
                 current_query_preferred = workers.to_vec();
@@ -8297,14 +8336,21 @@ pub async fn run_exec(
                         wait_for_worker,
                     )
                 } else if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
+                    // The worker did not confirm what became of the upload, so a
+                    // receipt command ends here.
+                    let next = if source_content_receipt {
+                        "not trying another worker for a receipt command"
+                    } else {
+                        "retrying on another worker"
+                    };
                     warn!(
-                        "Source sync stalled on {} (phase {}, no output for {}s); failing over to another worker",
+                        "Source sync stalled on {} (phase {}, no output for {}s); {next}",
                         worker.id,
                         stall.phase,
                         stall.silence.as_secs()
                     );
                     reporter.summary(&format!(
-                        "[RCH] source sync stalled on {} (phase {}, no output for {}s); retrying on another worker",
+                        "[RCH] source sync stalled on {} (phase {}, no output for {}s); {next}",
                         worker.id,
                         stall.phase,
                         stall.silence.as_secs()

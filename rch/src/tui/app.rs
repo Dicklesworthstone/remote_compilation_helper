@@ -1625,6 +1625,7 @@ mod tests {
             circuit_state: circuit.to_string(),
             used_slots: 2,
             total_slots: 8,
+            slots_held_elsewhere: None,
             speed_score: 75.0,
             latency_ms: Some(18),
             probe_times: None,

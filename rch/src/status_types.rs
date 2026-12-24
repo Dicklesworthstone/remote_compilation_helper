@@ -81,6 +81,10 @@ pub struct WorkerStatusFromApi {
     pub circuit_state: String,
     pub used_slots: u32,
     pub total_slots: u32,
+    /// CPU slots that other dispatchers' builds held at the worker's last
+    /// capacity report. Absent if the worker or the daemon does not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots_held_elsewhere: Option<u32>,
     pub speed_score: f64,
     /// Last measured health-check latency in milliseconds, if reported by daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2126,6 +2130,7 @@ mod tests {
             circuit_state: circuit.to_string(),
             used_slots: 0,
             total_slots: 8,
+            slots_held_elsewhere: None,
             speed_score: 50.0,
             latency_ms: None,
             probe_times: None,

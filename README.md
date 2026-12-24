@@ -93,6 +93,10 @@ RCH currently recognizes and can offload:
 | Build Systems | `make`, `cmake --build`, `ninja`, `meson compile` |
 | Nix | `nix build`, `nix-build`, `nix flake check`, `nix develop -c <cmd>`, `nix shell -c <cmd>` |
 
+`cargo run` also starts the program on the worker. If your program needs this
+machine's terminal, ports or files, set `cargo_run_local = true` under
+`[compilation]` ([details](docs/guides/configuration.md#compilation)).
+
 Nix builds only route to workers that advertise a `nix` capability (a usable `nix`
 binary plus a populated `/nix/store`); on a fleet with no such worker they fall
 back to local execution (or are refused under `RCH_REQUIRE_REMOTE=1`, exactly as
@@ -3284,6 +3288,8 @@ build_timeout_sec = 1800
 test_timeout_sec = 1800
 bun_timeout_sec = 600
 external_timeout_enabled = true
+# Keep `cargo run` on this machine; other builds still go to a worker (after v2.1.51).
+# cargo_run_local = true
 
 [transfer]
 compression_level = 3
@@ -3610,9 +3616,11 @@ A full worker returns an attempt-specific prelaunch CPU refusal. `rch exec`
 tries another eligible worker within its existing retry limit only after exact
 completion, source ownership retirement, and acknowledged daemon release. If no
 other worker can take the build, for example because `RCH_WORKER` names only this
-one, it queues for the full worker again. Each such wait uses one retry and can
-last as long as the first one (`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`). A
-command with a source-content receipt never retries, so it does not wait. This
+one, it queues for the full worker again. While the others are only busy, it
+queues for them and for each worker that refused it this way, if that worker is
+large enough and reports its slots, and takes the first with room. Each such wait
+uses one retry and can last as long as the first one
+(`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`). This
 normal contention does not mark the worker unhealthy or report disk pressure.
 Deploy `rch-wkr` with `disk-supervise probe-cpu` support before using this path;
 an older binary refuses before execution. Automatic Cargo parallelism is capped
@@ -4256,8 +4264,15 @@ repository convergence. The emitted
 command digest and exit code, transfer filter policy, per-root file paths,
 lengths, executable bits, SHA-256 digests, and content roots. Any unproved
 dependency closure, transfer delta, worker verification error, local lasting
-change, retry, or local fallback refuses the invocation instead of emitting a
+change, or local fallback refuses the invocation instead of emitting a
 receipt. Receipt mode requires the Unix rsync transport.
+
+One command yields at most one receipt. If a worker refuses the command before
+it starts, for example because it is full, RCH tries again like for any other
+build: it asks another worker or waits. Each try checks and uploads the source
+anew, and the receipt names the worker and build that ran the command. Some
+other failures end the command at once, for example an upload that stalls. Once
+it may have started, RCH never repeats it.
 
 While holding the source grant, receipt verification uses rsync to check the
 selected namespace and metadata, then independently verifies every worker file
@@ -4684,6 +4699,7 @@ display limit.
 
 ### Can I force local or force remote per project?
 Yes, via `.rch/config.toml` (`general.force_local` / `general.force_remote`).
+To keep only `cargo run` local, use `compilation.cargo_run_local`.
 
 ### Is queue/cancel supported?
 Yes. Use `rch queue` and `rch cancel`.

@@ -5,8 +5,8 @@
 //! source-fingerprinted loader so both entry points observe identical policy.
 
 use crate::{
-    CompilationKind, HookInput, HookOutput, OutputVisibility, RchConfig, classify_shell_line,
-    declined_compilation_due_to_structure,
+    Classification, CompilationKind, HookInput, HookOutput, OutputVisibility, RchConfig,
+    classify_shell_line, declined_compilation_due_to_structure,
 };
 use std::borrow::Cow;
 use std::time::Instant;
@@ -106,6 +106,7 @@ pub enum ConfigLocalPolicy {
     Disabled,
     ForceLocal,
     ConflictingForceFlags,
+    CargoRunLocal,
     NotAllowlisted(&'static str),
 }
 
@@ -113,6 +114,7 @@ impl ConfigLocalPolicy {
     const DISABLED_REASON: &'static str = "rch disabled (general.enabled=false)";
     const FORCE_LOCAL_REASON: &'static str = "force_local";
     const CONFLICT_REASON: &'static str = "invalid config: force_local+force_remote";
+    pub(crate) const CARGO_RUN_LOCAL_REASON: &'static str = "compilation.cargo_run_local";
     const NOT_ALLOWLISTED_SUFFIX: &'static str = "not in execution.allowlist";
 
     pub fn reason(self) -> String {
@@ -120,6 +122,7 @@ impl ConfigLocalPolicy {
             Self::Disabled => Self::DISABLED_REASON.to_owned(),
             Self::ForceLocal => Self::FORCE_LOCAL_REASON.to_owned(),
             Self::ConflictingForceFlags => Self::CONFLICT_REASON.to_owned(),
+            Self::CargoRunLocal => Self::CARGO_RUN_LOCAL_REASON.to_owned(),
             Self::NotAllowlisted(base) => {
                 format!("command '{base}' {}", Self::NOT_ALLOWLISTED_SUFFIX)
             }
@@ -136,7 +139,10 @@ impl ConfigLocalPolicy {
     pub fn is_policy_reason(reason: &str) -> bool {
         matches!(
             reason,
-            Self::DISABLED_REASON | Self::FORCE_LOCAL_REASON | Self::CONFLICT_REASON
+            Self::DISABLED_REASON
+                | Self::FORCE_LOCAL_REASON
+                | Self::CONFLICT_REASON
+                | Self::CARGO_RUN_LOCAL_REASON
         ) || (reason.starts_with("command '") && reason.ends_with(Self::NOT_ALLOWLISTED_SUFFIX))
     }
 }
@@ -160,6 +166,27 @@ pub fn config_local_policy(
             let base = kind.command_base();
             (!config.execution.is_allowed(base)).then_some(ConfigLocalPolicy::NotAllowlisted(base))
         }
+    }
+}
+
+/// [`config_local_policy`] for a classified command. It also knows the setting
+/// that keeps `cargo run` local, which the kind alone cannot show: `cargo run`
+/// has the kind of `cargo build`. That setting is only a default for where the
+/// program runs, so a caller who asks for a worker with the command gets one.
+pub fn command_local_policy(
+    config: &RchConfig,
+    classification: &Classification,
+    caller_requires_remote: bool,
+) -> Option<ConfigLocalPolicy> {
+    match config_local_policy(config, classification.kind) {
+        None | Some(ConfigLocalPolicy::NotAllowlisted(_))
+            if config.compilation.cargo_run_local
+                && classification.is_cargo_run()
+                && !caller_requires_remote =>
+        {
+            Some(ConfigLocalPolicy::CargoRunLocal)
+        }
+        policy => policy,
     }
 }
 
@@ -438,6 +465,16 @@ fn decide_shell_command(
     }
     if config.general.force_local {
         reporter.summary("[RCH] local (force_local)");
+        return local_fallback(command);
+    }
+    // In a list or a pipeline `rch exec` makes this decision for its part.
+    if command_local_policy(&config, &classification, requires_remote_build(command))
+        == Some(ConfigLocalPolicy::CargoRunLocal)
+    {
+        reporter.summary(&format!(
+            "[RCH] local ({})",
+            ConfigLocalPolicy::CARGO_RUN_LOCAL_REASON
+        ));
         return local_fallback(command);
     }
 

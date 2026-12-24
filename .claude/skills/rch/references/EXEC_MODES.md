@@ -159,9 +159,13 @@ command. Emits a `rch.source_content_receipt.v1` JSON binding `worker_id`,
 `content_root`) and `receipt_root`.
 
 Refuses (no receipt) on: unproved dependency closure, transfer delta, worker
-verification error, local lasting change, retry, local fallback, clean-overlay,
+verification error, local lasting change, local fallback, clean-overlay,
 non-Unix (non-rsync) transport. Caps: 100k files, 8 GiB, 32 MiB manifest /
 receipt, 180 s remote verify.
+
+After v2.1.51, a command that a worker refused before it started gets further
+tries. One that may have run is never repeated. There is at most one receipt,
+and it names the worker and build that ran the command.
 
 The receipt is emitted after the post-command source barrier but **before**
 artifact retrieval completes — artifact-grade callers must also retain the

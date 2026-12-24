@@ -415,6 +415,61 @@ fn inline_strict_policy_survives_local_config_errors_and_unsupported_structure()
     assert!(rewritten.ends_with("| tee build.log"));
 }
 
+/// GH #184. In a list `rch exec` makes the decision, so that the other builds
+/// of the list still go to a worker.
+#[test]
+fn cargo_run_local_setting_keeps_only_cargo_run_here() {
+    let fixture = Fixture::new();
+    let runs = [
+        "cargo run",
+        "cargo r -- --port 80",
+        "cargo +nightly run --release",
+        "cargo run -p app -- build",
+        "RUST_LOG=debug cargo run",
+    ];
+    let rewritten = |command: &str| {
+        response(&fixture.command(command, &[]))["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{command} was not rewritten"))
+            .to_owned()
+    };
+    for command in runs {
+        assert_eq!(rewritten(command), format!("rch exec -- {command}"));
+    }
+    for config in [
+        "[compilation]\ncargo_run_local = true\n[output]\nvisibility = 'summary'\n",
+        "[general]\nforce_remote = true\n[compilation]\ncargo_run_local = true\n\
+         [output]\nvisibility = 'summary'\n",
+    ] {
+        fixture.configure(config);
+        for command in runs {
+            let output = fixture.command(command, &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_plain_allow(output);
+            assert_eq!(
+                stderr.trim(),
+                "[RCH] local (compilation.cargo_run_local)",
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo build",
+            "cargo build --bin run",
+            "cargo test run",
+            "cargo nextest run",
+        ] {
+            assert_eq!(rewritten(command), format!("rch exec -- {command}"));
+        }
+        assert_eq!(
+            rewritten("cargo build && cargo run 2>&1 | tail -5"),
+            "rch exec -- cargo build && rch exec -- cargo run 2>&1 | tail -5"
+        );
+        // A caller who asks for a worker with the command gets one.
+        let explicit = "RCH_REQUIRE_REMOTE=1 cargo run";
+        assert_eq!(rewritten(explicit), format!("rch exec -- {explicit}"));
+    }
+}
+
 const JOB_CONFIG: &str = r#"
 [jobs]
 intercept_enabled = true

@@ -6,7 +6,9 @@
 //! policy and silently start a local build.
 
 use crate::error::PlatformError;
-pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
+pub(crate) use rch_common::hook_decision::{
+    ConfigLocalPolicy, command_local_policy, config_local_policy,
+};
 use rch_common::{
     CommandPriority, CommandTimingBreakdown, CompilationKind, RequiredRuntime, SelectionResponse,
     ToolchainInfo, WorkerId,

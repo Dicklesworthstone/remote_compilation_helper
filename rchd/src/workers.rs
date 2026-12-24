@@ -2185,6 +2185,13 @@ impl WorkerState {
         total.saturating_sub(self.reservable_slots(&config, &pressure, disk.as_ref()))
     }
 
+    /// The same count as the worker's last report gave it, for the status.
+    /// `None` if this worker does not report it.
+    pub(crate) async fn last_slots_elsewhere(&self) -> Option<u32> {
+        let disk = self.disk_capacity_observation.read().await;
+        disk.as_ref()?.last_slots_elsewhere()
+    }
+
     /// Hold this worker at zero slots until its first disk capacity sample,
     /// or until `hold` elapses, whichever comes first.
     pub(crate) fn hold_until_capacity_measured(&self, hold: std::time::Duration) {
@@ -10021,8 +10028,10 @@ mod tests {
 
         // Ten CPU slots, five held by others: three of this daemon's eight
         // would be refused after their upload.
+        assert_eq!(worker.last_slots_elsewhere().await, None);
         worker.set_capabilities(report(Some((10, 5)))).await;
         assert_eq!(slots().await, (8, 5));
+        assert_eq!(worker.last_slots_elsewhere().await, Some(5));
         let endpoint = worker.endpoint_snapshot().await;
         let request = execution_request(RequiredRuntime::None);
         let requirements = ExecutionRequirements::new(&request);
@@ -10041,6 +10050,7 @@ mod tests {
         // charged twice.
         worker.set_capabilities(report(Some((10, 9)))).await;
         assert_eq!(slots().await, (8, 1));
+        assert_eq!(worker.last_slots_elsewhere().await, Some(5));
         // A build that ends during the probe was still in its report.
         let context = worker.capability_probe_context().await;
         worker.release_slots(4).await;
@@ -10067,6 +10077,7 @@ mod tests {
         // daemon's own view.
         worker.set_capabilities(report(None)).await;
         assert_eq!(slots().await, (8, 8));
+        assert_eq!(worker.last_slots_elsewhere().await, None);
         let mut expired = worker.capability_probe_context().await;
         expired.started_at = Instant::now() - Duration::from_secs(91);
         assert!(
@@ -10083,6 +10094,9 @@ mod tests {
                 .await
         );
         assert_eq!(slots().await, (8, 8));
+        // The status keeps the last count: a client asks right after a refusal
+        // whether the worker reports one at all (bd-is4t8).
+        assert_eq!(worker.last_slots_elsewhere().await, Some(10));
     }
 
     /// bd-ljbuy: a report names the pools of all builds, not whose they are,

@@ -1892,7 +1892,8 @@ pub(super) async fn acquire_clean_overlay_source_pair(
         rch_common::timing::scale_duration(SOURCE_PAIR_PREDECESSOR_WAIT),
         |remaining| spawn_source_authority_lock(worker, &command, &ready, remaining),
     )
-    .await?;
+    .await
+    .map_err(|error| lost_before_upload(error, &worker.id))?;
     guard.release_request = Some(release);
     guard.pair_root = Some(source_root.to_owned());
     Ok(guard)
@@ -2423,7 +2424,66 @@ pub(crate) async fn await_room_hold(
     }))
 }
 
+/// How often a step opens its connection if the worker's ssh server drops it.
+const DROPPED_LOGIN_TRIES: u32 = 3;
+
+/// Run `attempt`, and again if the worker's ssh server dropped the connection
+/// before login. It does that when too many sessions open at once, and nothing
+/// ran on the worker then (bd-bwf18). A worker that does not answer at all is
+/// not tried again, because every try can take the whole connect timeout.
+async fn repeat_dropped_login<T, Fut>(
+    budget: Duration,
+    mut attempt: impl FnMut(Duration) -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut remaining = budget;
+    let mut tries = 1;
+    loop {
+        let result = attempt(remaining).await;
+        let dropped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<crate::transfer::SshNeverLoggedIn>()
+                .is_some_and(|lost| lost.0.contains("kex_exchange_identification: "))
+        });
+        let delay = Duration::from_millis(500) * tries;
+        remaining = budget.saturating_sub(start.elapsed() + delay);
+        if !dropped || tries == DROPPED_LOGIN_TRIES || remaining.is_zero() {
+            return result;
+        }
+        tokio::time::sleep(delay).await;
+        tries += 1;
+    }
+}
+
+/// Name a failed login in a step before the source upload, so that the build may
+/// go to another worker. Only those steps may call this. Later, the same failure
+/// says nothing about the build.
+pub(super) fn lost_before_upload(error: anyhow::Error, worker_id: &WorkerId) -> anyhow::Error {
+    if error.is::<crate::transfer::SshNeverLoggedIn>() {
+        error.context(crate::transfer::ConnectionLostBeforeUpload(
+            worker_id.to_string(),
+        ))
+    } else {
+        error
+    }
+}
+
 async fn spawn_source_authority_lock(
+    worker: &WorkerConfig,
+    remote_cmd: &str,
+    ready_marker: &str,
+    wait_timeout: Duration,
+) -> anyhow::Result<RemoteSourceAuthorityLock> {
+    repeat_dropped_login(wait_timeout, |remaining| {
+        spawn_source_authority_lock_once(worker, remote_cmd, ready_marker, remaining)
+    })
+    .await
+}
+
+async fn spawn_source_authority_lock_once(
     worker: &WorkerConfig,
     remote_cmd: &str,
     ready_marker: &str,
@@ -2680,6 +2740,8 @@ async fn finish_source_authority_lock_acquisition_until(
             anyhow::Error::new(crate::transfer::SourceAuthorityBusy(message))
         } else if pair_eof && stderr == SOURCE_PAIR_UNFINISHED_OWNER {
             anyhow::Error::new(crate::transfer::SourcePairOccupied(message))
+        } else if crate::transfer::ssh_never_logged_in(&stderr) {
+            anyhow::Error::new(crate::transfer::SshNeverLoggedIn(message))
         } else {
             anyhow::anyhow!(message)
         };
@@ -2791,7 +2853,18 @@ pub(super) async fn run_offload_preflight_script(
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
     let reader = source_script_reader(WorkerPlatform::from_worker(worker));
-    run_offload_ssh_transport(worker, reader, Some(script.as_bytes()), timeout_duration).await
+    repeat_dropped_login(timeout_duration, |remaining| async move {
+        let output =
+            run_offload_ssh_transport(worker, reader, Some(script.as_bytes()), remaining).await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(255) && crate::transfer::ssh_never_logged_in(&stderr) {
+            return Err(anyhow::Error::new(crate::transfer::SshNeverLoggedIn(
+                format!("ssh could not log in to {}: {}", worker.id, stderr.trim()),
+            )));
+        }
+        Ok(output)
+    })
+    .await
 }
 
 /// `remote_arg` must be a fixed reader or the output of `build_remote_shell_command`.
@@ -3379,7 +3452,9 @@ pub(super) async fn ensure_worker_projects_topology(
     )?;
     // The closure-sized program stays off argv (#71); one channel owns both
     // finite activities and is reaped on cancellation or the combined bound.
-    let output = run_offload_preflight_script(worker, &script, timeout).await?;
+    let output = run_offload_preflight_script(worker, &script, timeout)
+        .await
+        .map_err(|error| lost_before_upload(error, &worker.id))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -3438,6 +3513,53 @@ pub(super) async fn ensure_worker_projects_topology(
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    /// bd-bwf18: how often a step opens its connection, by what stopped it.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_login_is_repeated_within_the_steps_time_limit() {
+        let _guard = test_guard!();
+        let reset = "kex_exchange_identification: read: Connection reset by peer";
+        let down = "ssh: connect to host 192.0.2.1 port 22: Connection timed out";
+        for (budget_ms, failures, waits, passes) in [
+            (60_000, &[reset][..], &[60_000, 59_500][..], true),
+            (
+                60_000,
+                &[reset; 3][..],
+                &[60_000, 59_500, 58_500][..],
+                false,
+            ),
+            (1_500, &[reset; 3][..], &[1_500, 1_000][..], false),
+            (60_000, &[down][..], &[60_000][..], false),
+        ] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let result = repeat_dropped_login(Duration::from_millis(budget_ms), |remaining| {
+                let attempt = seen.borrow().len();
+                // The paused clock can be a fraction of a millisecond off.
+                seen.borrow_mut()
+                    .push((remaining.as_millis() + 50) / 100 * 100);
+                async move {
+                    match failures.get(attempt) {
+                        Some(text) => Err(anyhow::Error::new(crate::transfer::SshNeverLoggedIn(
+                            (*text).into(),
+                        ))),
+                        None => Ok(()),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(result.is_ok(), passes, "{failures:?}");
+            assert_eq!(*seen.borrow(), waits, "{failures:?}");
+        }
+        // Anything else may have reached the worker.
+        let mut calls = 0;
+        let result: anyhow::Result<()> = repeat_dropped_login(Duration::from_secs(60), |_| {
+            calls += 1;
+            async move { Err(anyhow::anyhow!("{reset}")) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
 
     #[cfg(unix)]
     fn offload_capture_fixture(program: &str) -> tokio::process::Child {

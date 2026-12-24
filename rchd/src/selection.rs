@@ -24,7 +24,7 @@ use crate::disk_pressure::{
 use crate::metrics::selection_reason_label;
 use crate::metrics::{
     self,
-    latency::{DecisionTimer, DecisionType},
+    latency::{DecisionTimer, DecisionType, SelectionWaits},
 };
 use crate::repo_convergence::{ConvergenceDriftState, SelectionConvergenceEvidence};
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
@@ -731,6 +731,8 @@ pub struct WorkerSelector {
     /// only for resources. Never shared between selection requests: a queue
     /// hold must not rely on a diagnostic that stopped at an earlier gate.
     queue_candidates: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Which worker probes this round waited for. Never shared either.
+    waits: Arc<SelectionWaits>,
 }
 
 /// Result of worker selection with reason.
@@ -785,6 +787,7 @@ impl WorkerSelector {
             preview: false,
             wait: WaitRules::default(),
             queue_candidates: Arc::default(),
+            waits: Arc::default(),
         }
     }
 
@@ -806,6 +809,7 @@ impl WorkerSelector {
             preview: false,
             wait: WaitRules::default(),
             queue_candidates: Arc::default(),
+            waits: Arc::default(),
         }
     }
 
@@ -1219,6 +1223,7 @@ impl WorkerSelector {
             let mut round = selector.clone();
             round.wait = wait;
             round.queue_candidates = Arc::default();
+            round.waits = Arc::default();
             round.convergence_scope = convergence_scope.cloned();
             round.admission_gate = selector
                 .admission_gate
@@ -1325,6 +1330,7 @@ impl WorkerSelector {
         let mut round = self.clone();
         round.preview = true;
         round.queue_candidates = Arc::default();
+        round.waits = Arc::default();
         round.convergence_scope = convergence_scope.cloned();
         round.admission_gate = self
             .admission_gate
@@ -1339,7 +1345,8 @@ impl WorkerSelector {
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> SelectionResult {
-        let _timer = DecisionTimer::new(DecisionType::WorkerSelection);
+        let _timer =
+            DecisionTimer::new(DecisionType::WorkerSelection).naming(Arc::clone(&self.waits));
         let select_start = Instant::now();
         let correlation_id = request
             .hook_pid
@@ -2851,6 +2858,8 @@ impl WorkerSelector {
         let mut round = self.preview_round_with_convergence(self.convergence_scope.as_ref());
         // The build ahead frees disk when it ends, and that needs a new probe.
         round.wait.queued = true;
+        // This check is part of the selection that asks.
+        round.waits = Arc::clone(&self.waits);
         round
             .get_eligible_workers_with_refresh(pool, request, &lasting, false)
             .await
@@ -3313,13 +3322,13 @@ impl WorkerSelector {
         // same earlier gates, with nothing spawned or detached. Only a verdict
         // that passed and is in its renewal window starts a detached renewal,
         // which this selection never waits for.
-        let preflight_failures = join_in_order(
+        let preflights = join_in_order(
             reached_preflight
                 .iter()
                 .map(|(worker, ..)| self.toolchain_preflight_failure(worker, &requirements))
                 .collect(),
-        )
-        .await;
+        );
+        let preflight_failures = self.waits.during("toolchain check", preflights).await;
 
         for (
             (worker, circuit_state, worker_id, topology, capabilities, disk_waiting),
@@ -3958,10 +3967,18 @@ impl WorkerSelector {
             && preferred_without_health.is_empty()
             && (!can_degrade_capacity || awaits_full_size)
             && (self
-                .await_running_disk_probes(request, &stale_disk_excluded)
+                .waits
+                .during(
+                    "running disk probe",
+                    self.await_running_disk_probes(request, &stale_disk_excluded),
+                )
                 .await
                 || self
-                    .refresh_capabilities_for_admission(None, &stale_disk_excluded)
+                    .waits
+                    .during(
+                        "new disk probe",
+                        self.refresh_capabilities_for_admission(None, &stale_disk_excluded),
+                    )
                     .await)
         {
             return Box::pin(self.get_eligible_workers_with_refresh(
@@ -3987,7 +4004,13 @@ impl WorkerSelector {
             if let Some(warm) = self
                 .warmer_stale_worker(request, &stale_disk_excluded, alternatives)
                 .await
-                && self.await_new_disk_sample(request, warm).await
+                && self
+                    .waits
+                    .during(
+                        "disk probe of the warmest worker",
+                        self.await_new_disk_sample(request, warm),
+                    )
+                    .await
             {
                 return Box::pin(self.get_eligible_workers_with_refresh(
                     pool,
@@ -4214,7 +4237,14 @@ impl WorkerSelector {
                 if allow_capability_refresh
                     && !component_excluded.is_empty()
                     && self
-                        .refresh_capabilities_for_admission(Some(request), &component_excluded)
+                        .waits
+                        .during(
+                            "toolchain component probe",
+                            self.refresh_capabilities_for_admission(
+                                Some(request),
+                                &component_excluded,
+                            ),
+                        )
                         .await
                 {
                     return Box::pin(self.get_eligible_workers_with_refresh(
@@ -11600,13 +11630,19 @@ printf 'cargo 1.99.0\n'
                 ..Default::default()
             },
         ))));
+        let round = selector.preview_round();
         let refused = tokio::time::timeout(
             Duration::from_secs(1),
-            selector.preview_with_exclusions(&pool, &request, &excluded),
+            round.select_in_round(&pool, &request, &excluded),
         )
         .await
         .expect("a failed capacity refresh must stay bounded");
         assert!(refused.worker.is_none());
+        // The latency log names this probe, and only for this selection
+        // (bd-i4koc).
+        let causes = round.waits.causes();
+        assert!(causes.contains(&"new disk probe"), "{causes:?}");
+        assert!(selector.preview_round().waits.causes().is_empty());
         assert!(
             refused
                 .diagnostics

@@ -82,7 +82,7 @@ If none of these keywords appear in the command, it's instantly rejected without
 |----------|----------|
 | **Package management** | `cargo install`, `bun install`, `bun add`, `bun remove` |
 | **Source modification** | `cargo fmt`, `rustfmt` |
-| **Local execution** | `cargo run`, `bun run`, `bun dev`, `bun repl` |
+| **Local execution** | `bun run`, `bun dev`, `bun repl` |
 | **Bundling** | `bun build` (creates local bundles) |
 | **Package runners** | `bun x`, `bunx` (like npx) |
 | **Version checks** | `cargo --version`, `rustc -V`, `gcc --version`, `make --version` |
@@ -96,6 +96,10 @@ for pattern in NEVER_INTERCEPT {
     }
 }
 ```
+
+`cargo run` is a build, so it goes to a worker. The setting
+`compilation.cargo_run_local` keeps it here; the hook and `rch exec` apply it
+after classification.
 
 Help and other tool information queries are decided in Tier 4, which parses
 the arguments instead of matching a prefix. A query stays local wherever its

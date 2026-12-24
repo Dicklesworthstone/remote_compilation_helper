@@ -1704,6 +1704,17 @@ pub(crate) struct SourcePairOccupied(pub(crate) String);
 #[error("{0}")]
 pub(crate) struct SourceSetupTimedOut(pub(crate) String);
 
+/// ssh ended without logging in, so its command did not run on the worker.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SshNeverLoggedIn(pub(crate) String);
+
+/// A step before the source upload could not log in to the worker (bd-bwf18),
+/// so the build may go to another one, as after a lost upload.
+#[derive(Debug, thiserror::Error)]
+#[error("lost the connection to {0} before the source upload")]
+pub(crate) struct ConnectionLostBeforeUpload(pub(crate) String);
+
 /// The attempt failed because another owner held this worker's source.
 pub(crate) fn source_authority_busy(error: &anyhow::Error) -> bool {
     error.is::<SourceAuthorityBusy>()
@@ -3518,9 +3529,17 @@ fn remote_script_output(output: std::process::Output) -> Result<std::process::Ou
     }
 }
 
-/// The transfer's own ssh client never logged in, so it cannot have started a
+/// ssh's own lines say that it never logged in, so it cannot have started a
 /// remote command. A refused shared session ("mux_client_request_session") does
 /// not show that: ssh then opens its own connection and may run the command.
+pub(crate) fn ssh_never_logged_in(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.starts_with("kex_exchange_identification: ")
+            || line.starts_with("ssh: connect to host ")
+    })
+}
+
+/// The transfer's own ssh client never logged in.
 fn ssh_failed_before_login(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let stderr = if let Some(TransferError::SyncFailed { stderr, .. }) = cause.downcast_ref() {
@@ -3530,10 +3549,7 @@ fn ssh_failed_before_login(error: &anyhow::Error) -> bool {
         } else {
             return false;
         };
-        stderr.lines().any(|line| {
-            line.starts_with("kex_exchange_identification: ")
-                || line.starts_with("ssh: connect to host ")
-        })
+        ssh_never_logged_in(stderr)
     })
 }
 
@@ -11870,12 +11886,18 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Go leaves its module cache read-only (0555 directories), so a
         // non-root worker user cannot unlink inside it and `rm -rf` fails.
         // Every retry failed the same way and the lease never settled (hz3,
-        // lumera_ai .rch-go, 2026-10-15). On failure, give the owner write
-        // permission on the tree's real directories only (find never follows
-        // a symlink, and a symlinked root is never traversed), then retry.
+        // lumera_ai .rch-go, 2026-10-15). Tests leave 0600 and 0000 ones, which
+        // the owner cannot even enter (GH #185). On failure, give the owner
+        // full permission on the tree's real directories only (find never
+        // follows a symlink, and a symlinked root is never traversed), then
+        // retry. find enters a directory right after its tests, so one that
+        // cannot be entered needs its chmod at once; a batch would run too
+        // late. The thousands of a Go cache can be entered and share a chmod.
         format!(
             "if [ -e {root} ] || [ -L {root} ]; then rm -rf -- {root} 2>/dev/null || \
-             {{ [ -L {root} ] || find {root} -type d ! -perm -u=w -exec chmod u+w -- {{}} +; \
+             {{ [ -L {root} ] || find {root} -type d \
+             \\( ! -perm -u=rx -exec chmod u+rwx -- {{}} ';' \
+             -o ! -perm -u=w -exec chmod u+w -- {{}} + \\); \
              rm -rf -- {root}; }}; fi"
         )
     }
@@ -27521,10 +27543,34 @@ func main() {
 
     #[cfg(unix)]
     #[test]
-    fn tree_retirement_removes_read_only_go_module_caches_without_following_links() {
+    fn tree_retirement_removes_restricted_folders_without_following_links() {
         use std::os::unix::fs::PermissionsExt;
         let evidence = tempfile::tempdir().unwrap().keep();
         let root = evidence.join("container with ' quotes");
+        // What a job's own tests can leave behind, outermost folder first.
+        let restricted: [&[u32]; 8] = [
+            &[0o600],
+            &[0o400],
+            &[0o200],
+            &[0o000],
+            &[0o600, 0o600],
+            &[0o000, 0o000],
+            &[0o555, 0o600],
+            &[0o000, 0o555, 0o600],
+        ];
+        for (case, modes) in restricted.into_iter().enumerate() {
+            let mut dir = root.join(format!("tests/{case}"));
+            let mut dirs = Vec::new();
+            for mode in modes {
+                dir.push("inner");
+                dirs.push((dir.clone(), *mode));
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("left"), "by a test").unwrap();
+            for (dir, mode) in dirs.into_iter().rev() {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
         let module = root.join(".rch-go/mod/lukechampine.com/blake3@v1.4.1/testdata");
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(module.join("vectors.json"), "{}").unwrap();
@@ -27537,17 +27583,18 @@ func main() {
         for dir in module.ancestors().take_while(|dir| *dir != root) {
             std::fs::set_permissions(dir, read_only.clone()).unwrap();
         }
+        // Permissions do not stop root, so its first `rm` would hide a missing
+        // repair. This one fails once and then names what is still restricted.
+        let failing_once = "rm() { if [ -z \"$tried\" ]; then tried=1; return 1; fi; \
+                            find \"$3\" -type d ! -perm -u=rwx; command rm \"$@\"; }; ";
+        let retirement = TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap());
         let output = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                &TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap()),
-            ])
+            .args(["-c", &format!("{failing_once}{retirement}")])
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+            "{output:?}"
         );
         assert!(!root.exists());
         // The linked directory outside the tree keeps its mode and contents.

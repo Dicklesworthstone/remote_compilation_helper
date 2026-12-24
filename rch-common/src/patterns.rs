@@ -233,6 +233,11 @@ impl Classification {
         }
     }
 
+    /// Whether this is one `cargo run`, not part of a compound command.
+    pub fn is_cargo_run(&self) -> bool {
+        self.kind == Some(CompilationKind::CargoBuild) && self.reason == CARGO_RUN_REASON
+    }
+
     /// What the hook puts in place of `command`, which got this classification.
     pub fn offloaded_command(&self, command: &str) -> String {
         if let (Some(prefix), Some(extracted)) = (&self.command_prefix, &self.extracted_command) {
@@ -3758,7 +3763,8 @@ fn classify_go(cmd: &str) -> Classification {
     }
 }
 
-/// Classification reason for `cargo run`, shared with [`is_cargo_run_invocation`].
+/// Classification reason for `cargo run`, shared with
+/// [`Classification::is_cargo_run`].
 const CARGO_RUN_REASON: &str = "cargo run (includes build)";
 
 /// Whether `command` is an offloaded `cargo run`: Cargo builds the program and
@@ -3768,9 +3774,7 @@ const CARGO_RUN_REASON: &str = "cargo run (includes build)";
 /// Decided by the classifier itself, so env prefixes, wrappers, `+toolchain`,
 /// global flags and the `r` alias are recognized exactly as for offloading.
 pub fn is_cargo_run_invocation(command: &str) -> bool {
-    let classification = classify_command(command);
-    classification.kind == Some(CompilationKind::CargoBuild)
-        && classification.reason == CARGO_RUN_REASON
+    classify_command(command).is_cargo_run()
 }
 
 /// Whether Cargo will build and verify a package archive without publishing it.

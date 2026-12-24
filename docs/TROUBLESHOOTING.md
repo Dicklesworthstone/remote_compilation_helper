@@ -265,6 +265,7 @@ rch --json diagnose --dry-run "your command here" |
 - There is no per-command local flag (`RCH_LOCAL_ONLY` is not read). Keep a
   project local with `[general] force_local = true` in its `.rch/config.toml`,
   or turn RCH off for a shell with `export RCH_ENABLED=false`
+- To keep only `cargo run` local, set `[compilation] cargo_run_local = true`
 - Add patterns to never-intercept list (requires code change)
 
 ### 8. Memory/Disk Issues on Worker

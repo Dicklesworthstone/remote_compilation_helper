@@ -197,6 +197,19 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   ratio (local/remote) required for offloading. Set to `1.0` to always offload
   when other criteria are met. Set higher (e.g., `1.5`) to only offload builds
   predicted to be significantly faster remotely.
+- `cargo_run_local` (bool, default `false`, after v2.1.51) — Keep `cargo run` on
+  this machine, for a program that needs its terminal, ports, sockets or local
+  files. `cargo build`, `check`, `clippy` and `test` still go to a worker. Set it
+  with `rch config set compilation.cargo_run_local true`, or under
+  `[compilation]` in a project's `.rch/config.toml`, which outranks the user's
+  file.
+  - The hook, `rch exec` and the cargo shim follow it. Like `force_local`, it
+    outranks `RCH_REQUIRE_REMOTE=1` from the environment or the shim. It also
+    outranks `force_remote`.
+  - Cargo then compiles the program here too. Cargo commands that the program
+    starts itself, as an `xtask` does, also run here.
+  - To send one such run to a worker, ask for it with the command:
+    `rch exec --require-remote -- cargo run -p xtask`.
 - `remote_test_threads` (`"slots"`, `"off"`, or a positive integer; default
   `"slots"`) — Supplies a default concurrency for remote Rust test harnesses.
   `"slots"` uses the actual positive CPU grant for this attempt, including a
@@ -450,8 +463,10 @@ or disk space, was too slow to prepare or check the source folder, had it in use
 by another build, or lost the connection during the upload. An upload that stalls
 gets no extra try. Each extra try may upload the source once more and wait in
 the queue again. There are none with `RCH_QUEUE_WHEN_BUSY=0`, or with
-`RCH_MAX_REMOTE_ATTEMPTS` below `3`. In any case, `--source-content-receipt`
-remains restricted to its single selected worker.
+`RCH_MAX_REMOTE_ATTEMPTS` below `3`. A command with `--source-content-receipt`
+has the same tries, but only after an incompatible source topology or one of the
+causes above. Any other failure ends it, for example an upload that stalls. A
+command that may have run is never repeated, not even on another worker.
 
 The daemon saves namespace-initialization refusals across restarts. It excludes only the
 recorded endpoint/mapping pair: another worker, or a different compatible mapping

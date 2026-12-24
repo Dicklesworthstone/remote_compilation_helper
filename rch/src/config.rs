@@ -178,7 +178,8 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 // Version 11: a layer forcing one placement clears the other side a lower
 // layer forced (`replace_lower_placement_choice`). Unchanged sources would
 // otherwise keep the cached force_local+force_remote merge.
-const CACHE_SCHEMA_VERSION: u32 = 11;
+// Version 12 adds `compilation.cargo_run_local`, for the reason of version 10.
+const CACHE_SCHEMA_VERSION: u32 = 12;
 
 /// Bound persistent cache growth even when agents visit many temporary trees.
 const CONFIG_CACHE_SLOTS: u8 = 64;
@@ -1123,6 +1124,7 @@ struct PartialCompilationConfig {
     bun_timeout_sec: Option<u64>,
     external_timeout_enabled: Option<bool>,
     allow_local_fallback: Option<bool>,
+    cargo_run_local: Option<bool>,
     remote_build_jobs: Option<rch_common::RemoteBuildJobs>,
     remote_test_threads: Option<rch_common::RemoteTestThreads>,
 }
@@ -1894,6 +1896,7 @@ fn default_sources_map() -> ConfigSourceMap {
         "compilation.bun_timeout_sec",
         "compilation.external_timeout_enabled",
         "compilation.allow_local_fallback",
+        "compilation.cargo_run_local",
         "compilation.remote_build_jobs",
         "compilation.remote_test_threads",
         "jobs.required_tools",
@@ -2065,6 +2068,10 @@ fn apply_layer(
     if let Some(allow_local_fallback) = layer.compilation.allow_local_fallback {
         config.compilation.allow_local_fallback = allow_local_fallback;
         set_source(sources, "compilation.allow_local_fallback", source.clone());
+    }
+    if let Some(cargo_run_local) = layer.compilation.cargo_run_local {
+        config.compilation.cargo_run_local = cargo_run_local;
+        set_source(sources, "compilation.cargo_run_local", source.clone());
     }
     if let Some(remote_build_jobs) = layer.compilation.remote_build_jobs {
         config.compilation.remote_build_jobs = remote_build_jobs;
@@ -2583,6 +2590,9 @@ fn merge_compilation(
     }
     if overlay.allow_local_fallback != default.allow_local_fallback {
         base.allow_local_fallback = overlay.allow_local_fallback;
+    }
+    if overlay.cargo_run_local != default.cargo_run_local {
+        base.cargo_run_local = overlay.cargo_run_local;
     }
     if overlay.remote_build_jobs != default.remote_build_jobs {
         base.remote_build_jobs = overlay.remote_build_jobs;

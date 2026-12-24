@@ -4006,6 +4006,15 @@ pub struct CompilationConfig {
     /// fails open.
     #[serde(default = "default_allow_local_fallback")]
     pub allow_local_fallback: bool,
+    /// Keep `cargo run` on this machine (issue #184).
+    ///
+    /// The program that `cargo run` starts often needs this machine: its
+    /// terminal, its ports, its files. Default `false` offloads it like any
+    /// other build. Like `force_local`, `true` outranks an ambient
+    /// `RCH_REQUIRE_REMOTE`. A request made with the command itself, such as
+    /// `rch exec --require-remote`, still gets a worker.
+    #[serde(default)]
+    pub cargo_run_local: bool,
     /// Per-job rustc parallelism cap applied on the WORKER (issue #49).
     ///
     /// `total_slots` bounds concurrent *jobs* per worker, but cargo defaults
@@ -4226,6 +4235,7 @@ impl Default for CompilationConfig {
             bun_timeout_sec: default_bun_timeout(),
             external_timeout_enabled: default_external_timeout_enabled(),
             allow_local_fallback: default_allow_local_fallback(),
+            cargo_run_local: false,
             remote_build_jobs: RemoteBuildJobs::default(),
             remote_test_threads: RemoteTestThreads::default(),
         }

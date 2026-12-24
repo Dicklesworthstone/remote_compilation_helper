@@ -7747,6 +7747,207 @@ fn exec_require_remote_flag_outranks_force_local_config() {
     assert_eq!(run.envelope()["outcome"], "refused", "{context}");
 }
 
+/// GH #184: one setting keeps `cargo run` on this machine, whichever way it
+/// gets to rch. The program keeps its arguments, input and exit status. Every
+/// other build still needs a worker; none can be reached here.
+#[cfg(unix)]
+#[test]
+fn cargo_run_local_setting_decides_for_shim_exec_and_previews() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::Builder::new()
+        .prefix("rch-run-local-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let (home, config_dir) = (root.join("home"), root.join("config"));
+    let project = root.join("projects/app");
+    let project_config = project.join(".rch/config.toml");
+    let (tools, ran) = (root.join("tools"), root.join("ran"));
+    for dir in [
+        &home,
+        &config_dir,
+        &tools,
+        &project.join("src"),
+        &project.join(".rch"),
+        // Marks the top folder, so that the settings also hold in `src`.
+        &project.join(".git"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let real_cargo = tools.join("real-cargo");
+    for (path, body) in [
+        (
+            &real_cargo,
+            format!(
+                "#!/bin/sh\n[ \"$1\" != metadata ] || exit 1\n\
+                 {{ printf '[%s]' \"$@\"; cat; }} >> '{}'\nexit 7\n",
+                ran.display()
+            ),
+        ),
+        // `cargo +nightly run` reaches Cargo through `rustup run nightly`.
+        (
+            &tools.join("rustup"),
+            "#!/bin/sh\n[ \"$1 $2\" = 'run nightly' ] || exit 1\nshift 2\nexec \"$@\"\n".to_owned(),
+        ),
+    ] {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[general]\nsocket_path = \"{root}/absent.sock\"\n\
+             [self_healing]\nhook_starts_daemon = false\ndaemon_installs_hooks = false\n\
+             [output]\nvisibility = \"summary\"\n\
+             [path_topology]\ncanonical_root = \"{root}/projects\"\nalias_root = \"{root}/alias\"\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+
+    let rch = std::path::Path::new(env!("CARGO_BIN_EXE_rch"));
+    let shims = home.join(".rch/shims");
+    let path = std::env::join_paths([
+        shims.as_path(),
+        rch.parent().unwrap(),
+        &tools,
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+    ])
+    .unwrap();
+    let run = |program: &std::path::Path, args: &[&str]| {
+        let mut child = Command::new(program)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env("RCH_CONFIG_DIR", &config_dir)
+            .env("RCH_STATE_HOME", root.join("state"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("RCH_REAL_CARGO", &real_cargo)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_RESTART_ADMISSION_WAIT_SECS", "0")
+            .env("RUSTUP_TOOLCHAIN", "stable")
+            .current_dir(&project)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refused command ends without reading its input.
+        let _ = child.stdin.take().unwrap().write_all(b"typed");
+        child.wait_with_output().unwrap()
+    };
+    let shim = shims.join("cargo");
+    let installed = run(rch, &["shim", "install", "--no-toolchains"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let settings = [
+        // `config set`, value in the project's file, whether it is on.
+        (None, None, false),
+        (Some("true"), None, true),
+        (None, Some("false"), false),
+        (Some("false"), Some("true"), true),
+    ];
+    for (user, in_project, on) in settings {
+        if let Some(value) = user {
+            let set = run(
+                rch,
+                &["config", "set", "compilation.cargo_run_local", value],
+            );
+            assert!(set.status.success(), "{set:?}");
+        }
+        if let Some(value) = in_project {
+            std::fs::write(
+                &project_config,
+                format!("[compilation]\ncargo_run_local = {value}\n"),
+            )
+            .unwrap();
+        }
+        let context = format!("user {user:?}, project {in_project:?}");
+        for (args, received) in [
+            (&["run"][..], Some("[run]typed")),
+            (
+                &["r", "-p", "app", "--", "two words"][..],
+                Some("[r][-p][app][--][two words]typed"),
+            ),
+            (&["+nightly", "run"][..], Some("[run]typed")),
+            (&["build"][..], None),
+            (&["build", "--bin", "run"][..], None),
+            (&["test", "run"][..], None),
+            (&["nextest", "run"][..], None),
+        ] {
+            let through_exec = [&["exec", "--", "cargo"][..], args].concat();
+            for (program, args) in [(shim.as_path(), args), (rch, through_exec.as_slice())] {
+                // Only the shim forbids a local fallback by itself.
+                let mut words = args.to_vec();
+                if program == rch && !(on && received.is_some()) {
+                    words.insert(1, "--require-remote");
+                }
+                std::fs::write(&ran, "").unwrap();
+                let output = run(program, &words);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let context = format!("{context}: {} {words:?}: {stderr}", program.display());
+                let here = std::fs::read_to_string(&ran).unwrap();
+                match received.filter(|_| on) {
+                    Some(received) => {
+                        assert_eq!(here, received, "{context}");
+                        assert_eq!(output.status.code(), Some(7), "{context}");
+                        assert_contains(&stderr, "[RCH] local (compilation.cargo_run_local)");
+                    }
+                    None => {
+                        assert_eq!(here, "", "{context}");
+                        assert!(!output.status.success(), "{context}");
+                        assert!(!stderr.contains("cargo_run_local"), "{context}");
+                    }
+                }
+            }
+        }
+
+        // The previews give the same answer, also for a build in a list.
+        for (line, runs) in [
+            ("cargo run", true),
+            ("cd src && cargo build && cargo run 2>&1 | tail", true),
+            ("RCH_REQUIRE_REMOTE=1 cargo run", false),
+            ("cargo run && cargo build", false),
+        ] {
+            let output = run(rch, &["--json", "diagnose", line]);
+            let diagnosis: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let decision = &diagnosis["data"]["decision"];
+            let context = format!("{context}: {line}: {decision}");
+            assert_eq!(decision["would_intercept"], !(on && runs), "{context}");
+            assert_eq!(
+                decision["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("compilation.cargo_run_local"),
+                on && runs,
+                "{context}"
+            );
+        }
+        let output = run(rch, &["--json", "admit", "--", "cargo", "run"]);
+        let admission: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            admission["data"]["recommendation"] == "local",
+            on,
+            "{context}: {admission}"
+        );
+        // A caller who asks for a worker with the command never runs it here.
+        std::fs::write(&ran, "").unwrap();
+        let refused = run(rch, &["exec", "--require-remote", "--", "cargo", "run"]);
+        assert!(!refused.status.success(), "{context}: {refused:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "", "{context}");
+    }
+}
+
 /// The hook rewrites `cargo test > report` and `cargo test | tail`. The shell
 /// must get the streams of the remote program as it would from a local one.
 #[cfg(unix)]

@@ -127,6 +127,13 @@ impl<'a> ConfigDisplay<'a> {
         self.push_config_line(
             &mut lines,
             "  ",
+            "cargo_run_local",
+            &self.config.compilation.cargo_run_local.to_string(),
+            "compilation.cargo_run_local",
+        );
+        self.push_config_line(
+            &mut lines,
+            "  ",
             "remote_test_threads",
             &self.config.compilation.remote_test_threads,
             "compilation.remote_test_threads",
@@ -386,6 +393,12 @@ impl<'a> ConfigDisplay<'a> {
         );
         self.print_plain_value(
             console,
+            "cargo_run_local",
+            &self.config.compilation.cargo_run_local.to_string(),
+            "compilation.cargo_run_local",
+        );
+        self.print_plain_value(
+            console,
             "remote_test_threads",
             &self.config.compilation.remote_test_threads,
             "compilation.remote_test_threads",
@@ -562,6 +575,7 @@ mod tests {
                 bun_timeout_sec: 600,
                 external_timeout_enabled: true,
                 allow_local_fallback: true,
+                cargo_run_local: false,
                 remote_build_jobs: "auto".to_string(),
                 remote_test_threads: "slots".to_string(),
             },

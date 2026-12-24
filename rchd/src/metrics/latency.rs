@@ -9,6 +9,8 @@
 // Allow dead code for latency tracking types not yet integrated
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -127,8 +129,59 @@ fn unix_now_ms() -> u64 {
 /// The duration of the decision.
 pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> Duration {
     let duration = start.elapsed();
-    record_decision_duration(decision_type, duration);
+    record_decision_duration(decision_type, duration, None);
     duration
+}
+
+/// What one worker selection waited for. The latency log names it, because a
+/// duration alone does not tell which worker probe made a selection slow
+/// (bd-i4koc). The rest of the duration went elsewhere, for example to waiting
+/// for a CPU or a lock.
+#[derive(Debug, Default)]
+pub struct SelectionWaits(Mutex<BTreeMap<&'static str, Duration>>);
+
+impl SelectionWaits {
+    /// Await `future` and add its time to `cause`, also if it is dropped early.
+    pub async fn during<F: std::future::Future>(
+        &self,
+        cause: &'static str,
+        future: F,
+    ) -> F::Output {
+        struct Wait<'a>(&'a SelectionWaits, &'static str, Instant);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                *self.0.by_cause().entry(self.1).or_default() += self.2.elapsed();
+            }
+        }
+        let _wait = Wait(self, cause, Instant::now());
+        future.await
+    }
+
+    fn by_cause(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Duration>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Every cause that was waited for, however short.
+    #[cfg(test)]
+    pub fn causes(&self) -> Vec<&'static str> {
+        self.by_cause().keys().copied().collect()
+    }
+}
+
+impl std::fmt::Display for SelectionWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let waits = self
+            .by_cause()
+            .iter()
+            .filter(|(_, wait)| wait.as_millis() > 0)
+            .map(|(cause, wait)| format!("{cause} {} ms", wait.as_millis()))
+            .collect::<Vec<_>>();
+        if waits.is_empty() {
+            f.write_str("no worker")
+        } else {
+            f.write_str(&waits.join(", "))
+        }
+    }
 }
 
 /// The classification time a selection request reports in microseconds, as
@@ -149,12 +202,16 @@ fn reported_classification_duration(classification_us: Option<u64>) -> Option<Du
 /// latency. A request without one records nothing.
 pub fn record_reported_classification(classification_us: Option<u64>) {
     if let Some(duration) = reported_classification_duration(classification_us) {
-        record_decision_duration(DecisionType::Compilation, duration);
+        record_decision_duration(DecisionType::Compilation, duration, None);
     }
 }
 
 /// Record a decision that took `duration` and check budget compliance.
-fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
+fn record_decision_duration(
+    decision_type: DecisionType,
+    duration: Duration,
+    waits: Option<&SelectionWaits>,
+) {
     let duration_secs = duration.as_secs_f64();
     let duration_ms = duration_secs * 1000.0;
 
@@ -176,6 +233,7 @@ fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
                 decision_type = decision_type.label(),
                 duration_ms = format!("{:.3}", duration_ms),
                 budget_ms = budget_ms,
+                waited_for = waits.map(tracing::field::display),
                 suppressed,
                 "Decision latency budget violation"
             );
@@ -194,6 +252,7 @@ fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
                 decision_type = decision_type.label(),
                 duration_ms = format!("{:.3}", duration_ms),
                 panic_threshold_ms = panic_ms,
+                waited_for = waits.map(tracing::field::display),
                 suppressed,
                 "CRITICAL: Decision latency exceeded panic threshold"
             );
@@ -207,6 +266,7 @@ fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
 pub struct DecisionTimer {
     decision_type: DecisionType,
     start: Option<Instant>,
+    waits: Option<Arc<SelectionWaits>>,
 }
 
 impl DecisionTimer {
@@ -215,7 +275,20 @@ impl DecisionTimer {
         Self {
             decision_type,
             start: Some(Instant::now()),
+            waits: None,
         }
+    }
+
+    /// Name these waits if the decision takes too long.
+    pub fn naming(mut self, waits: Arc<SelectionWaits>) -> Self {
+        self.waits = Some(waits);
+        self
+    }
+
+    fn record(&self, start: Instant) -> Duration {
+        let duration = start.elapsed();
+        record_decision_duration(self.decision_type, duration, self.waits.as_deref());
+        duration
     }
 
     /// Get the elapsed time without stopping the timer.
@@ -229,7 +302,7 @@ impl DecisionTimer {
     pub fn stop(mut self) -> Duration {
         self.start
             .take()
-            .map(|start| record_decision_latency(self.decision_type, start))
+            .map(|start| self.record(start))
             .unwrap_or_default()
     }
 }
@@ -237,7 +310,7 @@ impl DecisionTimer {
 impl Drop for DecisionTimer {
     fn drop(&mut self) {
         if let Some(start) = self.start.take() {
-            let _ = record_decision_latency(self.decision_type, start);
+            self.record(start);
         }
     }
 }
@@ -300,6 +373,36 @@ mod tests {
         let _elapsed = timer.stop();
 
         assert_eq!(histogram.get_sample_count(), before + 1);
+    }
+
+    /// bd-i4koc: the log named only the duration, so nobody could tell which
+    /// worker probe had made a selection slow.
+    #[tokio::test]
+    async fn selection_waits_add_up_by_cause_and_survive_a_cancelled_wait() {
+        let _guard = test_guard!();
+        let waits = SelectionWaits::default();
+        assert_eq!(waits.to_string(), "no worker");
+
+        assert_eq!(waits.during("disk probe", async { 7 }).await, 7);
+        assert_eq!(waits.causes(), ["disk probe"]);
+
+        // The caller of a selection can leave while it waits.
+        for cause in ["toolchain check", "disk probe", "disk probe"] {
+            let endless = waits.during(cause, std::future::pending::<()>());
+            let left = tokio::time::timeout(Duration::from_millis(20), endless).await;
+            assert!(left.is_err());
+        }
+        let millis = |cause: &str| waits.by_cause()[cause].as_millis();
+        assert!(millis("toolchain check") >= 15);
+        assert!(millis("disk probe") >= 30);
+        assert_eq!(
+            waits.to_string(),
+            format!(
+                "disk probe {} ms, toolchain check {} ms",
+                millis("disk probe"),
+                millis("toolchain check")
+            )
+        );
     }
 
     /// bd-bjk4l: every `rch exec` before the fix sent `classification_us=0`

@@ -707,6 +707,7 @@ mod tests {
                 bun_timeout_sec: 600,
                 external_timeout_enabled: true,
                 allow_local_fallback: true,
+                cargo_run_local: false,
                 remote_build_jobs: "auto".to_string(),
                 remote_test_threads: "slots".to_string(),
             },
@@ -885,37 +886,47 @@ mod tests {
             Classification::compilation(CompilationKind::CargoBuild, 0.95, "cargo build");
 
         let mut config = rch_common::RchConfig::default();
-        assert!(build_diagnose_decision_with_config(&go_test, &config).would_intercept);
+        assert!(build_diagnose_decision_with_config(&go_test, &config, false).would_intercept);
 
         config.execution.allowlist = vec!["cargo".to_string()];
-        let decision = build_diagnose_decision_with_config(&go_test, &config);
+        let decision = build_diagnose_decision_with_config(&go_test, &config, false);
         assert!(!decision.would_intercept);
         assert!(
             decision.reason.contains("execution.allowlist"),
             "reason must name the gate: {}",
             decision.reason
         );
-        assert!(build_diagnose_decision_with_config(&cargo_build, &config).would_intercept);
+        assert!(build_diagnose_decision_with_config(&cargo_build, &config, false).would_intercept);
 
         config.general.force_local = true;
-        let decision = build_diagnose_decision_with_config(&cargo_build, &config);
+        let decision = build_diagnose_decision_with_config(&cargo_build, &config, false);
         assert!(!decision.would_intercept);
         assert!(decision.reason.contains("force_local"));
         config.general.force_local = false;
 
         config.general.enabled = false;
-        assert!(!build_diagnose_decision_with_config(&cargo_build, &config).would_intercept);
+        assert!(!build_diagnose_decision_with_config(&cargo_build, &config, false).would_intercept);
         config.general.enabled = true;
 
         // force_remote bypasses the confidence threshold, as in the hook.
         config.compilation.confidence_threshold = 0.99;
-        assert!(!build_diagnose_decision_with_config(&cargo_build, &config).would_intercept);
+        assert!(!build_diagnose_decision_with_config(&cargo_build, &config, false).would_intercept);
         config.general.force_remote = true;
-        assert!(build_diagnose_decision_with_config(&cargo_build, &config).would_intercept);
+        assert!(build_diagnose_decision_with_config(&cargo_build, &config, false).would_intercept);
+
+        // GH #184: the more specific setting outranks force_remote, and a
+        // request made with the command outranks the setting.
+        config.compilation.cargo_run_local = true;
+        let cargo_run = rch_common::classify_command("cargo run");
+        let decision = build_diagnose_decision_with_config(&cargo_run, &config, false);
+        assert!(!decision.would_intercept);
+        assert!(decision.reason.contains("compilation.cargo_run_local"));
+        assert!(build_diagnose_decision_with_config(&cargo_run, &config, true).would_intercept);
+        assert!(build_diagnose_decision_with_config(&cargo_build, &config, false).would_intercept);
 
         // Non-compilations are untouched by the gates.
         let not_build = Classification::not_compilation("ls");
-        let decision = build_diagnose_decision_with_config(&not_build, &config);
+        let decision = build_diagnose_decision_with_config(&not_build, &config, false);
         assert!(!decision.would_intercept);
         assert!(decision.reason.contains("not classified"));
     }

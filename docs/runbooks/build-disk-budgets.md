@@ -516,7 +516,7 @@ its CPU slots and the disks of the source and the target folder:
 - **There is not enough room.** The refusal is the same as before a launch, but
   nothing has been uploaded. As after a refused launch, the build goes to
   another worker or waits if it has a try left, and otherwise ends with exit
-  code 120. A build with a source receipt has only one try.
+  code 120.
 - **No answer within 20 seconds, or a worker that cannot hold room.** The build
   uploads as before, and the worker decides at the launch.
 

@@ -362,6 +362,10 @@ pub struct WorkerStatusInfo {
     pub used_slots: u32,
     /// Total slots.
     pub total_slots: u32,
+    /// CPU slots that other dispatchers' builds held at the worker's last
+    /// capacity report. Absent if the worker does not report them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots_held_elsewhere: Option<u32>,
     /// Speed score (0-100).
     pub speed_score: f64,
     /// Last measured health-check latency in milliseconds, if observed.
@@ -7997,6 +8001,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             circuit_state: circuit_str.to_string(),
             used_slots,
             total_slots,
+            slots_held_elsewhere: worker.last_slots_elsewhere().await,
             speed_score: worker.get_speed_score(),
             latency_ms: worker.last_latency_ms(),
             probe_times,
@@ -13931,6 +13936,10 @@ mod tests {
         // The pool summary shows the one slot that is really free.
         assert_eq!(handle_ready(&ctx).await.total_available_slots, 1);
         assert_eq!(worker.slots_held_elsewhere().await, 3);
+        // The status has the worker's own count. A client needs it to decide
+        // whether to wait for a worker that refused its build (bd-is4t8).
+        let status = handle_status(&ctx).await.unwrap();
+        assert_eq!(status.workers[0].slots_held_elsewhere, Some(7));
 
         let finish = async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -19124,6 +19133,7 @@ mod tests {
             circuit_state: "closed".to_string(),
             used_slots: 2,
             total_slots: 8,
+            slots_held_elsewhere: Some(3),
             speed_score: 95.5,
             latency_ms: Some(14),
             probe_times: Default::default(),
@@ -19151,6 +19161,7 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"id\":\"worker1\""));
         assert!(json.contains("\"used_slots\":2"));
+        assert!(json.contains("\"slots_held_elsewhere\":3"));
         assert!(json.contains("\"speed_score\":95.5"));
     }
 

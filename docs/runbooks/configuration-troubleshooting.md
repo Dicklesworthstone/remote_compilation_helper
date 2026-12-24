@@ -142,12 +142,13 @@ env | grep RCH
 
 `RCH_LOCAL_ONLY` and `RCH_BYPASS` are not read. To keep one project's builds
 local, set `[general] force_local = true` in its `.rch/config.toml`; to turn
-RCH off, use `RCH_ENABLED=false` or `[general] enabled = false`.
+RCH off, use `RCH_ENABLED=false` or `[general] enabled = false`. To keep only
+`cargo run` local, set `[compilation] cargo_run_local = true` (after v2.1.51).
 
 **If builds unexpectedly run locally, look for a leftover disable:**
 ```bash
 unset RCH_ENABLED
-rch config show --sources | grep -E 'enabled|force_local'
+rch config show --sources | grep -E 'enabled|force_local|cargo_run_local'
 ```
 
 ### Profiles

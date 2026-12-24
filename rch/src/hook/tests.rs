@@ -5488,6 +5488,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             pressure_critical: false,
             free_slots: 64,
             total_slots: 64,
+            reports_all_slots: false,
             speed_score: 100.0,
             memory_pressure: None,
             disk_free_gb: None,
@@ -5498,6 +5499,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             pressure_critical: false,
             free_slots: 4,
             total_slots: 4,
+            reports_all_slots: false,
             speed_score: 50.0,
             memory_pressure: None,
             disk_free_gb: None,
@@ -7412,7 +7414,19 @@ fn a_build_no_worker_started_outlives_its_attempts() {
         (Some("3"), (3, 5)),
         (Some("5"), (5, 5)),
     ] {
-        assert_eq!(remote_attempt_limits(configured), limits, "{configured:?}");
+        for receipt in [false, true] {
+            let budget = RemoteRetryBudget::new(
+                configured,
+                receipt,
+                Instant::now(),
+                RetryRestartWait::new(Duration::from_secs(60), true),
+            );
+            assert_eq!(
+                (budget.max_attempts, budget.spare_placements),
+                limits,
+                "{configured:?}, receipt: {receipt}"
+            );
+        }
     }
 
     let refused = |waits: bool| {
@@ -7451,24 +7465,50 @@ fn a_build_no_worker_started_outlives_its_attempts() {
         restart: RetryRestartWait::new(Duration::from_secs(60), true),
     };
     let ran = retry_budget_test_fault("worker", false);
-    for (name, faults, expected) in [
+    let topology = retry_budget_test_fault("worker", true);
+    for (name, receipt, faults, expected) in [
         (
             "refusals",
+            false,
             vec![&full, &slow, &slow, &full, &slow],
             vec![Some(2), Some(3), Some(3), Some(3), None],
         ),
         (
             "a build that ran on the last worker",
+            false,
             vec![&slow, &full, &slow, &ran],
             vec![Some(2), Some(3), Some(3), None],
         ),
         (
             "a caller that does not wait",
+            false,
             vec![&unwaited, &unwaited, &unwaited],
             vec![Some(2), Some(3), None],
         ),
+        // bd-1qu8a: a receipt command has the same tries until it starts.
+        (
+            "refusals of a receipt command",
+            true,
+            vec![&full, &topology, &slow, &slow, &full, &slow],
+            vec![Some(2), Some(2), Some(3), Some(3), Some(3), None],
+        ),
+        (
+            "a receipt command that may have run",
+            true,
+            vec![&ran],
+            vec![None],
+        ),
+        (
+            "a receipt command that may have run after a refusal",
+            true,
+            vec![&full, &ran],
+            vec![Some(2), None],
+        ),
     ] {
-        let mut budget = budget();
+        let mut budget = RemoteRetryBudget {
+            source_content_receipt: receipt,
+            ..budget()
+        };
         let next = faults
             .into_iter()
             .map(|fault| {
@@ -8090,7 +8130,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
 
 #[cfg(unix)]
 #[tokio::test]
-async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
+async fn a_build_without_another_try_does_not_query_the_daemon() {
     let _guard = test_guard!();
     let directory = tempfile::tempdir().unwrap().keep();
     let sockets = rch_common::testing::short_socket_dir();
@@ -8099,17 +8139,18 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
     let writer = retry_selection_test_lease(directory.join("lease.json"));
     let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
     let reporter = HookReporter::new(OutputVisibility::None);
-    for (topology_refusal, receipt) in [(false, false), (false, true), (true, true)] {
+    // A receipt command that may have run has tries left and does not use them.
+    for (receipt, max_attempts, spare_placements) in [(false, 1, 0), (true, 3, 5)] {
         let mut budget = RemoteRetryBudget {
             attempt: 1,
-            max_attempts: 1,
-            spare_placements: 0,
+            max_attempts,
+            spare_placements,
             source_content_receipt: receipt,
             full_workers: Vec::new(),
             waiting_since: Instant::now(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
-        let fault = retry_budget_test_fault("previous-worker", topology_refusal);
+        let fault = retry_budget_test_fault("previous-worker", false);
         let previous = writer.snapshot();
         let result = tokio::select! {
             result = try_retry_on_bigger_worker(
@@ -8118,7 +8159,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
                 &[], &[], true, &[],
                 &topology, false, &writer, Some(41), &reporter,
             ) => result.unwrap(),
-            _ = listener.accept() => panic!("exhausted or single-shot retry contacted the daemon"),
+            _ = listener.accept() => panic!("a build without another try contacted the daemon"),
         };
         assert!(matches!(result, RetryWorkerSelection::Exhausted));
         assert_eq!(budget.attempt, 1);
@@ -12226,6 +12267,10 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         /// Status requests that the daemon drops before it answers one.
         dropped_status: u32,
         spare_placements: u32,
+        /// The caller asked for a source-content receipt (bd-1qu8a).
+        receipt: bool,
+        /// Workers whose reports count every dispatcher's slots (bd-is4t8).
+        counting: &'static [&'static str],
     }
     let _guard = test_guard!();
     let live_checkout = || {
@@ -12292,6 +12337,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         placed: Some(("b", 1)),
         dropped_status: 0,
         spare_placements: 0,
+        receipt: false,
+        counting: &[],
     };
     let no_room = || disk_refused("admission", "free space cannot cover the reservations");
     // The caller allows only the worker that refused the build.
@@ -12307,6 +12354,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         placed: None,
         dropped_status: 0,
         spare_placements: 0,
+        receipt: false,
+        counting: &[],
     };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
@@ -12321,6 +12370,30 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             exchanges: &[("refused-a cores=4 wait", "refused-a")],
             placed: Some(("refused-a", 3)),
             ..only_worker("only worker has no disk room", no_room())
+        },
+        Case {
+            receipt: true,
+            exchanges: &[("refused-a cores=4 wait", "refused-a")],
+            placed: Some(("refused-a", 2)),
+            ..only_worker(
+                "only worker has no free CPU for a receipt command",
+                cpu_refused("capacity_busy"),
+            )
+        },
+        Case {
+            receipt: true,
+            placed: Some(("b", 2)),
+            ..full_worker("no disk room for a receipt command", no_room())
+        },
+        Case {
+            receipt: true,
+            others: &[("b", 0, 8)],
+            exchanges: &[("b cores=4", "b")],
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "unmeasured CPU for a receipt command",
+                cpu_refused("monitor_unavailable"),
+            )
         },
         Case {
             exchanges: &[("refused-a cores=4 wait", "refused")],
@@ -12384,6 +12457,48 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             ..only_worker(
                 "one is full and the other was too slow to check its disk",
                 disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
+        // Without a count, "full CPU spends an attempt" waits for b alone.
+        Case {
+            counting: &["refused-a"],
+            exchanges: &[
+                ("b cores=4", "busy"),
+                ("b,refused-a cores=4 wait", "refused-a"),
+            ],
+            placed: Some(("refused-a", 2)),
+            ..full_worker(
+                "a full worker has room before the busy one",
+                cpu_refused("capacity_busy"),
+            )
+        },
+        // Its report can miss the drive that is full, so rchd would offer it at
+        // once.
+        Case {
+            counting: &["refused-a"],
+            placed: Some(("b", 2)),
+            ..full_worker("a worker without disk room is not offered again", no_room())
+        },
+        Case {
+            attempt: 2,
+            full: &["full-c", "full-d"],
+            counting: &["full-c"],
+            others: &[("b", 3, 3), ("full-c", 0, 8), ("full-d", 0, 8)],
+            exchanges: &[("b cores=3", "busy"), ("b,full-c cores=3 wait", "b")],
+            placed: Some(("b", 3)),
+            ..full_worker(
+                "a larger full worker does not shut out the smaller busy one",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
+        Case {
+            queue_when_busy: false,
+            counting: &["refused-a"],
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "full and busy workers without queueing",
+                cpu_refused("capacity_busy"),
             )
         },
         Case {
@@ -12512,6 +12627,19 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             )
         },
         Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "connection lost before the upload",
+                ssh::lost_before_upload(
+                    anyhow::Error::new(crate::transfer::SshNeverLoggedIn(
+                        "kex_exchange_identification: read: Connection reset by peer".into(),
+                    )),
+                    &WorkerId::new("refused-a"),
+                )
+                .context("no source or execution grant was issued"),
+            )
+        },
+        Case {
             dropped_status: RETRY_STATUS_TRIES - 1,
             placed: Some(("b", 2)),
             ..full_worker("slow daemon", no_room())
@@ -12603,12 +12731,16 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         let workers = std::iter::once(&("refused-a", 0, 8))
             .chain(case.others)
             .map(|(id, used, total)| {
-                serde_json::json!({
+                let mut worker = serde_json::json!({
                     "id": id, "host": "worker.invalid", "user": "test",
                     "status": "healthy", "circuit_state": "closed",
                     "used_slots": used, "total_slots": total, "speed_score": 50.0,
                     "last_error": null
-                })
+                });
+                if case.counting.contains(id) {
+                    worker["slots_held_elsewhere"] = 8.into();
+                }
+                worker
             })
             .collect::<Vec<_>>();
         let status = serde_json::json!({
@@ -12713,14 +12845,26 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             attempt: case.attempt,
             max_attempts: 3,
             spare_placements: case.spare_placements,
-            source_content_receipt: false,
-            full_workers: case.full.iter().copied().map(WorkerId::new).collect(),
+            source_content_receipt: case.receipt,
+            full_workers: case
+                .full
+                .iter()
+                .map(|id| FullWorker {
+                    id: WorkerId::new(*id),
+                    lacked_cpu: true,
+                })
+                .collect(),
             waiting_since: Instant::now()
                 .checked_sub(Duration::from_secs(100))
                 .unwrap(),
             restart: RetryRestartWait::new(Duration::from_secs(60), case.queue_when_busy),
         };
-        let mut tried = budget.full_workers.clone();
+        let mut tried = case
+            .full
+            .iter()
+            .copied()
+            .map(WorkerId::new)
+            .collect::<Vec<_>>();
         tried.push(WorkerId::new("refused-a"));
         let refused = WorkerId::new("refused-a");
         let fault = if let Some(refusal) = case
@@ -12837,7 +12981,8 @@ fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence
         waiting_since: Instant::now(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
-    assert_eq!(budget.next_attempt(&fault), None);
+    // Nothing started, so even a receipt command may try elsewhere (bd-1qu8a).
+    assert_eq!(budget.next_attempt(&fault), Some(3));
     let result = Err(error);
     let report = remote_release_faults(&result, &worker);
     assert!(report.source_busy);
@@ -12875,6 +13020,15 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             RemotePipelineFailurePolicy::AllowLocalFallback
         );
         assert!(remote_pipeline_failure_summary(&worker, &error).contains("did not start"));
+        // Either way nothing ran. Only a full worker is worth waiting for.
+        assert_eq!(
+            PlacementRefusal::from_error(&error, true),
+            Some(PlacementRefusal {
+                preserve_attempt: false,
+                allow_queue_on_busy: reason == "capacity_busy",
+                cpu_busy: reason == "capacity_busy",
+            })
+        );
         let observed = ResourceRefusal::observed(&error, &worker);
         assert_eq!(observed, Some(ResourceRefusal::Cpu));
         let evidence = ExecRefusal::resource(observed.unwrap(), &error);
@@ -17537,7 +17691,9 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         "cargo test",
         TransferConfig::default(),
         Vec::new(),
-        true,
+        // A CARGO_PROFILE_*_DEBUG of whoever runs this suite would win over
+        // the pack.
+        false,
         None,
         &rch_common::CompilationConfig::default(),
         Some(&toolchain),
@@ -18101,6 +18257,31 @@ fn config_local_policy_matches_hook_semantics() {
         config_local_policy(&config, Some(CompilationKind::Job)),
         None
     );
+
+    // GH #184: `cargo run` alone stays here, unless the caller asks for a
+    // worker. Settings that cover every build keep their own reason.
+    let (run, build) = (
+        classify_command("cargo run"),
+        classify_command("cargo build"),
+    );
+    assert_eq!(command_local_policy(&config, &run, false), None);
+    config.compilation.cargo_run_local = true;
+    for allowed in ["cargo", "go"] {
+        config.execution.allowlist = vec![allowed.to_string()];
+        let elsewhere = config_local_policy(&config, run.kind);
+        assert_eq!(
+            command_local_policy(&config, &run, false),
+            Some(ConfigLocalPolicy::CargoRunLocal)
+        );
+        assert_eq!(command_local_policy(&config, &run, true), elsewhere);
+        assert_eq!(command_local_policy(&config, &build, false), elsewhere);
+    }
+    config.general.force_local = true;
+    assert_eq!(
+        command_local_policy(&config, &run, false),
+        Some(ConfigLocalPolicy::ForceLocal)
+    );
+    assert!(ConfigLocalPolicy::CargoRunLocal.overrides_require_remote());
 
     // Explicit config outranks a baked RCH_REQUIRE_REMOTE; the allowlist gate
     // does not (under strict remote it refuses instead of running locally).

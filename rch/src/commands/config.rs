@@ -23,7 +23,7 @@ const SUPPORTED_CONFIG_KEYS: &str = concat!(
     "timeouts.scale, transfer.verify_artifacts, ",
     "transfer.retrieval_staging_dir, transfer.retrieval_min_free_bytes, transfer.max_transfer_time_ms, ",
     "transfer.ssh_control_persist_secs, transfer.ssh_server_alive_interval_secs, ",
-    "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
+    "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.cargo_run_local, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
     "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
 );
@@ -143,6 +143,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 bun_timeout_sec: config.compilation.bun_timeout_sec,
                 external_timeout_enabled: config.compilation.external_timeout_enabled,
                 allow_local_fallback: config.compilation.allow_local_fallback,
+                cargo_run_local: config.compilation.cargo_run_local,
                 remote_build_jobs: config.compilation.remote_build_jobs.to_string(),
                 remote_test_threads: config.compilation.remote_test_threads.to_string(),
             },
@@ -381,6 +382,15 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
         format_with_source(
             "compilation.allow_local_fallback",
             &style.value(&config.compilation.allow_local_fallback.to_string()),
+            &value_sources
+        )
+    );
+    println!(
+        "  {} = {}",
+        style.key("cargo_run_local"),
+        format_with_source(
+            "compilation.cargo_run_local",
+            &style.value(&config.compilation.cargo_run_local.to_string()),
             &value_sources
         )
     );
@@ -1039,6 +1049,12 @@ pub(super) fn collect_value_sources(
         &mut values,
         "compilation.allow_local_fallback",
         config.compilation.allow_local_fallback.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "compilation.cargo_run_local",
+        config.compilation.cargo_run_local.to_string(),
         sources,
     );
     push_value_source(
@@ -1754,6 +1770,9 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
         "compilation.allow_local_fallback" => {
             config.compilation.allow_local_fallback = parse_bool(value, key)?;
         }
+        "compilation.cargo_run_local" => {
+            config.compilation.cargo_run_local = parse_bool(value, key)?;
+        }
         "compilation.remote_build_jobs" => {
             config.compilation.remote_build_jobs = rch_common::RemoteBuildJobs::parse(value)
                 .map_err(|reason| ConfigError::InvalidValue {
@@ -2092,6 +2111,10 @@ fn apply_config_reset(config_path: &Path, key: &str) -> Result<String> {
         "compilation.allow_local_fallback" => {
             config.compilation.allow_local_fallback = defaults.compilation.allow_local_fallback;
             config.compilation.allow_local_fallback.to_string()
+        }
+        "compilation.cargo_run_local" => {
+            config.compilation.cargo_run_local = defaults.compilation.cargo_run_local;
+            config.compilation.cargo_run_local.to_string()
         }
         "compilation.remote_build_jobs" => {
             config.compilation.remote_build_jobs = defaults.compilation.remote_build_jobs;
@@ -2445,6 +2468,7 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                         "bun_timeout_sec": config.compilation.bun_timeout_sec,
                         "external_timeout_enabled": config.compilation.external_timeout_enabled,
                         "allow_local_fallback": config.compilation.allow_local_fallback,
+                        "cargo_run_local": config.compilation.cargo_run_local,
                         "remote_build_jobs": config.compilation.remote_build_jobs,
                         "remote_test_threads": config.compilation.remote_test_threads,
                     },
@@ -2989,6 +3013,12 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         config.compilation.allow_local_fallback,
         defaults.compilation.allow_local_fallback,
         "compilation.allow_local_fallback"
+    );
+    diff_field!(
+        "compilation.cargo_run_local",
+        config.compilation.cargo_run_local,
+        defaults.compilation.cargo_run_local,
+        "compilation.cargo_run_local"
     );
     diff_field!(
         "compilation.remote_build_jobs",

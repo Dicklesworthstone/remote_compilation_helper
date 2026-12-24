@@ -134,6 +134,7 @@ entry per list and a few fields per entry:
 | Slots, all workers / free on workers taking builds now | `.data.daemon.daemon.slots_total`, `.slots_available` |
 | Slots in use | `[.data.daemon.workers[].used_slots] \| add` |
 | Per worker | `.data.daemon.workers[]` (`id`, `status`, `circuit_state`, `used_slots`, `total_slots`, `speed_score`, `pressure_*`) |
+| CPU slots other dispatchers' builds held at the worker's last report (after v2.1.51) | `.data.daemon.workers[].slots_held_elsewhere` |
 | Running / queued builds | `.data.daemon.active_builds \| length`, `.data.daemon.queued_builds \| length` |
 | Alerts (`state` is `active` or `cleared_pending_clean`) | `.data.daemon.alerts[]` |
 | Build totals over the retained history | `.data.daemon.stats` |
@@ -302,6 +303,11 @@ command, and the daemon's own worker selection time in
 sends no time, and neither does a retry on another worker. Older `rch`
 clients sent a 0 with every request instead of a measurement; the daemon
 ignores a 0.
+
+When a worker selection takes longer than its budget, the daemon logs it, at
+most once a minute. After v2.1.51, the field `waited_for` in that line names the
+worker probes that it waited for, for example `toolchain check 312 ms`. It says
+`no worker` if none took a millisecond.
 
 The `reason` label of `rch_local_fallback_reason_total` is the selection
 reason that left a build without a worker: `no_workers_configured`,

@@ -347,6 +347,9 @@ pub fn unavailable_remote_fallback(
     if config.general.force_local {
         return Ok("force_local");
     }
+    if config.compilation.cargo_run_local && classification.is_cargo_run() {
+        return Ok(crate::hook_decision::ConfigLocalPolicy::CARGO_RUN_LOCAL_REASON);
+    }
     if require_remote {
         return Err("RCH_REQUIRE_REMOTE");
     }
@@ -772,6 +775,36 @@ sh -c 'printf \"%s:%s\\n\" \"$RCH_CARGO_WRAPPER_BYPASS\" \"$RCH_CARGO_WRAPPER_OR
             assert_eq!(
                 unavailable_remote_fallback("echo hello", &config, Some("1"), None),
                 Err("RCH_REQUIRE_REMOTE"),
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_transport_keeps_cargo_run_local_only_by_its_setting() {
+        let mut config = fallback_config();
+        config.general.role = crate::BoxRole::Dispatcher;
+        config.compilation.allow_local_fallback = false;
+        for (setting, command, expected) in [
+            (false, "cargo run", Err("RCH_REQUIRE_REMOTE")),
+            (true, "cargo run", Ok("compilation.cargo_run_local")),
+            (
+                true,
+                "cargo +nightly r -- --port 80",
+                Ok("compilation.cargo_run_local"),
+            ),
+            (true, "cargo build", Err("RCH_REQUIRE_REMOTE")),
+            (true, "cargo test run", Err("RCH_REQUIRE_REMOTE")),
+            (
+                true,
+                "RCH_REQUIRE_REMOTE=1 cargo run",
+                Err("inline RCH_REQUIRE_REMOTE"),
+            ),
+        ] {
+            config.compilation.cargo_run_local = setting;
+            assert_eq!(
+                unavailable_remote_fallback(command, &config, Some("1"), None),
+                expected,
+                "{command} with cargo_run_local={setting}",
             );
         }
     }

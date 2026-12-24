@@ -199,9 +199,11 @@ pub(super) fn build_diagnose_decision(
 pub(super) fn build_diagnose_decision_with_config(
     classification: &rch_common::Classification,
     config: &rch_common::RchConfig,
+    caller_requires_remote: bool,
 ) -> DiagnoseDecision {
     if classification.is_compilation
-        && let Some(policy) = crate::hook::config_local_policy(config, classification.kind)
+        && let Some(policy) =
+            crate::hook::command_local_policy(config, classification, caller_requires_remote)
     {
         return DiagnoseDecision {
             would_intercept: false,
@@ -1728,7 +1730,16 @@ pub async fn diagnose(
         .map(|s| s.source.clone())
         .unwrap_or_else(|| "default".to_string());
 
-    let mut decision = build_diagnose_decision_with_config(&details.classification, &config);
+    // In a list or a pipeline the local policy is applied by `rch exec`, which
+    // sees one build and not the line.
+    let executed = Some(rch_common::classify_command(command))
+        .filter(|one| {
+            job_rule.is_none() && details.classification.is_compilation && one.is_compilation
+        })
+        .unwrap_or_else(|| details.classification.clone());
+    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some()
+        || preview.requires_remote();
+    let mut decision = build_diagnose_decision_with_config(&executed, &config, inline_strict);
     if preview.directory == crate::hook::ChainDirectory::Unknown {
         decision.reason.push_str(
             "; project, configuration and workers are those of the current folder, \
@@ -1738,9 +1749,7 @@ pub async fn diagnose(
     let strict = crate::hook::exec_requires_remote()
         || (details.classification.is_compilation
             && crate::hook::role_requires_remote(config.general.role));
-    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some()
-        || preview.requires_remote();
-    let local_policy = crate::hook::config_local_policy(&config, details.classification.kind);
+    let local_policy = crate::hook::command_local_policy(&config, &executed, inline_strict);
     let mut refused = !decision.would_intercept
         && (inline_strict
             || (job_rule.is_none()
@@ -2966,20 +2975,17 @@ pub async fn admit(
         caller_strict,
     )?;
     let job = pf.job_mode;
-    let kind = if job {
-        Some(rch_common::CompilationKind::Job)
-    } else {
-        rch_common::classify_command_detailed(command)
-            .classification
-            .kind
-    };
+    let classification = (!job).then(|| rch_common::classify_command(command));
+    let kind = classification
+        .as_ref()
+        .map_or(Some(rch_common::CompilationKind::Job), |one| one.kind);
     // Non-compilations exit before exec reads box policy. A disabled automatic
     // rule never delegates, so its own tool/result requirements do not apply.
     let eligible = job || pf.is_compilation;
-    let policy = if eligible {
-        crate::hook::config_local_policy(&config, kind)
-    } else {
-        None
+    let policy = match &classification {
+        _ if !eligible => None,
+        Some(one) => crate::hook::command_local_policy(&config, one, caller_strict),
+        None => crate::hook::config_local_policy(&config, kind),
     };
     if job_rule.is_some() && policy.is_some() {
         pf.proof_policy = caller_strict;
@@ -6974,7 +6980,7 @@ output_flag = "--output"
             vec![std::path::PathBuf::from("reports/current run")]
         );
         assert_eq!(rule.required_tools, vec!["cargo-mutants", "llvm-cov"]);
-        let decision = build_diagnose_decision_with_config(&details.classification, &config);
+        let decision = build_diagnose_decision_with_config(&details.classification, &config, false);
         assert!(decision.would_intercept);
         assert!(decision.reason.contains("mutants"));
         assert!(details.tiers.iter().any(|tier| {
@@ -7215,7 +7221,8 @@ output_flag = "--output"
             let command = "cargo mutants --workspace";
             let (details, rule) = classify_diagnostic_command(command, &config).unwrap();
             assert!(rule.is_some());
-            let decision = build_diagnose_decision_with_config(&details.classification, &config);
+            let decision =
+                build_diagnose_decision_with_config(&details.classification, &config, false);
             assert!(!decision.would_intercept);
             let (preflight, rule) =
                 prepare_admit_preflight(command, false, Vec::new(), Some(&config), true).unwrap();

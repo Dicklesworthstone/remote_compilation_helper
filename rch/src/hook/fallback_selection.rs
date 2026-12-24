@@ -46,6 +46,9 @@ pub(super) struct WorkerCapacitySnapshot {
     pub(super) free_slots: u32,
     /// Total CPU slots — a proxy for machine size / total RAM across the fleet.
     pub(super) total_slots: u32,
+    /// The worker counts the CPU slots of every dispatcher's builds, so the
+    /// daemon can tell when it is full and when it has room again.
+    pub(super) reports_all_slots: bool,
     /// 0-100 speed score.
     pub(super) speed_score: f64,
     /// Latest memory-pressure sample (0-100; lower means more free RAM). `None`
@@ -86,6 +89,7 @@ impl WorkerCapacitySnapshot {
             pressure_critical,
             free_slots: worker.total_slots.saturating_sub(worker.used_slots),
             total_slots: worker.total_slots,
+            reports_all_slots: worker.slots_held_elsewhere.is_some(),
             speed_score: worker.speed_score,
             memory_pressure: worker.pressure_memory_pressure,
             disk_free_gb: worker
@@ -399,6 +403,7 @@ mod tests {
             pressure_critical: false,
             free_slots,
             total_slots,
+            reports_all_slots: false,
             speed_score: 50.0,
             memory_pressure,
             disk_free_gb: None,
