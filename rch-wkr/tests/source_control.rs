@@ -46,6 +46,17 @@ fn nonblocking(fd: impl AsFd) {
     rustix::fs::fcntl_setfl(fd, flags | OFlags::NONBLOCK).unwrap();
 }
 
+/// After a write macOS itself marks the descriptor (`FWASWRITTEN`, 0x10000).
+/// No program can restore that bit, so it is left out of the comparison there.
+fn status_flags(fd: impl AsFd) -> OFlags {
+    let flags = rustix::fs::fcntl_getfl(fd).unwrap();
+    if cfg!(target_os = "macos") {
+        flags.difference(OFlags::from_bits_retain(0x1_0000))
+    } else {
+        flags
+    }
+}
+
 struct Running {
     child: Child,
     stdout: ChildStdout,
@@ -530,7 +541,7 @@ fn stalled_diagnostic_delivery_never_releases_readiness() {
         stdout.is_empty(),
         "readiness preceded full diagnostic delivery"
     );
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(status_flags(&write), original);
 }
 
 #[test]
@@ -569,8 +580,8 @@ fn delivery_restores_callers_shared_output_flags_on_success_and_refusal() {
             wait_child(&mut child.0, 5).code(),
             Some(if program.contains("invalid") { 73 } else { 0 })
         );
-        assert_eq!(rustix::fs::fcntl_getfl(&stdout_write).unwrap(), out_flags);
-        assert_eq!(rustix::fs::fcntl_getfl(&stderr_write).unwrap(), err_flags);
+        assert_eq!(status_flags(&stdout_write), out_flags);
+        assert_eq!(status_flags(&stderr_write), err_flags);
     }
 }
 
@@ -611,7 +622,7 @@ fn stalled_readiness_delivery_is_bounded_and_restores_flags() {
         .write_all(b"printf owned\n")
         .unwrap();
     assert_eq!(wait_child(&mut child.0, 5).code(), Some(73));
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(status_flags(&write), original);
 }
 
 #[test]
