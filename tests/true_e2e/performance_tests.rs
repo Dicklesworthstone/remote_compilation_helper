@@ -577,6 +577,37 @@ fn live_probe_project() -> anyhow::Result<(String, tempfile::TempDir)> {
     Ok((worker, project))
 }
 
+fn upload_events(stderr: &str) -> Vec<serde_json::Value> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| row["target"] == "rch::source_upload")
+        .map(|row| row["fields"].clone())
+        .collect()
+}
+
+// For deliveries with exactly one observed start and one admission.
+fn delivered_upload(
+    events: &[serde_json::Value],
+    wrapper: &str,
+    worker: &str,
+    build: u64,
+) -> anyhow::Result<u64> {
+    let admission = upload_accounting::Attempt {
+        worker,
+        build,
+        started: Some(true),
+    };
+    let uploads = upload_accounting::account(events, wrapper, &[admission])?;
+    anyhow::ensure!(
+        uploads.unknown_attempts == 0
+            && uploads.sent.upper == Some(uploads.sent.lower)
+            && uploads.unstarted.upper == Some(0),
+        "incomplete rsync evidence for {wrapper}: {uploads:?}"
+    );
+    Ok(uploads.sent.lower)
+}
+
 /// Run on a dispatcher with RCH_WORKER set to a dedicated Linux worker.
 /// A refused run or missing output fails this pilot. It never falls back to
 /// manual SSH, and its intentional failures are not successful build samples.
@@ -727,19 +758,10 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             .context("missing build")?
             .parse::<u64>()?;
         if trial < 3 {
-            let events: Vec<_> = stderr
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter(|row| row["target"] == "rch::source_upload")
-                .map(|row| row["fields"].clone())
-                .collect();
+            let events = upload_events(&stderr);
             if trial == 2 {
-                let sent = upload_accounting::reconcile(&events, &wrapper, 1, &worker, build)?;
-                ensure!(
-                    sent.exact,
-                    "incomplete rsync evidence for {nonce}: {sent:?}"
-                );
-                ensure!(sent.measured == receipt["transfer"]["upload_bytes"].as_u64());
+                let sent = delivered_upload(&events, &wrapper, &worker, build)?;
+                ensure!(Some(sent) == receipt["transfer"]["upload_bytes"].as_u64());
             } else {
                 ensure!(events.is_empty(), "unexpected control diagnostics");
             }
@@ -852,6 +874,8 @@ fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
     let start = |nonce: &str, exit: &str, lost: bool| -> anyhow::Result<Child> {
         let mut command = Command::new(rch);
         command
+            .env("RUST_LOG", "warn,rch::source_upload=debug")
+            .env("RCH_LOG_FORMAT", "json")
             .current_dir(project.path())
             .args(["--json", "exec", "--worker", &worker, "--require-remote"])
             .args(["--job", "--result-dir", &format!("report-{nonce}"), "--"])
@@ -914,7 +938,31 @@ fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
             && job["job_result"]["delivery"] == "delivered",
         "{lost}: {shown}"
     );
-    eprintln!("lost={lost} wrapper={wrapper} kept={kept}");
+    // Both jobs used the same worker. Reconcile the lost stdout against
+    // the durable admission, with the other job's events mixed in twice.
+    let mut events = upload_events(&stderr);
+    let kept_events = upload_events(&String::from_utf8_lossy(&second.stderr));
+    events.extend_from_slice(&kept_events);
+    events.reverse();
+    events.extend(kept_events);
+    let build = |owner: &Value| -> anyhow::Result<u64> {
+        Ok(owner["remote_build_id"]
+            .as_str()
+            .context("missing remote build")?
+            .parse()?)
+    };
+    let lost_sent = delivered_upload(&events, wrapper, &worker, build(job)?)?;
+    let kept_wrapper = receipt["admission"]["local_wrapper_id"]
+        .as_str()
+        .context("missing second wrapper")?;
+    let kept_sent = delivered_upload(
+        &events,
+        kept_wrapper,
+        &worker,
+        build(&receipt["admission"])?,
+    )?;
+    ensure!(lost_sent > 0 && Some(kept_sent) == receipt["transfer"]["upload_bytes"].as_u64());
+    eprintln!("lost={lost} wrapper={wrapper} sent={lost_sent} kept={kept} sent={kept_sent}");
     Ok(())
 }
 

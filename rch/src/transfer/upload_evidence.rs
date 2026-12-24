@@ -418,10 +418,56 @@ mod private_delivery {
         command
     }
 
+    // Discard the response stream. Recover the decision only from the
+    // attempt-specific durable receipt, without starting a second payload.
+    fn receipt_decision(
+        root: &Path,
+        budget: BuildDiskBudget,
+        build: u64,
+        body: &str,
+    ) -> Result<bool> {
+        let pipeline = TransferPipeline::new(
+            root.join("target"),
+            "private".into(),
+            "abcdef".into(),
+            Default::default(),
+        )
+        .with_build_id(Some(build))
+        .with_disk_budget(Some(budget));
+        let receipt = root.join(format!("receipt-{build}"));
+        let status = supervisor(
+            root,
+            budget,
+            &format!("{}_DISK_BUDGET:", pipeline.deadline_marker),
+            &receipt,
+            body,
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+        let text = fs::read_to_string(receipt)?;
+        let mut decisions = text.split_inclusive('\n').filter_map(|line| {
+            if let Some(failure) = pipeline.parse_disk_budget_marker(line) {
+                failure.is_prelaunch_admission_refusal().then_some(false)
+            } else {
+                pipeline
+                    .parse_complete_disk_usage(line)
+                    .filter(|usage| usage.exit_code == Some(0))
+                    .map(|_| true)
+            }
+        });
+        let started = decisions.next().context("missing typed decision")?;
+        ensure!(decisions.next().is_none(), "multiple decisions");
+        ensure!(
+            status.code() == Some(if started { 0 } else { 120 }),
+            "{text}"
+        );
+        Ok(started)
+    }
+
     // Both dispatchers selected an idle endpoint. Start a competing build
     // only after sync, and hold it until the second supervisor has decided.
     fn decide(root: &Path, budget: BuildDiskBudget, build: u64, race: bool) -> Result<bool> {
-        let target = root.join("target");
         let stop = root.join(format!("stop-{build}"));
         let mut competitor = if race {
             let body = format!(
@@ -454,43 +500,36 @@ mod private_delivery {
         } else {
             None
         };
-        let pipeline = TransferPipeline::new(
-            target,
-            "private".into(),
-            "abcdef".into(),
-            Default::default(),
-        )
-        .with_build_id(Some(build))
-        .with_disk_budget(Some(budget));
-        let receipt = root.join(format!("receipt-{build}"));
-        let output = supervisor(
+        let started = receipt_decision(
             root,
             budget,
-            &format!("{}_DISK_BUDGET:", pipeline.deadline_marker),
-            &receipt,
+            build,
             "echo start >>../starts; cat ../root-0/input ../root-1/input >../published",
-        )
-        .output()?;
+        )?;
+        ensure!(started != race);
         if let Some(other) = competitor.as_mut() {
+            // A separate pinned request encounters the very same holder
+            // before rsync. Prove the marker and destination both work by
+            // running that exact transfer after the holder leaves.
+            let upload = format!(
+                "echo start >>receiver-{build}; exec rsync -a -- ../../src-0/input pinned-{build}"
+            );
+            let marker = root.join(format!("target/receiver-{build}"));
+            let dest = root.join(format!("target/pinned-{build}"));
+            ensure!(!receipt_decision(root, budget, build + 100, &upload)?);
+            ensure!(!marker.try_exists()? && !dest.try_exists()?);
             fs::write(stop, b"go")?;
             ensure!(other.wait()?.success());
-        }
-        let text = fs::read_to_string(receipt)?;
-        if race {
-            ensure!(output.status.code() == Some(120), "{output:?}");
-            let failure = text
-                .split_inclusive('\n')
-                .find_map(|line| pipeline.parse_disk_budget_marker(line))
-                .context("missing typed failure")?;
-            ensure!(failure.is_prelaunch_admission_refusal());
+            ensure!(receipt_decision(root, budget, build + 200, &upload)?);
+            ensure!(fs::read(marker)? == b"start\n");
+            ensure!(fs::read(dest)? == fs::read(root.join("root-0/input"))?);
             ensure!(!root.join("starts").try_exists()? && !root.join("published").try_exists()?);
             ensure!(probe(root)?.build_disk_reservations_v1.is_empty());
-            Ok(false)
+            eprintln!("pinned before_release_starts=0 after_release_starts=1");
         } else {
-            ensure!(output.status.success(), "{output:?}");
             ensure!(fs::read(root.join("starts"))? == b"start\n");
-            Ok(true)
         }
+        Ok(started)
     }
 
     // Read the original endpoint report without calling the client parser.
@@ -587,7 +626,8 @@ mod private_delivery {
         let root = dir.path().canonicalize()?;
         let a = root.join("a");
         let b = root.join("b");
-        for endpoint in [&a, &b] {
+        let control = root.join("control");
+        for endpoint in [&control, &a, &b] {
             for subdir in ["target", "root-0", "root-1"] {
                 fs::create_dir_all(endpoint.join(subdir))?;
             }
@@ -615,6 +655,20 @@ mod private_delivery {
             growth_limit_bytes: None,
             warm_policy: None,
         };
+        // Establish a successful publication with the same files, options
+        // and budget before inducing any contention.
+        let wrapper = uuid::Uuid::new_v4().to_string();
+        let payloads = [wrapper.repeat(100), wrapper.repeat(300)];
+        let digest = blake3::hash(payloads.concat().as_bytes());
+        for (i, payload) in payloads.iter().enumerate() {
+            let src = root.join(format!("src-{i}")).join("input");
+            fs::create_dir_all(src.parent().unwrap())?;
+            fs::write(&src, payload)?;
+            let dest = control.join(format!("root-{i}"));
+            execute_source_rsync_attempt(rsync(&src, &dest, i == 1), None).await?;
+        }
+        ensure!(decide(&control, budget, 100, false)?);
+        ensure!(blake3::hash(&fs::read(control.join("published"))?) == digest);
         let log = tempfile::NamedTempFile::new()?;
         let writer = log.reopen()?;
         let logs = tracing_subscriber::fmt()
@@ -623,9 +677,7 @@ mod private_delivery {
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
         let _logs = tracing::subscriber::set_default(logs);
-        let wrapper = uuid::Uuid::new_v4().to_string();
-        let payloads = [wrapper.repeat(100), wrapper.repeat(300)];
-        let digest = blake3::hash(payloads.concat().as_bytes());
+        let mut admissions = Vec::new();
         let mut sent = Vec::new();
         for (index, (id, endpoint, race)) in [("a", &a, true), ("a", &a, true), ("b", &b, false)]
             .into_iter()
@@ -645,8 +697,6 @@ mod private_delivery {
                 let mut total = 0u64;
                 for (i, payload) in payloads.iter().enumerate() {
                     let src = root.join(format!("src-{i}")).join("input");
-                    fs::create_dir_all(src.parent().unwrap())?;
-                    fs::write(&src, payload)?;
                     let dest = endpoint.join(format!("root-{i}"));
                     let key = Transfer::begin(Some(i), Source::Rsync, 1);
                     let output =
@@ -662,42 +712,81 @@ mod private_delivery {
                     );
                 }
                 synced(2);
+                let synced_at = started.elapsed();
                 let launched = decide(endpoint, budget, build, race)?;
-                Ok::<_, anyhow::Error>((total, launched))
+                Ok::<_, anyhow::Error>((total, launched, synced_at))
             };
             let (result, trace) = observe(&wrapper, ordinal, id, build, operation).await;
-            let (total, launched) = result?;
+            let (total, launched, sync_time) = result?;
             trace.context("no trace")?.finish(if launched {
                 "completed"
             } else {
                 "disk_admission_refused"
             });
+            let elapsed = started.elapsed();
             let mut events: Vec<Value> = fs::read_to_string(log.path())?
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).map(|row| row["fields"].clone()))
                 .collect::<Result<_, _>>()?;
             events.reverse();
             events.push(events[0].clone());
-            let replay =
-                |rows: &[Value]| upload_accounting::reconcile(rows, &wrapper, ordinal, id, build);
-            let observed = replay(&events)?;
-            ensure!(observed.exact && observed.measured == Some(total));
-            let missing = events.remove(1);
-            ensure!(missing["event"] == "sample");
-            let partial = replay(&events)?;
-            ensure!(!partial.exact && partial.measured.is_some_and(|n| n < total));
-            eprintln!(
-                "attempt={ordinal} worker={id} started={launched} sent={total} elapsed_us={}",
-                started.elapsed().as_micros()
-            );
+            admissions.push(upload_accounting::Attempt {
+                worker: id,
+                build,
+                started: Some(launched),
+            });
             sent.push(total);
+            let cumulative = sent.iter().copied().sum::<u64>();
+            let refused = cumulative - if launched { total } else { 0 };
+            let replay = |rows: &[Value]| upload_accounting::account(rows, &wrapper, &admissions);
+            let observed = replay(&events)?;
+            ensure!(observed.unknown_attempts == 0);
+            ensure!(observed.sent.lower == cumulative && observed.sent.upper == Some(cumulative));
+            ensure!(
+                observed.unstarted.lower == refused && observed.unstarted.upper == Some(refused)
+            );
+            if launched {
+                // Losing the terminal response leaves launch uncertain.
+                // Recovering it narrows only the non-start interval.
+                let mut lost = admissions.clone();
+                lost[index].started = None;
+                let uncertain = upload_accounting::account(&events, &wrapper, &lost)?;
+                ensure!(uncertain.sent == observed.sent && uncertain.unknown_attempts == 1);
+                ensure!(uncertain.unstarted.lower == refused);
+                ensure!(uncertain.unstarted.upper == Some(cumulative));
+                let gap: Vec<_> = events
+                    .iter()
+                    .filter(|e| e["pipeline_attempt"] != 1)
+                    .cloned()
+                    .collect();
+                let absent = replay(&gap)?;
+                ensure!(absent.unknown_attempts == 1);
+                ensure!(absent.sent.lower == sent[1] + total && absent.sent.upper.is_none());
+                ensure!(absent.unstarted.lower == sent[1] && absent.unstarted.upper.is_none());
+                ensure!(observed.sent.lower - total == sent[0] + sent[1]);
+                eprintln!(
+                    "final_only={total} recovered={observed:?} lost_ack={uncertain:?} gap={absent:?}"
+                );
+            }
+            let sample = events
+                .iter()
+                .position(|row| row["event"] == "sample" && row["pipeline_attempt"] == ordinal)
+                .context("missing sample")?;
+            let missing = events.remove(sample)["bytes"]
+                .as_u64()
+                .context("missing count")?;
+            let partial = replay(&events)?;
+            ensure!(partial.unknown_attempts == 1 && partial.sent.upper.is_none());
+            ensure!(partial.sent.lower == cumulative - missing);
+            eprintln!(
+                "attempt={ordinal} worker={id} eligible=true started={launched} sent={total} sync_us={} fixture_us={}",
+                sync_time.as_micros(),
+                elapsed.as_micros()
+            );
         }
         ensure!(blake3::hash(&fs::read(b.join("published"))?) == digest);
-        // Keep the final observation and number of attempts fixed. A
-        // repeated transfer can copy zero files and still cost bytes.
+        // The second transfer copied zero files but still cost bytes.
         ensure!(sent[0] > sent[1] && sent[1] > 0);
-        ensure!(sent[0] + sent[2] != sent[1] + sent[2]);
-        ensure!(sent.iter().sum::<u64>() > sent[2]);
         Ok(())
     }
 }
