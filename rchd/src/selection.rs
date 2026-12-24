@@ -1454,11 +1454,10 @@ impl WorkerSelector {
             };
         }
 
-        // A running or a previous clean-overlay job can keep its pooled pair
-        // occupied across invocation IDs. Prefer an independent worker, but
-        // keep the entire admitted set available if even the last circuit probe
-        // races us. Never expand a caller's allow-set or fence the ordinary
-        // mirror.
+        // A previous clean-overlay job can leave its pooled pair occupied
+        // across invocation IDs. Prefer an independent worker, but keep the
+        // entire admitted set available if even the last circuit probe races
+        // us. Never expand a caller's allow-set or fence the ordinary mirror.
         let mut deferred = Vec::new();
         if request.isolated_source
             && eligible.len() > 1
