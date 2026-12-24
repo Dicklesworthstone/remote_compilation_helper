@@ -9,6 +9,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Synchronous PreToolUse frontend for Remote Compilation Helper"
+# src/main.rs takes config.rs from the rch crate by #[path], and a published
+# package cannot carry a file outside its own folder (bd-sl4xf). Releases ship
+# rch-hook as a binary beside rch.
+publish = false
 
 [[bin]]
 name = "rch-hook"
