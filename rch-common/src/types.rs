@@ -1465,8 +1465,9 @@ pub struct ReleaseRequest {
     /// after confirmed teardown. Never complete-build or retained-pool proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_peak_growth_bytes: Option<u64>,
-    /// Growth of a build that ended by itself after its worker had raised its
-    /// disk budget. A lower bound for the next budget, like the field above.
+    /// Growth of a build that ended by itself and has no `disk_observation`. A
+    /// lower bound for the next budget, like the field above. The name is older:
+    /// 2.1.51 sends and accepts it only if the worker had raised the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_raised_growth_bytes: Option<u64>,
     /// Whether the worker stopped the build because it outgrew its budget.

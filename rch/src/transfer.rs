@@ -1583,7 +1583,8 @@ pub(crate) struct RemoteBuildDiskUsage {
     max_growth_bytes: u64,
     min_free_bytes: u64,
     pub(crate) peak_output_bytes: u64,
-    peak_growth_bytes: u64,
+    /// What the worker charged the build with against its budget.
+    pub(crate) peak_growth_bytes: u64,
     /// Present only if the worker raised the budget while the build ran.
     #[serde(default)]
     granted_growth_bytes: Option<u64>,
@@ -1605,11 +1606,6 @@ pub(crate) struct RemoteBuildDiskUsage {
 }
 
 impl RemoteBuildDiskUsage {
-    /// What the build grew by, if the worker had to raise its budget for it.
-    pub(crate) fn raised_growth(&self) -> Option<u64> {
-        self.granted_growth_bytes.map(|_| self.peak_growth_bytes)
-    }
-
     pub(crate) fn supervisor_wait(&self) -> Option<rch_common::process_identity::SupervisorWait> {
         use rch_common::process_identity::SupervisorWait;
         use serde::Deserialize as _;

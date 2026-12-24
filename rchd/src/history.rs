@@ -252,9 +252,9 @@ pub struct BuildCompletion {
     pub bytes_transferred: Option<u64>,
     /// Attributed peak allocated output, including the starting artifact pool.
     pub disk_peak_output_bytes: Option<u64>,
-    /// Per-job growth from a settled worker-supervisor failure, or of a build
-    /// that outgrew its budget with its worker's leave. This is only a lower
-    /// bound and never establishes a successful cold or warm footprint.
+    /// Per-job growth from a settled worker-supervisor failure, or of a
+    /// finished build that has no observation. This is only a lower bound and
+    /// never establishes a successful cold or warm footprint.
     pub disk_peak_growth_bytes: Option<DiskGrowth>,
     /// Complete, versioned allocation and retained-pool observations. These
     /// never replace cold evidence without a worker-validated pool condition.
@@ -1891,9 +1891,10 @@ impl BuildHistory {
     /// establishes complete cold evidence; a warmed run alone retains the cold
     /// prior unless a separate, exact retained-pool proof qualifies a warm
     /// allowance.
-    /// Total-only receipts cannot establish either kind of evidence. Settled
-    /// supervisor failures and eligible unshared filesystem deltas remain
+    /// Total-only receipts cannot establish either kind of evidence. Growth
+    /// without an observation and eligible unshared filesystem deltas remain
     /// incomplete lower bounds; neither can prove a successful cold footprint.
+    /// The growth comes first: other machines' builds write to the same disk.
     fn learn_footprint(
         &self,
         state: &ActiveBuildState,
@@ -4514,11 +4515,9 @@ impl BuildHistory {
             ));
         }
         if let Some(growth) = disk_growth.map(DiskGrowth::bytes) {
-            let admitted = u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB;
             let valid = state.location == BuildLocation::Remote
-                // Stopped by its supervisor, or ended by itself on a budget
-                // that its worker had raised.
-                && (exit_code == 137 || growth > admitted)
+                // A supervisor that stops a build ends it with 137.
+                && (exit_code == 137 || matches!(disk_growth, Some(DiskGrowth::Reached(_))))
                 && cancellation.is_none()
                 && disk_observation.is_none()
                 && growth <= i64::MAX as u64
@@ -7389,6 +7388,61 @@ mod tests {
                 None,
                 "unqualified deltas and pool totals cannot establish exact attribution"
             );
+            if let Some(neighbour) = neighbour {
+                finish_owned(&history, &neighbour, 130);
+            }
+        }
+    }
+
+    /// bd-xpan4.10: free space also falls by what the builds of other machines
+    /// write, and beside another build of this daemon the drop is not used.
+    #[tokio::test]
+    async fn a_finished_build_teaches_its_measured_growth_and_not_the_free_space_drop() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let command = "cargo test --workspace";
+        let budget = rch_common::BuildDiskBudget::cold_for_command(command).unwrap();
+        // More than the default estimate, so that it shows, and within budget.
+        let growth = budget.max_growth_bytes / GIB - 1;
+        for (shared, exit_code) in [(false, 0), (false, 101), (true, 0), (true, 101)] {
+            let history = BuildHistory::new(20);
+            let endpoint = warm_test_endpoint().await;
+            let admit = |project, owner| {
+                let request = warm_test_request(project, command);
+                warm_test_admit(&history, &endpoint, &request, budget, owner, 220.0).unwrap()
+            };
+            let active = admit("finished", "finished-owner");
+            let neighbour = shared.then(|| admit("other-project", "neighbour"));
+            assert_eq!(history.active_build(active.id).unwrap().disk_shared, shared);
+            history.observe_build_disk(&active.worker_id, 100, Instant::now());
+            record_test_execution(&history, &active);
+            let complete = |disk_growth| {
+                history.complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    BuildCompletion {
+                        disk_peak_output_bytes: Some(80 * GIB),
+                        disk_peak_growth_bytes: Some(disk_growth),
+                        ..disk_budget_completion(exit_code)
+                    },
+                )
+            };
+            // A supervisor that stops a build ends it with 137.
+            assert!(complete(DiskGrowth::Stopped(growth * GIB)).is_err());
+            assert!(
+                complete(DiskGrowth::Reached(growth * GIB))
+                    .unwrap()
+                    .is_some()
+            );
+            let learned = history.footprint_snapshot("finished", Some(command));
+            assert_eq!(
+                learned.learned_gib,
+                Some(growth as f64),
+                "shared {shared}, exit {exit_code}"
+            );
+            for record in &learned.records {
+                assert_eq!((record.sample_count, record.complete_sample_count), (1, 0));
+            }
             if let Some(neighbour) = neighbour {
                 finish_owned(&history, &neighbour, 130);
             }

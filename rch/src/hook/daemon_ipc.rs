@@ -1221,8 +1221,8 @@ pub(crate) struct ReleaseFaults<'a> {
     /// Additional allocation lower bound from a settled, started disk failure.
     /// This never supplies a complete build or retained-pool observation.
     pub(crate) disk_peak_growth_bytes: Option<u64>,
-    /// Growth of a build that ended by itself after its worker raised its
-    /// budget. Older daemons ignore it, and offered no such raise.
+    /// Growth of a build that ended by itself and has no observation. Daemons
+    /// before 2.1.51 ignore it, and 2.1.51 uses it only above the budget.
     pub(crate) disk_raised_growth_bytes: Option<u64>,
     /// Whether outgrowing its budget is why the worker stopped the build,
     /// and not the protected floor or lost monitoring.

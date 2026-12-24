@@ -6559,15 +6559,9 @@ fn validate_failed_disk_growth(request: &ReleaseRequest) -> Result<()> {
     Ok(())
 }
 
-/// What the build grew by. For one that ended by itself, only growth past what
-/// it was admitted with counts: its worker must have raised its budget
-/// (bd-vc7ab). A value that shows no such raise teaches nothing, and must not
-/// cost the release.
-fn disk_growth(
-    ctx: &DaemonContext,
-    request: &ReleaseRequest,
-    build_id: u64,
-) -> Option<crate::history::DiskGrowth> {
+/// What the build grew by. An impossible value from one that ended by itself
+/// teaches nothing, and must not cost the release.
+fn disk_growth(request: &ReleaseRequest) -> Option<crate::history::DiskGrowth> {
     use crate::history::DiskGrowth::{Reached, Stopped};
     if let Some(growth) = request.disk_peak_growth_bytes {
         return Some(match request.disk_growth_stopped {
@@ -6578,9 +6572,7 @@ fn disk_growth(
         });
     }
     let growth = request.disk_raised_growth_bytes?;
-    let admitted = ctx.history.active_build(build_id)?.disk_headroom_gib;
     (request.disk_observation.is_none()
-        && growth > u64::from(admitted) * rch_common::BuildDiskBudget::GIB
         && request
             .disk_peak_output_bytes
             .is_some_and(|peak| growth <= peak && peak <= i64::MAX as u64))
@@ -6731,7 +6723,7 @@ async fn handle_release_worker_from(
                     duration_ms: request.duration_ms,
                     bytes_transferred: request.bytes_transferred,
                     disk_peak_output_bytes: request.disk_peak_output_bytes,
-                    disk_peak_growth_bytes: disk_growth(ctx, &request, build_id),
+                    disk_peak_growth_bytes: disk_growth(&request),
                     disk_observation: request.disk_observation,
                     timing: request.timing,
                     cancellation: None,
@@ -11526,26 +11518,30 @@ mod tests {
         assert_eq!(whole.max_growth_bytes, 6 * gib);
     }
 
-    /// bd-vc7ab: the worker raised the budget and the build ended by itself.
-    /// Without its growth the next one would have to ask all over again.
+    /// bd-xpan4.10: what a build grew by is on record whether or not its worker
+    /// had to raise the budget. If it had, the next one would otherwise have to
+    /// ask all over again (bd-vc7ab).
     #[tokio::test]
-    async fn a_build_that_outgrew_its_budget_teaches_the_next_estimate() {
+    async fn a_finished_build_teaches_the_next_estimate_what_it_grew_by() {
         let _guard = test_guard!();
         let gib = rch_common::BuildDiskBudget::GIB;
-        for (outcome, growth, next_start) in [
-            ("exit_code=0&disk_raised_growth_bytes=", 24, 15),
-            ("exit_code=101&disk_raised_growth_bytes=", 24, 15),
+        // Recorded for the exact command and for its family.
+        for (outcome, growth, records, next_start) in [
+            ("exit_code=0&disk_raised_growth_bytes=", 24, 2, 15),
+            ("exit_code=101&disk_raised_growth_bytes=", 24, 2, 15),
             // The workload was killed for memory. Its budget did not end it.
-            ("exit_code=137&disk_raised_growth_bytes=", 24, 15),
+            ("exit_code=137&disk_raised_growth_bytes=", 24, 2, 15),
             // Nor did it end this one: another program filled the disk.
             (
                 "exit_code=137&worker_fault=1&disk_growth_stopped=0&disk_peak_growth_bytes=",
                 24,
+                2,
                 15,
             ),
-            // No raise was needed for this much, so it says nothing new, and
-            // the release still counts.
-            ("exit_code=0&disk_raised_growth_bytes=", 9, 10),
+            // Within its budget. One such run does not lower the default.
+            ("exit_code=0&disk_raised_growth_bytes=", 9, 2, 10),
+            // More than its whole output is impossible, but the release counts.
+            ("exit_code=0&disk_raised_growth_bytes=", 31, 0, 10),
         ] {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("w", 8)).await;
@@ -11561,6 +11557,12 @@ mod tests {
             let next = handle_select_worker_dry_run(&ctx, &request).await;
             let next = next.worker.unwrap().disk_budget.unwrap();
             assert_eq!(next.max_growth_bytes, next_start * gib, "{outcome}{growth}");
+            let book = ctx
+                .history
+                .footprint_snapshot("raised", request.command.as_deref());
+            let sizes: Vec<_> = book.records.iter().map(|row| row.high_water_gib).collect();
+            let expected = vec![Some(growth as f64); records];
+            assert_eq!(sizes, expected, "{outcome}{growth}");
         }
         for invalid in [
             "disk_raised_growth_bytes=1&disk_raised_growth_bytes=1",

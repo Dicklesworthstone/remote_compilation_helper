@@ -113,6 +113,13 @@ baseline on an unshared disk. Failed builds, measurements with a nonempty
 baseline and unshared free-space deltas can raise the estimate. A total output
 size alone cannot establish growth.
 
+The worker loses the complete measurement of a build when a file disappears
+while it reads the output folder, or when there are more than 100,000 files.
+Most large builds meet one of the two. It still knows how much the build grew,
+and the daemon learns from that number. The drop in free space counts only if
+the worker or the client does not report one, because builds of other machines
+write to the same disk.
+
 The default stops applying once the project has eight unexpired measurements of
 the same command kind and scope. If the largest of them is below the default,
 the estimate is that largest growth, or the command's own if that is larger.
@@ -164,7 +171,7 @@ than the operator allows. The build is stopped with `RCH-E330` and reason
 which of the two it was.
 
 The receipt of a build that got more shows `granted_growth_bytes` next to
-`max_growth_bytes`, the budget it started with. The daemon learns from it, so
+`max_growth_bytes`, the budget it started with. The daemon learns its growth, so
 the next build of that command starts with more. The daemon, the client and the
 worker must all support this. With an older version of any of them, a build is
 stopped at its first budget as before. Admission previews show only the budget

@@ -405,7 +405,7 @@ fn capture_cpu_budget_diagnostic(
 struct DiskUsageCapture {
     supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
     peak_output_bytes: Option<u64>,
-    raised_growth: Option<u64>,
+    peak_growth_bytes: Option<u64>,
     observation: Option<rch_common::BuildDiskObservation>,
     exit_code: Option<i32>,
     output_complete: Option<bool>,
@@ -427,19 +427,19 @@ impl DiskUsageCapture {
         }
         let peak = usage.peak_output_bytes;
         let status = usage.exit_code;
-        let raised_growth = usage.raised_growth();
+        let growth = Some(usage.peak_growth_bytes);
         let observation = usage.incremental;
         let output_complete = Some(usage.output_complete);
         if (self.exit_code.is_some() && self.exit_code != status)
             || (self.peak_output_bytes.is_some()
                 && (self.peak_output_bytes != Some(peak)
-                    || self.raised_growth != raised_growth
+                    || self.peak_growth_bytes != growth
                     || self.observation != observation
                     || self.output_complete != output_complete))
         {
             self.conflict = true;
         }
-        self.raised_growth = raised_growth;
+        self.peak_growth_bytes = growth;
         self.observation = observation;
         self.exit_code = status;
         self.output_complete = output_complete;
@@ -471,11 +471,12 @@ impl DiskUsageCapture {
         }
     }
 
-    /// Without an observation nothing else tells the daemon that this build
-    /// outgrew its budget, and the next one would get the same budget.
-    fn raised_growth(&self) -> Option<u64> {
+    /// One vanished file or too many of them cost a build its observation, and
+    /// most large builds meet that (bd-xpan4.10). Their growth is still known,
+    /// and nothing else tells the daemon.
+    fn finished_growth(&self) -> Option<u64> {
         let (peak, observation) = self.learning_measurements();
-        self.raised_growth
+        self.peak_growth_bytes
             .filter(|_| peak.is_some() && observation.is_none())
     }
 }
@@ -5855,7 +5856,7 @@ async fn execute_remote_compilation_inner(
         result_dirs: exec_dir_stats,
         disk_roots,
         disk_peak_output_bytes,
-        disk_raised_growth_bytes: disk_usage.borrow().raised_growth(),
+        disk_raised_growth_bytes: disk_usage.borrow().finished_growth(),
         disk_observation,
         cargo_stdout,
         source_sync: None,
@@ -6590,10 +6591,11 @@ mod tests {
         }
     }
 
-    /// bd-vc7ab: a build whose budget was raised must not get the same small
-    /// budget next time only because its receipt has no complete observation.
+    /// bd-xpan4.10: most large builds have no complete observation, and what
+    /// they grew by must reach the daemon all the same. A raised budget changes
+    /// nothing about that (bd-vc7ab).
     #[test]
-    fn a_raised_build_reports_its_growth_when_nothing_else_teaches_it() {
+    fn a_finished_build_reports_its_growth_when_nothing_else_teaches_it() {
         use super::*;
 
         let (mut pipeline, mut usage) = disk_usage_capture_fixture();
@@ -6605,20 +6607,23 @@ mod tests {
             warm_policy: None,
         }));
         let observation = usage["incremental"].clone();
-        usage["peak_growth_bytes"] = (9 << 20).into();
-        usage["granted_growth_bytes"] = (12 << 20).into();
-        for (incremental, complete, reported) in [
-            (serde_json::Value::Null, true, Some(9 << 20)),
-            (observation, true, None),
-            (serde_json::Value::Null, false, None),
-        ] {
-            usage["incremental"] = incremental;
-            usage["output_complete"] = complete.into();
-            let mut captured = DiskUsageCapture::default();
-            let line = disk_usage_capture_line(&pipeline, &usage);
-            assert!(captured.capture(&pipeline, &line));
-            assert!(captured.capture(&pipeline, &line));
-            assert_eq!(captured.raised_growth(), reported, "{usage}");
+        let raised = serde_json::json!(12 << 20);
+        for (growth, granted) in [(5_u64 << 20, serde_json::Value::Null), (9 << 20, raised)] {
+            usage["peak_growth_bytes"] = growth.into();
+            usage["granted_growth_bytes"] = granted;
+            for (incremental, complete, reported) in [
+                (serde_json::Value::Null, true, Some(growth)),
+                (observation.clone(), true, None),
+                (serde_json::Value::Null, false, None),
+            ] {
+                usage["incremental"] = incremental;
+                usage["output_complete"] = complete.into();
+                let mut captured = DiskUsageCapture::default();
+                let line = disk_usage_capture_line(&pipeline, &usage);
+                assert!(captured.capture(&pipeline, &line));
+                assert!(captured.capture(&pipeline, &line));
+                assert_eq!(captured.finished_growth(), reported, "{usage}");
+            }
         }
         usage["output_complete"] = true.into();
         let mut captured = DiskUsageCapture::default();
@@ -6626,7 +6631,7 @@ mod tests {
         usage["peak_growth_bytes"] = (10 << 20).into();
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
         assert!(captured.conflict);
-        assert_eq!(captured.raised_growth(), None);
+        assert_eq!(captured.finished_growth(), None);
     }
 
     #[test]
