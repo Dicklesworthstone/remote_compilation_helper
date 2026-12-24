@@ -2783,8 +2783,8 @@ fn add_source_upload_hard_link_args(cmd: &mut Command) {
 /// cached it refuses to create one that is not listed. Every new or changed
 /// file named `_*` then failed on a worker whose `remote_base` is a network
 /// share. In a folder of their own the names get no dot. The folder is the
-/// job's TMPDIR, which uploads neither send nor delete and rch already sweeps.
-/// Apple's own rsync warns that it cannot open the folder and goes on as before.
+/// job's TMPDIR, which uploads neither send nor delete. Apple's own rsync warns
+/// that it cannot open the folder and goes on as before.
 fn source_upload_temp_dir(worker: &WorkerConfig) -> Option<&'static str> {
     (rch_common::declared_os(&worker.tags).as_deref() == Some("darwin")).then_some(".rch-tmp")
 }
@@ -12567,6 +12567,19 @@ async fn pump_stream_segments<R>(
     }
 }
 
+/// Keeps the first 10 MiB of rsync's output and says once that the rest is missing.
+fn capture_line(output: &mut String, line: &str) {
+    const MAX_RSYNC_OUTPUT: usize = 10 * 1024 * 1024;
+    if output.len() >= MAX_RSYNC_OUTPUT {
+        return;
+    }
+    output.push_str(line);
+    output.push('\n');
+    if output.len() >= MAX_RSYNC_OUTPUT {
+        output.push_str("...[output truncated]...\n");
+    }
+}
+
 async fn run_command_streaming<F>(
     mut cmd: Command,
     operation_name: &str,
@@ -12620,7 +12633,6 @@ where
     // The reason for a failure. Behind the progress lines it was cut off the
     // incident record, which keeps only the start of an error.
     let mut errors = String::new();
-    const MAX_RSYNC_OUTPUT: usize = 10 * 1024 * 1024;
     let stream_end = match tokio::time::timeout(operation_timeout, async {
         loop {
             let received = match effective_silence {
@@ -12638,17 +12650,10 @@ where
                 break;
             };
             on_line(&text, origin);
-            if origin == StreamOrigin::Stderr && errors.len() < MAX_RSYNC_OUTPUT {
-                errors.push_str(&text);
-                errors.push('\n');
+            if origin == StreamOrigin::Stderr {
+                capture_line(&mut errors, &text);
             }
-            if combined.len() < MAX_RSYNC_OUTPUT {
-                combined.push_str(&text);
-                combined.push('\n');
-                if combined.len() >= MAX_RSYNC_OUTPUT {
-                    combined.push_str("...[output truncated]...\n");
-                }
-            }
+            capture_line(&mut combined, &text);
         }
 
         child
@@ -20597,10 +20602,12 @@ Number of files transferred: 42
                     "{case}"
                 );
                 assert!(!remote.join("figures/gone.ts").exists(), "{case}");
+                // On Linux the sweep before an upload leaves its stamp here.
                 let left: Vec<_> = std::fs::read_dir(remote.join(".rch-tmp"))
                     .into_iter()
                     .flatten()
                     .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| name != ".rch-prune-stamp")
                     .collect();
                 let expected: &[&str] = if own_folder { &["job"] } else { &[] };
                 assert_eq!(left, expected, "{case}");
@@ -20913,31 +20920,49 @@ Number of files transferred: 42
     async fn source_upload_disk_fault_survives_output_capture_limit() {
         let _guard = test_guard!();
         let _real = RealTransport::pin();
-        let directory = tempfile::tempdir().unwrap();
-        let pipeline = source_upload_disk_fixture(
-            directory.path(),
-            "awk 'BEGIN { for (i=0; i<11000; i++) printf \"%01024d\\n\", i; }'\nprintf '%s\\n' 'rsync: [receiver] write failed on a: No space left on device (28)' >&2\nexit 11",
-        );
-        let mut observed_bytes = 0;
-        let error = pipeline
-            .sync_to_remote_streaming(&estimate_test_worker(), |line| observed_bytes += line.len())
-            .await
-            .unwrap_err();
-        assert!(observed_bytes > 10 * 1024 * 1024);
-        assert!(find_remote_upload_disk_full(&error).is_some(), "{error:#}");
-        assert!(error.downcast_ref::<TransferAttemptsExhausted>().is_some());
-        let stderr = error
-            .chain()
-            .find_map(|cause| match cause.downcast_ref::<TransferError>() {
-                Some(TransferError::SyncFailed { stderr, .. }) => Some(stderr),
-                _ => None,
-            })
-            .unwrap();
-        assert!(stderr.contains("[output truncated]"));
-        assert!(
-            !stderr.contains("No space left on device"),
-            "the fault must come from uncapped stderr observation"
-        );
+        for (flooded, redirect) in [("stdout", ""), ("stderr", " >&2")] {
+            let directory = tempfile::tempdir().unwrap();
+            let pipeline = source_upload_disk_fixture(
+                directory.path(),
+                &format!(
+                    "awk 'BEGIN {{ for (i=0; i<11000; i++) printf \"%01024d\\n\", i; }}'{redirect}\nprintf '%s\\n' 'rsync: [receiver] write failed on a: No space left on device (28)' >&2\nexit 11"
+                ),
+            );
+            let mut observed_bytes = 0;
+            let error = pipeline
+                .sync_to_remote_streaming(&estimate_test_worker(), |line| {
+                    observed_bytes += line.len()
+                })
+                .await
+                .unwrap_err();
+            assert!(observed_bytes > 10 * 1024 * 1024, "{flooded}");
+            assert!(find_remote_upload_disk_full(&error).is_some(), "{flooded}");
+            assert!(
+                error.downcast_ref::<TransferAttemptsExhausted>().is_some(),
+                "{flooded}"
+            );
+            let stderr = error
+                .chain()
+                .find_map(|cause| match cause.downcast_ref::<TransferError>() {
+                    Some(TransferError::SyncFailed { stderr, .. }) => Some(stderr),
+                    _ => None,
+                })
+                .unwrap();
+            // Progress on stdout must not push out rsync's own reason. Once
+            // stderr itself is cut off, the fault can only come from uncapped
+            // observation.
+            let capture_is_cut = flooded == "stderr";
+            assert_eq!(
+                stderr.contains("[output truncated]"),
+                capture_is_cut,
+                "{flooded}"
+            );
+            assert_eq!(
+                stderr.contains("No space left on device"),
+                !capture_is_cut,
+                "{flooded}"
+            );
+        }
     }
 
     #[cfg(unix)]
