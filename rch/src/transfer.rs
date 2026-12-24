@@ -2775,6 +2775,20 @@ fn add_source_upload_hard_link_args(cmd: &mut Command) {
     cmd.arg("--hard-links");
 }
 
+/// Folder in the upload root where rsync writes unfinished files on a Mac
+/// worker. Elsewhere (`None`) each one is written beside its final name.
+///
+/// There, rsync puts a dot in front: `_x.ts` starts as `._x.ts.AbC123`. macOS
+/// keeps `._` names for itself, and once its NFS client has a folder's listing
+/// cached it refuses to create one that is not listed. Every new or changed
+/// file named `_*` then failed on a worker whose `remote_base` is a network
+/// share. In a folder of their own the names get no dot. The folder is the
+/// job's TMPDIR, which uploads neither send nor delete and rch already sweeps.
+/// Apple's own rsync warns that it cannot open the folder and goes on as before.
+fn source_upload_temp_dir(worker: &WorkerConfig) -> Option<&'static str> {
+    (rch_common::declared_os(&worker.tags).as_deref() == Some("darwin")).then_some(".rch-tmp")
+}
+
 /// Anchor an artifact retrieval pattern so rsync only matches it at the
 /// transfer source root, NOT at any arbitrary depth in the source tree.
 /// Closes RCH bug `d7xc3` ("Artifact retrieval must not dirty local source
@@ -4597,6 +4611,7 @@ impl TransferPipeline {
     fn source_upload_rsync_path(
         &self,
         escaped_remote_path: &str,
+        temp_dir: Option<&str>,
         upload_prefix: Option<&str>,
     ) -> String {
         let warm_budget = self
@@ -4649,9 +4664,10 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             None => "rsync".to_owned(),
         };
         let receiver = format!(
-            "{}mkdir -p {} && {receiver}",
+            "{}mkdir -p {}{} && {receiver}",
             self.source_sync_prune_prefix(escaped_remote_path),
             escaped_remote_path,
+            temp_dir.map_or_else(String::new, |name| format!("/{name}")),
         );
         let rsync_path = match upload_prefix {
             Some(prefix) => self.source_rsync_path_at_with_prefix(
@@ -8882,6 +8898,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .arg("--stats") // Structured output for parse_rsync_bytes/files
             .arg("-e")
             .arg(ssh_command);
+        let temp_dir = source_upload_temp_dir(worker);
+        cmd.args(temp_dir.map(|name| format!("--temp-dir={name}")));
 
         if self.sync_delete {
             cmd.arg("--delete"); // Remove extraneous files from destination
@@ -8898,8 +8916,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // shell invocation includes the configured sweeps only without a
         // durable source grant (bd-wfumv); granted transfers sweep only their
         // TMPDIR under guards, and owned materializations sweep nothing.
-        cmd.arg("--rsync-path")
-            .arg(self.source_upload_rsync_path(escaped_remote_path, None));
+        cmd.arg("--rsync-path").arg(self.source_upload_rsync_path(
+            escaped_remote_path,
+            temp_dir,
+            None,
+        ));
 
         self.append_sync_filter_args(&mut cmd, effective_excludes);
 
@@ -8966,6 +8987,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .args(capabilities.stats_args())
             .arg("-e")
             .arg(ssh_command);
+        let temp_dir = source_upload_temp_dir(worker);
+        cmd.args(temp_dir.map(|name| format!("--temp-dir={name}")));
 
         if self.sync_delete {
             cmd.arg("--delete"); // Remove extraneous files from destination
@@ -8981,8 +9004,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // same remote shell invocation includes the configured sweeps only
         // without a durable source grant (bd-wfumv); granted transfers sweep
         // only their TMPDIR under guards, owned materializations nothing.
-        cmd.arg("--rsync-path")
-            .arg(self.source_upload_rsync_path(escaped_remote_path, upload_prefix));
+        cmd.arg("--rsync-path").arg(self.source_upload_rsync_path(
+            escaped_remote_path,
+            temp_dir,
+            upload_prefix,
+        ));
 
         self.append_sync_filter_args(&mut cmd, effective_excludes);
 
@@ -12591,6 +12617,9 @@ where
 
     let effective_silence = silence.filter(|policy| !policy.limit.is_zero());
     let mut combined = String::new();
+    // The reason for a failure. Behind the progress lines it was cut off the
+    // incident record, which keeps only the start of an error.
+    let mut errors = String::new();
     const MAX_RSYNC_OUTPUT: usize = 10 * 1024 * 1024;
     let stream_end = match tokio::time::timeout(operation_timeout, async {
         loop {
@@ -12609,6 +12638,10 @@ where
                 break;
             };
             on_line(&text, origin);
+            if origin == StreamOrigin::Stderr && errors.len() < MAX_RSYNC_OUTPUT {
+                errors.push_str(&text);
+                errors.push('\n');
+            }
             if combined.len() < MAX_RSYNC_OUTPUT {
                 combined.push_str(&text);
                 combined.push('\n');
@@ -12671,10 +12704,14 @@ where
             }
             .into());
         }
+        let stderr = match errors.trim() {
+            "" => combined.trim(),
+            errors => errors,
+        };
         return Err(TransferError::SyncFailed {
             reason: "rsync failed".to_string(),
             exit_code: status.code(),
-            stderr: combined.trim().to_string(),
+            stderr: stderr.to_string(),
         }
         .into());
     }
@@ -20163,7 +20200,7 @@ Number of files transferred: 42
             }));
         assert!(
             !cold
-                .source_upload_rsync_path(&escaped, None)
+                .source_upload_rsync_path(&escaped, None, None)
                 .contains("_SOURCE_UPLOAD_DISK_BUDGET:")
         );
 
@@ -20172,7 +20209,7 @@ Number of files transferred: 42
         let mut oversized = pipeline;
         oversized.source_authority_prefix =
             Some(format!("env RCH_TEST_OVERSIZED={}", "x".repeat(120 * 1024)));
-        let refused = oversized.source_upload_rsync_path(&escaped, None);
+        let refused = oversized.source_upload_rsync_path(&escaped, None, None);
         assert!(refused.len() < 1024);
         assert!(refused.contains("command exceeds safe argument bound"));
         assert!(!refused.contains("mkdir"));
@@ -20323,7 +20360,8 @@ Number of files transferred: 42
             .with_remote_path_override(denied.to_str().unwrap())
             .with_disk_budget(Some(warm_source_upload_test_budget()));
         pipeline.source_authority_prefix = Some("false".into());
-        let program = pipeline.source_upload_rsync_path(&escape(denied.to_string_lossy()), None);
+        let program =
+            pipeline.source_upload_rsync_path(&escape(denied.to_string_lossy()), None, None);
         let output = std::process::Command::new("sh")
             .args(["-c", &program])
             .env("PATH", &path)
@@ -20480,6 +20518,94 @@ Number of files transferred: 42
                 ),
         ] {
             assert!(!has_flag(&other), "{:?}", other.as_std());
+        }
+    }
+
+    /// Only a Mac worker gets unfinished files in a folder of their own, and
+    /// `--delete` leaves that folder and a running job's files in it alone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mac_worker_takes_unfinished_uploads_in_their_own_folder() {
+        let _guard = test_guard!();
+        let _transport = RealTransport::pin();
+        for (os, own_folder) in [
+            (Some("darwin"), true),
+            (Some("linux"), false),
+            (None, false),
+        ] {
+            for streaming in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let source = root.path().join("source");
+                let remote = root.path().join("remote");
+                std::fs::create_dir_all(source.join("figures")).unwrap();
+                std::fs::create_dir_all(remote.join("figures")).unwrap();
+                std::fs::write(source.join("figures/_banks.ts"), b"new source\n").unwrap();
+                std::fs::write(remote.join("figures/_banks.ts"), b"old\n").unwrap();
+                std::fs::write(remote.join("figures/gone.ts"), b"old\n").unwrap();
+                if own_folder {
+                    std::fs::create_dir(remote.join(".rch-tmp")).unwrap();
+                    std::fs::write(remote.join(".rch-tmp/job"), b"in use\n").unwrap();
+                }
+                let worker = worker_with_os(os);
+                let path = remote.to_str().unwrap();
+                let pipeline = TransferPipeline::new(
+                    source,
+                    "figures".into(),
+                    "abcdef".into(),
+                    TransferConfig::default(),
+                )
+                .with_remote_path_override(path)
+                .with_sync_delete(true);
+                let excludes = pipeline.get_effective_excludes();
+                let escaped = escape(Cow::from(path));
+                let destination = pipeline.rsync_remote_spec(&worker, path);
+                let mut command = if streaming {
+                    pipeline.build_sync_streaming_command(
+                        &worker,
+                        &destination,
+                        &escaped,
+                        &excludes,
+                    )
+                } else {
+                    pipeline.build_sync_command(&worker, &destination, &escaped, &excludes)
+                };
+                let case = format!("{os:?}, streaming {streaming}");
+                let temp_args: Vec<_> = command_args(&command)
+                    .into_iter()
+                    .filter(|arg| arg.starts_with("--temp-dir"))
+                    .collect();
+                let expected: &[&str] = if own_folder {
+                    &["--temp-dir=.rch-tmp"]
+                } else {
+                    &[]
+                };
+                assert_eq!(temp_args, expected, "{case}");
+
+                command.args([
+                    "-e",
+                    r#"sh -c 'if [ "$1" = -l ]; then shift 2; fi; shift; exec sh -c "$*"' rch-local-peer"#,
+                ]);
+                let output = execute_rsync_attempt(command).await.unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    std::fs::read(remote.join("figures/_banks.ts")).unwrap(),
+                    b"new source\n",
+                    "{case}"
+                );
+                assert!(!remote.join("figures/gone.ts").exists(), "{case}");
+                let left: Vec<_> = std::fs::read_dir(remote.join(".rch-tmp"))
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                let expected: &[&str] = if own_folder { &["job"] } else { &[] };
+                assert_eq!(left, expected, "{case}");
+                assert_eq!(remote.join(".rch-tmp").exists(), own_folder, "{case}");
+            }
         }
     }
 
@@ -31586,6 +31712,41 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         assert!(!streaming_error_is_retryable(&anyhow::anyhow!(
             "Failed to execute rsync"
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_streaming_transfer_reports_the_reason_not_the_progress() {
+        let _guard = test_guard!();
+        let progress = "for n in $(seq 50); do echo \"$n  0% 0.00kB/s (xfr#0)\"; done; ";
+        for (errors, expected) in [
+            (
+                "echo 'rsync: mkstemp \"._x.ts\" failed: No such file (2)' >&2; ",
+                "rsync: mkstemp \"._x.ts\" failed: No such file (2)",
+            ),
+            // With nothing on stderr, stdout is all there is to report.
+            ("", "1  0% 0.00kB/s (xfr#0)"),
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("{progress}{errors}exit 23"));
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let error = run_command_streaming(
+                cmd,
+                "source_sync",
+                std::time::Duration::from_secs(30),
+                None,
+                |_, _| {},
+            )
+            .await
+            .expect_err("exit 23 is a failure");
+            let detail = source_transfer_error_detail(&error);
+            assert_eq!(
+                detail.lines().next(),
+                Some(format!("Project sync failed: rsync failed: {expected}").as_str())
+            );
+            assert_eq!(detail.contains("50  0%"), errors.is_empty(), "{detail}");
+        }
     }
 
     #[cfg(unix)]
