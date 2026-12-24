@@ -3863,7 +3863,7 @@ mod tests {
     fn scratch_suffixes_are_checked_before_following_any_filesystem_entry() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_util::private_tempdir();
         let root = dir.path();
         let roots = vec![(root.to_path_buf(), Vec::new(), Vec::new())];
         std::fs::write(root.join("libreal.rmeta"), b"metadata").unwrap();

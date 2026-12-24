@@ -518,14 +518,11 @@ pub(crate) fn footprint_project(project_id: &str) -> &str {
 /// uses parsed Cargo arguments, so old incorrectly grouped samples cannot
 /// inflate a narrow invocation's budget.
 pub fn family_footprint_key(project_id: &str, command: &str) -> String {
-    let kind = rch_common::classify_command(command)
-        .kind
-        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
     serde_json::to_string(&(
         5_u8,
         footprint_project(project_id),
         "family",
-        kind,
+        command_footprint_kind(command),
         rch_common::BuildDiskBudget::has_wide_scope(command),
     ))
     .expect("string tuple serializes")
@@ -537,15 +534,12 @@ pub fn family_footprint_key(project_id: &str, command: &str) -> String {
 /// the project ever tested. `None` when the command has no package set.
 pub fn package_family_footprint_key(project_id: &str, command: &str) -> Option<String> {
     let packages = rch_common::BuildDiskBudget::package_scope(command)?;
-    let kind = rch_common::classify_command(command)
-        .kind
-        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
     Some(
         serde_json::to_string(&(
             6_u8,
             footprint_project(project_id),
             "family",
-            kind,
+            command_footprint_kind(command),
             packages,
         ))
         .expect("string tuple serializes"),
@@ -558,16 +552,14 @@ pub fn package_family_footprint_key(project_id: &str, command: &str) -> Option<S
 /// so that family's high-water belongs to the project's largest such job, and
 /// it is no evidence about this one once this one has been measured.
 pub(crate) fn unclassified_footprint_command(command: &str) -> bool {
-    rch_common::classify_command(command).kind.is_none()
+    rch_common::BuildDiskBudget::command_kind(command).is_none()
 }
 
 /// Version 4's two scopes contain attributed measurements, but raw flag
 /// matching could put a wide command in either bucket. Wide work retains both
 /// high-water marks; neither bucket establishes a new narrow command's cost.
 pub(crate) fn legacy_scoped_family_footprint_keys(project_id: &str, command: &str) -> [String; 2] {
-    let kind = rch_common::classify_command(command)
-        .kind
-        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    let kind = command_footprint_kind(command);
     [false, true].map(|wide| {
         serde_json::to_string(&(4_u8, footprint_project(project_id), "family", &kind, wide))
             .expect("string tuple serializes")
@@ -578,18 +570,14 @@ pub(crate) fn legacy_scoped_family_footprint_keys(project_id: &str, command: &st
 /// pools to each family. Preserve that upper bound for wide jobs, but do not
 /// attribute it to a new narrow command whose actual scope was never recorded.
 pub(crate) fn unscoped_family_footprint_key(project_id: &str, command: &str) -> String {
-    let kind = rch_common::classify_command(command)
-        .kind
-        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    let kind = command_footprint_kind(command);
     serde_json::to_string(&(2_u8, footprint_project(project_id), "family", kind))
         .expect("string tuple serializes")
 }
 
 /// Old free-filesystem deltas can raise a budget, but never prove a small one.
 pub fn legacy_footprint_key(project_id: &str, command: &str) -> String {
-    let kind = rch_common::classify_command(command)
-        .kind
-        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    let kind = command_footprint_kind(command);
     format!("{}\u{1f}{kind}", footprint_project(project_id))
 }
 
@@ -637,8 +625,7 @@ struct ParsedFootprintKey {
 }
 
 fn command_footprint_kind(command: &str) -> String {
-    rch_common::classify_command(command)
-        .kind
+    rch_common::BuildDiskBudget::command_kind(command)
         .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"))
 }
 

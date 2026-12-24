@@ -21,10 +21,24 @@ pub(in crate::hook) struct NamedCargoSelection {
     pub(in crate::hook) benches: BTreeSet<String>,
     pub(in crate::hook) message_formats: Vec<String>,
     pub(in crate::hook) broad_targets: bool,
+    /// `--lib` where only named targets are accepted; see `library_packages`.
+    library: bool,
     packages: BTreeSet<String>,
     workspace: bool,
     targets: BTreeSet<String>,
     profile: String,
+}
+
+impl NamedCargoSelection {
+    /// The packages whose library `--lib` selects, empty without `--lib`.
+    /// `None` when the command does not name them literally: `--lib` itself
+    /// says neither which packages are meant nor what their crates are called.
+    pub(in crate::hook) fn library_packages(&self) -> Option<BTreeSet<String>> {
+        if !self.library {
+            return Some(BTreeSet::new());
+        }
+        (!self.workspace && literal_package_names(&self.packages)).then(|| self.packages.clone())
+    }
 }
 
 pub(in crate::hook) fn selection(
@@ -84,6 +98,7 @@ fn parse_selection(
     let mut message_formats = Vec::new();
     let mut profile = None;
     let mut broad_targets = false;
+    let mut library = false;
     let mut packages = BTreeSet::new();
     let mut workspace = false;
     let mut iter = args.iter().map(String::as_str);
@@ -124,6 +139,9 @@ fn parse_selection(
                 ) && inline.is_none() =>
             {
                 no_run = true;
+            }
+            "--lib" if require_named && kind == CompilationKind::CargoBuild && inline.is_none() => {
+                library = true;
             }
             "--bins" | "--examples" | "--lib" | "--tests" | "--benches" | "--all-targets"
                 if !require_named && inline.is_none() =>
@@ -187,7 +205,7 @@ fn parse_selection(
                     packages.insert(package.to_owned());
                 }
             }
-            // Includes --bins/--examples/--lib/--all-targets and test selectors,
+            // Includes --bins/--examples/--all-targets and test selectors,
             // --timings, --config, -Z, output-dir overrides and `--` passthrough.
             _ => return None,
         }
@@ -197,6 +215,7 @@ fn parse_selection(
         && examples.is_empty()
         && tests.is_empty()
         && benches.is_empty()
+        && !library
     {
         return None;
     }
@@ -217,6 +236,7 @@ fn parse_selection(
         benches: benches.into_iter().map(str::to_string).collect(),
         message_formats: message_formats.into_iter().map(str::to_string).collect(),
         broad_targets,
+        library,
         packages,
         workspace,
         targets: targets.into_iter().map(str::to_string).collect(),
@@ -232,13 +252,15 @@ pub(super) fn patterns(
     if kind != Some(CompilationKind::CargoBuild) {
         return None;
     }
+    // A library can lie at its copied path or only in Cargo's build cache,
+    // under a crate name the command does not say. No glob can name it.
     let NamedCargoSelection {
         bins,
         examples,
         targets,
         profile,
         ..
-    } = selection(kind, command?)?;
+    } = selection(kind, command?).filter(|selection| !selection.library)?;
     let roots: Vec<String> = if targets.is_empty() {
         // Configuration/environment can choose a target even without --target.
         vec![format!("target/{profile}"), format!("target/*/{profile}")]
@@ -498,6 +520,42 @@ mod tests {
             let command = format!("cargo build --bin app {args} --message-format=json");
             assert!(caller_packages(kind, &command).is_err(), "{command}");
             assert!(select(&command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_library_is_selected_only_through_its_literal_package() {
+        let kind = Some(CompilationKind::CargoBuild);
+        let library = |command: &str| selection(kind, command).unwrap().library_packages();
+        for (command, packages) in [
+            ("cargo build --lib -p kit", Some(vec!["kit"])),
+            (
+                "cargo build -pkit --lib -p other",
+                Some(vec!["kit", "other"]),
+            ),
+            ("cargo build --bin app -p kit", Some(vec![])),
+            ("cargo build --lib", None),
+            ("cargo build --lib --bin app", None),
+            ("cargo build --lib --workspace -p kit", None),
+            ("cargo build --lib -p 'kit*'", None),
+        ] {
+            let packages: Option<BTreeSet<_>> =
+                packages.map(|names| names.into_iter().map(str::to_owned).collect());
+            assert_eq!(library(command), packages, "{command}");
+        }
+        // No transfer glob can name a library, and a complete build that
+        // contains one is still a broad selection.
+        assert!(select("cargo build --lib -p kit").is_none());
+        let broad = retrieval_selection(kind, "cargo build --lib -p kit").unwrap();
+        assert!(broad.broad_targets && !broad.library);
+        // Only a build delivers a library, and `--lib` takes no value.
+        assert!(selection(kind, "cargo build --lib=kit -p kit").is_none());
+        for (kind, subcommand) in [
+            (CompilationKind::CargoTest, "test"),
+            (CompilationKind::CargoBench, "bench"),
+        ] {
+            let command = format!("cargo {subcommand} --no-run --lib -p kit");
+            assert!(selection(Some(kind), &command).is_none(), "{command}");
         }
     }
 

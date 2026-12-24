@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -197,10 +197,14 @@ impl Fixture {
     /// None means a dropped execution owner; Some(130) with `before_start`
     /// means durable queued cancellation. Neither case manufactures a receipt.
     fn new(exit: Option<u8>, before_start: bool) -> Self {
-        let owner = tempfile::tempdir().unwrap();
+        // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+        // The daemon refuses a socket or state directory its group can write,
+        // which a host umask of 0002 would give it.
+        let owner = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let root = owner.path().canonicalize().unwrap();
-        // The daemon refuses a state directory its group can write, which a
-        // host umask of 0002 would give it.
         let state = root.join("state");
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let store = PreparedOperationStore::open(&state.join("prepared-operations")).unwrap();

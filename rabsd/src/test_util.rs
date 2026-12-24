@@ -13,8 +13,12 @@
 /// suite passes on fleet workers whose umask is 0022 and fails on the
 /// ones whose umask is 0002, which is indistinguishable from a real
 /// regression until you check the host.
+///
+/// It is made in /tmp, not in TMPDIR: many callers bind a Unix socket in it,
+/// and in a clean-overlay build a worker's TMPDIR is so long that the socket's
+/// path no longer fits (SUN_LEN).
 pub fn private_tempdir() -> tempfile::TempDir {
-    let parent = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp directory");
+    let parent = std::fs::canonicalize("/tmp").expect("canonical temp directory");
     let dir = tempfile::tempdir_in(parent).expect("temp dir");
     #[cfg(unix)]
     {

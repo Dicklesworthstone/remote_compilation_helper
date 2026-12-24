@@ -323,7 +323,10 @@ struct AutomaticFixture {
 
 impl AutomaticFixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // A worker's TMPDIR lies inside this checkout, whose own Cargo
+        // configuration the planner refuses as ambient. The planner makes its
+        // scratch folder in TMPDIR, so `prepare` points that here too.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let source = root.path().join("approved source anchor");
         fs::create_dir(&source).unwrap();
         fs::write(
@@ -406,6 +409,7 @@ impl AutomaticFixture {
             .arg(&self.source)
             .arg(specification)
             .arg(&bundle)
+            .env("TMPDIR", self.root.path())
             .current_dir(self.root.path());
         let (status, stdout, stderr) = run(self.root.path(), &mut command, Duration::from_secs(45));
         (bundle, status, stdout, stderr)

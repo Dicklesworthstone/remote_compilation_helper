@@ -55,7 +55,8 @@ fn seed_one_object(cas: &Path) {
 
 #[test]
 fn daemon_janitor_runs_gc_sweep_and_reports_usage() {
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     seed_one_object(&dir.path().join("cas"));
 
     let out = boot_once(dir.path(), None);
@@ -92,7 +93,7 @@ fn daemon_janitor_runs_gc_sweep_and_reports_usage() {
 
 #[test]
 fn daemon_janitor_publishes_quota_exceeded_loudly_and_stays_clean() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     seed_one_object(&dir.path().join("cas"));
 
     // Quota far below the seeded object: breach path.

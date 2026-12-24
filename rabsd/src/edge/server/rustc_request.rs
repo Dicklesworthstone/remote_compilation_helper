@@ -2094,7 +2094,7 @@ mod completion_capture_tests {
             Some("{\"kind\":\"rustc-capture-ack\",\"attempt\":\"a\",\"capture\":\"c\"}"),
             None,
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_util::private_tempdir();
             let path = dir.path().join("capture.sock");
             let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
                 .build()
