@@ -703,6 +703,60 @@ async fn resume_connects_when_the_daemon_socket_reappears() {
     );
 }
 
+/// Linux reports a request that nobody read as a reset. Elsewhere it can look
+/// like a lost reply, which is never sent again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_resume_request_that_a_dying_daemon_never_read_goes_to_the_next_one() {
+    let _guard = rch_common::test_guard!();
+    let query = "project=queued&local_wrapper_id=rchw-dying&hook_pid=42&wait=1";
+    for accepted in [true, false] {
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("daemon.sock");
+        let next = root.path().join("next.sock");
+        let dying = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = async {
+            if accepted {
+                let (stream, _) = dying.accept().await.unwrap();
+                stream.readable().await.unwrap();
+            } else {
+                // Leave the client in the queue of connections.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            drop(dying);
+            let listener = tokio::net::UnixListener::bind(&next).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            writer.write_all(RESUMED_SELECTION_REPLY).await.unwrap();
+            (listener, request)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let client = resume_queued_selection(path.to_str().unwrap(), query, deadline, 0, false);
+        let (result, (listener, request)) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .expect("the next daemon must get the request");
+        assert_eq!(result.unwrap().build_id, Some(42), "accepted={accepted}");
+        assert_eq!(
+            request,
+            format!("GET /select-worker/resume-queued?{query}\n")
+        );
+        assert!(
+            timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err(),
+            "an answered request is not sent again"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unavailable_resume_socket_exhausts_only_the_original_deadline() {
     let root = rch_common::testing::short_socket_dir();

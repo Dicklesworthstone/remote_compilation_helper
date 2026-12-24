@@ -39,10 +39,30 @@ fn selection_transport_disconnected(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The daemon closed the connection before it had read the whole request: the
+/// system reports a reset only when data was left unread, and a broken pipe only
+/// when it could not be delivered. A daemon that read the request and then went
+/// away, or refused it, shows as the end of the stream instead.
+fn request_was_never_read(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        })
+    })
+}
+
 /// The only allowed post-dispatch recovery is an explicitly different endpoint
 /// that cannot create a fresh selection. Older daemons reject this exact route.
-/// Retry connection establishment while the daemon restarts, but dispatch only
-/// once: losing the resumed reply can mean that admission already succeeded.
+/// Retry connection establishment while the daemon restarts, but let a daemon
+/// read the request only once: losing the resumed reply can mean that admission
+/// already succeeded.
+///
+/// A daemon that is killed can lose its connections before its socket, so a
+/// quick client still connects to it. That request is dropped unread and has to
+/// go to the next daemon (bd-bekbo).
 async fn resume_queued_selection(
     socket_path: &str,
     query: &str,
@@ -50,54 +70,62 @@ async fn resume_queued_selection(
     disk_headroom_gib: u32,
     required_tools: bool,
 ) -> anyhow::Result<SelectionResponse> {
+    let time_left = || -> anyhow::Result<Duration> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "queued recovery exceeded original selection deadline"
+        );
+        Ok(remaining)
+    };
+    let pause = async || {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+    };
     let result = async {
-        let stream = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            anyhow::ensure!(
-                !remaining.is_zero(),
-                "queued recovery exceeded original selection deadline"
-            );
-            match timeout(
+        loop {
+            let remaining = time_left()?;
+            let stream = match timeout(
                 daemon_io_timeout().min(remaining),
                 UnixStream::connect(socket_path),
             )
             .await
             {
-                Ok(Ok(stream)) => break stream,
+                Ok(Ok(stream)) => stream,
                 Ok(Err(error))
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+                    pause().await;
+                    continue;
                 }
                 Ok(Err(error)) => return Err(error.into()),
                 Err(_) => anyhow::bail!("queued recovery connection timed out"),
-            }
-        };
-        let (reader, mut writer) = stream.into_split();
-        let route = selection_route(disk_headroom_gib, true, required_tools);
-        let request = format!("GET {route}?{query}\n");
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        anyhow::ensure!(
-            !remaining.is_zero(),
-            "queued recovery exceeded original selection deadline"
-        );
-        timeout(
-            remaining,
-            exchange_selection_request(
-                reader,
-                &mut writer,
-                request.as_bytes(),
-                daemon_io_timeout().min(remaining),
+            };
+            let (reader, mut writer) = stream.into_split();
+            let route = selection_route(disk_headroom_gib, true, required_tools);
+            let request = format!("GET {route}?{query}\n");
+            let remaining = time_left()?;
+            let answer = timeout(
                 remaining,
-                false,
-            ),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("queued recovery exceeded original selection deadline"))?
+                exchange_selection_request(
+                    reader,
+                    &mut writer,
+                    request.as_bytes(),
+                    daemon_io_timeout().min(remaining),
+                    remaining,
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("queued recovery exceeded original selection deadline"))?;
+            match answer {
+                Err(error) if request_was_never_read(&error) => pause().await,
+                answer => return answer,
+            }
+        }
     }
     .await;
     result.map_err(|error| error.context(SelectionOutcomeUnconfirmed))

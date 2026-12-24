@@ -86,8 +86,9 @@ it, and exits 1. The program that failed is kept beside it as
 
 If the old daemon dies during the restart (killed, or out of memory), the
 command still starts the new one. This holds for every kind of restart. Running
-builds go on; a build that was waiting ends with exit 1, "selection remains
-unconfirmed", and has not started.
+builds go on, and waiting builds take up their place in the queue again. A
+waiting build can still end with exit 1, "selection remains unconfirmed", when
+its client is 2.1.50 or older or runs on macOS; it has not started.
 
 Clients up to 2.1.49 can lose a build that is waiting for a worker when the
 daemon restarts at once: the build ends with "Daemon socket not found" and has
