@@ -239,7 +239,14 @@ mod unix {
         use std::time::{Duration, Instant};
 
         const CHILDREN: &str = "/proc/thread-self/children";
-        const SETTLE: Duration = Duration::from_secs(2);
+        /// How long a cancelled shell supervisor may take before it counts as lost.
+        const STOP: Duration = Duration::from_secs(2);
+        /// How long killed descendants may take to exit. Linux cannot end a
+        /// process while one of its threads waits for the disk, and giving up
+        /// here loses the build's result. The shell supervisor waits as long
+        /// for its own group; both together must stay inside the 30 seconds
+        /// that the client allows after the build's time limit.
+        const SETTLE: Duration = Duration::from_secs(10);
 
         pub(super) fn prepare() -> io::Result<()> {
             if rch_common::process_identity::current_process_identity().is_none()
@@ -326,7 +333,7 @@ mod unix {
                 if cancelled.load(Ordering::Acquire) {
                     let deadline = stop_by.get_or_insert_with(|| {
                         let _ = kill(supervisor, Signal::SIGTERM);
-                        Instant::now() + SETTLE
+                        Instant::now() + STOP
                     });
                     if Instant::now() >= *deadline {
                         break 255;

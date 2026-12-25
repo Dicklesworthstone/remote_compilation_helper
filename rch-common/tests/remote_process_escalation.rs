@@ -616,6 +616,54 @@ fn unavailable_census_retries_are_bounded_and_never_prove_completion() {
     run_case_with_scale(CENSUS_RETRY_BUDGET, Some("2"));
 }
 
+const LEADERLESS_SETTLEMENT: &str = r#"
+rch_test_dir=$1
+# The disk supervisor killed the group, leader included: nothing may be
+# signalled any more, only counted. Clock, pauses and censuses are doubled.
+rch_identified=1; rch_boot=boot; rch_pgid=6000000; rch_start=100
+rch_remote_leader_matches() { return 1; }
+kill() { echo 'unexpected signal to a group without a leader' >&2; exit 99; }
+rch_observation_clock() {
+    rch_observation_now=$test_clock
+    printf '%s\n' "$test_clock" > "$rch_test_dir/clock"
+}
+sleep() { [ "$1" = 0.1 ] || return 1; test_clock=$((test_clock + 10)); }
+# One state for each census; the last one stays.
+rch_group_state() {
+    test_clock=$((test_clock + 50))
+    test_state=${test_states%% *}; test_states=${test_states#* }
+    return "$test_state"
+}
+settles() {
+    test_expected=$1 test_from=$2 test_to=$3 test_states=$4 test_clock=100
+    shift 4
+    rch_remote_cancel_loaded kill "$@"
+    test_status=$?
+    test_end=$(cat "$rch_test_dir/clock")
+    [ "$test_status" = "$test_expected" ] &&
+        [ "$test_end" -ge "$test_from" ] && [ "$test_end" -le "$test_to" ] || {
+            echo "states '$test_states' ${1:-supervisor}: status $test_status at $test_end" >&2
+            exit 1
+        }
+}
+# The supervisor of the build looks again when members exit during a census,
+# at the first one as well, and accepts only a complete empty census.
+settles 0 200 400 '1 1 2 0'
+settles 0 200 400 '2 2 1 0'
+# A member that stays, or a census that stays unknown, is given up after 10s.
+settles 43 1100 1300 1
+settles 43 1100 1300 2
+# Any other caller can ask again later. For it nothing changes.
+settles 43 100 300 '1 1 2 0' external
+settles 44 100 300 '2 2 1 0' external
+settles 43 300 500 1 external
+"#;
+
+#[test]
+fn only_the_supervisor_waits_longer_for_a_group_without_its_leader() {
+    run_case(LEADERLESS_SETTLEMENT);
+}
+
 const SCOPE_BIND_OBSERVATION_RETRIES: &str = r#"
 rch_test_dir=$1
 rch_boot=01234567-89ab-cdef-0123-456789abcdef

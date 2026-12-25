@@ -96,6 +96,11 @@ pub struct QuarantineEvidence {
 ///
 /// Group kill is `kill -KILL -PGID` with NO `--`: dash's kill builtin
 /// mishandles `kill -KILL -- -PGID`.
+///
+/// One cancellation waits two seconds for the killed group. A compiler whose
+/// thread waits for a slow disk can need longer to exit, so 44 (not observed)
+/// and 45 (still there) are asked again, up to five times. Any other refusal
+/// is final: without authority over the group nothing was signalled.
 pub fn kill_probe_script(pgid_file: &str, build_id: u64) -> String {
     let escaped_file = escape(Cow::from(pgid_file));
     format!(
@@ -106,8 +111,13 @@ pub fn kill_probe_script(pgid_file: &str, build_id: u64) -> String {
          else echo RCH_E104_KILL=unverified; fi\n\
          exit 0\n\
          fi\n\
-         if rch_remote_cancel \"$f\" {build_id} kill; then\n\
-         echo RCH_E104_KILL=verified_dead\n\
+         rch_remote_cancel \"$f\" {build_id} kill; rch_probe_status=$?\n\
+         case $rch_probe_status in 44|45) rch_probe_left=5;; *) rch_probe_left=0;; esac\n\
+         while [ $rch_probe_status != 0 ] && [ $rch_probe_left -gt 0 ]; do\n\
+         rch_probe_left=$((rch_probe_left - 1)); sleep 1\n\
+         rch_remote_cancel \"$f\" {build_id} kill; rch_probe_status=$?\n\
+         done\n\
+         if [ $rch_probe_status = 0 ]; then echo RCH_E104_KILL=verified_dead\n\
          else echo RCH_E104_KILL=still_alive; fi\n",
         identity = crate::REMOTE_PROCESS_IDENTITY_SCRIPT,
     )
@@ -364,5 +374,52 @@ mod tests {
         assert!(script.contains("RCH_E104_KILL=verified_dead"));
         assert!(script.contains("if rch_path_absent \"$f\"; then"));
         assert!(script.contains("RCH_E104_KILL=unverified"));
+    }
+
+    /// The build was killed at the client's time limit, but one of its
+    /// compilers needed longer to exit than one cancellation waits.
+    #[cfg(unix)]
+    #[test]
+    fn probe_asks_again_only_while_a_killed_group_is_exiting() {
+        let record = tempfile::NamedTempFile::new().unwrap();
+        let script = kill_probe_script(record.path().to_str().unwrap(), 42);
+        let (protocol, probe) = script.split_at(script.rfind("\nf=").unwrap());
+        // One status for each cancellation; the last one stays.
+        for (statuses, verdict, calls, pauses) in [
+            ("0", "verified_dead", 1, 0),
+            ("45 45 0", "verified_dead", 3, 2),
+            ("44 43 0", "verified_dead", 3, 2),
+            ("45", "still_alive", 6, 5),
+            ("43 0", "still_alive", 1, 0),
+            ("42 0", "still_alive", 1, 0),
+        ] {
+            let doubled = format!(
+                "{protocol}\n\
+                 calls=0; pauses=0; statuses='{statuses}'\n\
+                 rch_remote_cancel() {{\n\
+                 [ \"$2:$3\" = 42:kill ] || exit 9\n\
+                 calls=$((calls + 1)); status=${{statuses%% *}}; statuses=${{statuses#* }}\n\
+                 return \"$status\"\n\
+                 }}\n\
+                 sleep() {{ pauses=$((pauses + 1)); }}\n\
+                 trap 'echo \"$calls $pauses\" >&2' EXIT\n\
+                 {probe}"
+            );
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &doubled])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{statuses}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("RCH_E104_KILL={verdict}\n"),
+                "{statuses}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("{calls} {pauses}\n"),
+                "{statuses}"
+            );
+        }
     }
 }
