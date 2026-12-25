@@ -202,7 +202,14 @@ impl Running {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(INPUT).unwrap();
+        // A wrapper that refuses before Cargo never reads this input, and on
+        // a busy worker it can exit before the write. What it printed and its
+        // exit code are what the test checks then; Cargo's stdin is checked
+        // where Cargo runs.
+        match child.stdin.take().unwrap().write_all(INPUT) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.unwrap(),
+        }
         Self(Some(child))
     }
 
