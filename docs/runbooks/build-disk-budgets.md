@@ -139,6 +139,16 @@ row whose command column shows its `-p` arguments. At startup the daemon builds
 any missing package family from the measurements it already holds for that
 package set's exact commands.
 
+A job that runs a shell script has a family for that script. The file name
+counts, not the folder or the arguments, because both often name a new commit.
+A script without a measurement of its own starts from the 16 GiB default, or
+less than the largest job of the project if that is smaller. A command measured
+before keeps its own figure, and new arguments get the largest measurement of
+the script. `rch footprints show` lists these as version 7 script families, and
+the daemon builds missing ones at startup too. A command that names no `.sh`
+file still gets the largest measurement of the project's unclassified commands.
+Releases up to 2.1.52 use that largest measurement for new scripts as well.
+
 If a command hits its budget at the largest observed growth, its next cold
 estimate is the largest of its package family, the default prior and 1.6 times
 the growth it was stopped at, even after an earlier success. With the 25%

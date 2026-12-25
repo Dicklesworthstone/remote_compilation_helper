@@ -895,6 +895,26 @@ struct CommandShape {
     wide: bool,
     single_package: bool,
     packages: Option<Vec<String>>,
+    /// The script an unclassified command runs.
+    script: Option<String>,
+}
+
+/// The file name of the first shell script that `command` names as a word of its
+/// own. The folder and the arguments are left out, because a job often names a
+/// new commit or run in them each time.
+fn script_file_name(command: &str) -> Option<String> {
+    command
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '&' | '|' | '(' | ')')
+        })
+        // A variable's or an option's value is not what the command runs.
+        .filter(|word| !word.contains('='))
+        .filter_map(|word| word.rsplit('/').next())
+        .find(|name| {
+            name.strip_suffix(".sh")
+                .is_some_and(|stem| !stem.is_empty())
+        })
+        .map(ToOwned::to_owned)
 }
 
 impl CommandShape {
@@ -939,6 +959,7 @@ impl CommandShape {
                     crate::patterns::CargoBuildScope::SinglePackage
                 ),
                 packages: crate::patterns::cargo_package_set(cargo),
+                script: None,
             };
         }
         Self {
@@ -952,6 +973,10 @@ impl CommandShape {
             }),
             single_package: false,
             packages: None,
+            script: match classification.kind {
+                Some(_) => None,
+                None => script_file_name(command),
+            },
         }
     }
 }
@@ -1054,6 +1079,13 @@ impl BuildDiskBudget {
     /// wide, package-less, `--exclude`, non-Cargo and unclassified commands.
     pub fn package_scope(command: &str) -> Option<Vec<String>> {
         CommandShape::of(command, |shape| shape.packages.clone())
+    }
+
+    /// The file name of the shell script that an unclassified command runs,
+    /// which keys its script footprint family (bd-n8scr). `None` for commands
+    /// the classifier knows and for those that name no `.sh` file.
+    pub fn script_name(command: &str) -> Option<String> {
+        CommandShape::of(command, |shape| shape.script.clone())
     }
 
     /// What a build is expected to write before this project has measurements.
@@ -7478,6 +7510,53 @@ retry_max = 2
                 BuildDiskBudget::package_scope(command),
                 expected,
                 "package scope for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_script_name_leaves_out_folder_and_arguments() {
+        for (command, expected) in [
+            // bd-n8scr: the folder and an argument name the commit.
+            (
+                "bash /srv/fquarry-e2e/twouser-20261223/run-bd057.sh /srv/fquarry-e2e/bd-057-7171fdb 1",
+                Some("run-bd057.sh"),
+            ),
+            (
+                "bash /srv/fquarry-e2e/twouser-20261226/run-bd057.sh /srv/fquarry-e2e/bd-057-e44ef91 1",
+                Some("run-bd057.sh"),
+            ),
+            (
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh scratch/x cargo_test_05 cargo -j 3",
+                Some("gate_of_record_job.sh"),
+            ),
+            (
+                "CARGO_PROFILE_DEV_DEBUG=0 ./.ghtriage/r622h.sh",
+                Some("r622h.sh"),
+            ),
+            (
+                "timeout -k 30 3300 bash -c 'cd app && ./run-web.sh'",
+                Some("run-web.sh"),
+            ),
+            ("bash -c \"./a.sh; ./b.sh\"", Some("a.sh")),
+            // The script that runs, not one that is somebody's setting.
+            (
+                "HOOK=/etc/hook.sh bash run.sh --post=after.sh",
+                Some("run.sh"),
+            ),
+            // Nothing here is a script's name.
+            ("timeout 60 bash -c 'cd app && bun install'", None),
+            ("bash .sh", None),
+            ("bash run.sh.bak", None),
+            ("", None),
+            // The classifier knows these, so they have families of their own.
+            ("cargo test -p rch -- run.sh", None),
+            ("make -f run.sh", None),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::script_name(command).as_deref(),
+                expected,
+                "script of {command:?}"
             );
         }
     }

@@ -3787,7 +3787,7 @@ rch footprints forget franken_engine-5d919732
 ```
 
 With `--command`, the reset removes that command's exact measurements, warm
-pool evidence and matching copies in the current project and package families.
+pool evidence and matching copies in the current project, package and script families.
 It preserves legacy observations and unrelated family samples. Without
 `--command`, the reset removes recognized evidence for that project. Project
 IDs are literal and unknown schemas are preserved. The daemon persists a reset
