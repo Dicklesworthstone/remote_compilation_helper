@@ -170,6 +170,8 @@ mod retirement {
         root: PathBuf,
         base: PathBuf,
         registry: PathBuf,
+        /// The `rch-wkr` that runs a sweep.
+        worker: PathBuf,
         copies: u32,
     }
 
@@ -192,6 +194,7 @@ mod retirement {
                 root,
                 base,
                 registry,
+                worker: env!("CARGO_BIN_EXE_rch-wkr").into(),
                 copies: 0,
             }
         }
@@ -253,7 +256,7 @@ mod retirement {
                 min_age_minutes,
             )
             .unwrap();
-            let command = with_worker_binary(&command, Path::new(env!("CARGO_BIN_EXE_rch-wkr")));
+            let command = with_worker_binary(&command, &self.worker);
             let mut shell = Command::new("sh");
             shell
                 .args(["-c", &command])
@@ -286,6 +289,494 @@ mod retirement {
     /// Let real ctimes fall behind a zero-minute limit.
     fn age() {
         std::thread::sleep(Duration::from_secs(2));
+    }
+
+    /// `rch-wkr source-retain` with `arguments`: its answer without the line end.
+    fn ask(arguments: &[&std::ffi::OsStr]) -> Result<String, Output> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .arg("source-retain")
+            .args(arguments)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            return Err(output);
+        }
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let answer = String::from_utf8(output.stdout).unwrap();
+        Ok(answer.strip_suffix('\n').unwrap().to_owned())
+    }
+
+    fn plan(fleet: &Fleet, newer_than_secs: &str) -> String {
+        ask(&[
+            "share-plan".as_ref(),
+            fleet.base.as_os_str(),
+            newer_than_secs.as_ref(),
+        ])
+        .unwrap()
+    }
+
+    fn share(copy: &Path, earlier: &Path, limit_secs: &str) -> Result<String, Output> {
+        ask(&[
+            "share".as_ref(),
+            copy.as_os_str(),
+            earlier.as_os_str(),
+            limit_secs.as_ref(),
+        ])
+    }
+
+    fn pair(copy: &Path, earlier: &Path) -> String {
+        format!("RCH_SOURCE_PAIR {} {}", copy.display(), earlier.display())
+    }
+
+    /// The answer of [`share`] without the amount of space, which depends on the
+    /// file system.
+    fn counts(answer: &str) -> String {
+        let words = answer.split(' ').filter(|word| !word.starts_with("kib="));
+        words.collect::<Vec<_>>().join(" ")
+    }
+
+    /// bd-ojagc: files that agree in path, content, mode and owner become one
+    /// file with two names. Everything else stays two files.
+    #[test]
+    fn copies_share_their_identical_files_and_keep_every_other() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut fleet = Fleet::new();
+        let earlier = fleet.retain(&format!("project/paired-{KEY}"));
+        let copy = fleet.retain(&format!("project/paired-{KEY}"));
+        let large = vec![7u8; 300 * 1024];
+        let mut large_but_last = large.clone();
+        *large_but_last.last_mut().unwrap() = 8;
+        // Path, the content in the earlier copy and in the new one, shared or not.
+        let files: [(&str, &[u8], &[u8], bool); 10] = [
+            ("top", b"same", b"same", true),
+            ("src/deep/same", b"same", b"same", true),
+            ("src/large", &large, &large, true),
+            ("src/large-but-last", &large, &large_but_last, false),
+            ("src/same-size", b"aaaa", b"bbbb", false),
+            ("src/longer", b"aaaa", b"aaaaa", false),
+            ("src/empty", b"", b"", false),
+            ("src/mode", b"same", b"same", false),
+            // Its change time tells whether the marker came with the source.
+            ("src/.sbh-protect", b"same", b"same", false),
+            (".rch-tmp/output", b"same", b"same", false),
+        ];
+        for (path, first, second, _) in files {
+            for (root, content) in [(&earlier, first), (&copy, second)] {
+                let file = root.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, content).unwrap();
+            }
+        }
+        std::fs::set_permissions(
+            copy.join("src/mode"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        for root in [&earlier, &copy] {
+            std::fs::write(root.join("src/linked"), b"two names").unwrap();
+            symlink("linked", root.join("src/symlink")).unwrap();
+        }
+        std::fs::hard_link(copy.join("src/linked"), copy.join("src/second-name")).unwrap();
+        std::fs::write(copy.join("src/only-here"), b"new").unwrap();
+        let inode = |root: &Path, path: &str| std::fs::metadata(root.join(path)).unwrap().ino();
+        let earlier_inodes = files.map(|(path, ..)| inode(&earlier, path));
+
+        assert_eq!(plan(&fleet, "3600"), pair(&copy, &earlier));
+        let answer = share(&copy, &earlier, "60").unwrap();
+        // The three above and `src/input` of every fixture.
+        assert!(
+            answer.starts_with("RCH_SOURCE_SHARED files=4 kib="),
+            "{answer}"
+        );
+        assert!(answer.ends_with(" refused=0 complete=yes"), "{answer}");
+        assert_eq!(plan(&fleet, "3600"), "", "a compared copy comes up again");
+
+        for ((path, first, second, shared), before) in files.into_iter().zip(earlier_inodes) {
+            assert_eq!(std::fs::read(earlier.join(path)).unwrap(), first, "{path}");
+            assert_eq!(std::fs::read(copy.join(path)).unwrap(), second, "{path}");
+            assert_eq!(inode(&earlier, path), before, "{path}");
+            assert_eq!(inode(&copy, path) == before, shared, "{path}");
+        }
+        let mode = std::fs::metadata(copy.join("src/mode")).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            inode(&copy, "src/linked"),
+            inode(&copy, "src/second-name"),
+            "the copy's own hard link was split"
+        );
+        assert_ne!(inode(&copy, "src/linked"), inode(&earlier, "src/linked"));
+        assert_eq!(
+            std::fs::read_link(copy.join("src/symlink")).unwrap(),
+            Path::new("linked")
+        );
+        assert_eq!(std::fs::read(copy.join("src/only-here")).unwrap(), b"new");
+        assert!(!copy.join("src/.rch-share-v1").exists());
+
+        // The earlier copy goes first. The new one keeps all of its files.
+        std::fs::remove_dir_all(&earlier).unwrap();
+        assert_eq!(std::fs::read(copy.join("src/large")).unwrap(), large);
+        assert_eq!(std::fs::read(copy.join("top")).unwrap(), b"same");
+    }
+
+    #[test]
+    fn a_step_out_of_time_goes_on_where_the_last_one_ended() {
+        let mut fleet = Fleet::new();
+        let earlier = fleet.retain(&format!("project/paired-{KEY}"));
+        let copy = fleet.retain(&format!("project/paired-{KEY}"));
+        for root in [&earlier, &copy] {
+            std::fs::create_dir(root.join("own")).unwrap();
+            std::fs::write(root.join("own/file"), b"same").unwrap();
+            std::fs::write(root.join("too-large"), vec![7u8; 300 * 1024]).unwrap();
+        }
+        // Killed between the link and the rename.
+        std::fs::hard_link(earlier.join("src/input"), copy.join("src/.rch-share-v1")).unwrap();
+        // A file of that name which rch did not make, with a second name of its own.
+        std::fs::write(copy.join("own/.rch-share-v1"), b"not a link").unwrap();
+        std::fs::hard_link(copy.join("own/.rch-share-v1"), copy.join("own/name")).unwrap();
+        // File times advance in steps.
+        std::thread::sleep(Duration::from_millis(20));
+        let next_project = [
+            fleet.retain(&format!("other/paired-{KEY}")),
+            fleet.retain(&format!("other/paired-{KEY}")),
+        ];
+        let first = pair(&copy, &earlier);
+        let second = pair(&next_project[1], &next_project[0]);
+        assert_eq!(plan(&fleet, "3600"), format!("{first}\n{second}"));
+
+        // Without any time, a step gets past one entry: `own`, `own/file`,
+        // `own/name`, `src`, `src/input` and `too-large`.
+        for (step, answer) in [
+            "files=0 refused=0 complete=no",
+            "files=0 refused=1 complete=no",
+            "files=0 refused=0 complete=no",
+            "files=0 refused=0 complete=no",
+            "files=1 refused=0 complete=no",
+            // Its first part is equal, and a whole step is over after that.
+            "files=0 refused=1 complete=yes",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                counts(&share(&copy, &earlier, "0").unwrap()),
+                format!("RCH_SOURCE_SHARED {answer}"),
+                "step {step}"
+            );
+            let planned = if answer.ends_with("yes") {
+                second.clone()
+            } else {
+                // What is not finished no longer goes before the others.
+                format!("{second}\n{first}")
+            };
+            assert_eq!(plan(&fleet, "3600"), planned, "step {step}");
+        }
+        let inode = |path: std::path::PathBuf| std::fs::metadata(path).unwrap().ino();
+        assert_ne!(
+            inode(copy.join("too-large")),
+            inode(earlier.join("too-large"))
+        );
+        assert_eq!(
+            inode(copy.join("src/input")),
+            inode(earlier.join("src/input"))
+        );
+        assert!(!copy.join("src/.rch-share-v1").exists());
+        assert_eq!(
+            std::fs::read(copy.join("own/.rch-share-v1")).unwrap(),
+            b"not a link"
+        );
+        assert_ne!(
+            inode(copy.join("own/file")),
+            inode(earlier.join("own/file"))
+        );
+        assert_eq!(std::fs::read(copy.join("own/file")).unwrap(), b"same");
+    }
+
+    /// Root can read every folder, so only another login is refused here.
+    #[test]
+    fn a_folder_without_access_costs_only_its_own_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut fleet = Fleet::new();
+        let earlier = fleet.retain(&format!("project/paired-{KEY}"));
+        let copy = fleet.retain(&format!("project/paired-{KEY}"));
+        for (root, folder) in [(&earlier, "a"), (&copy, "a"), (&earlier, "b"), (&copy, "b")] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("file"), b"same").unwrap();
+        }
+        // They can be listed, but nothing in them can be looked at.
+        let closed = [copy.join("a"), earlier.join("b")];
+        let mode = |mode| {
+            for folder in &closed {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        mode(0o444);
+        let answer = share(&copy, &earlier, "60");
+        mode(0o755);
+        let root = std::fs::metadata(&copy).unwrap().uid() == 0;
+        let (files, refused) = if root { (3, 0) } else { (1, 2) };
+        assert_eq!(
+            counts(&answer.unwrap()),
+            format!("RCH_SOURCE_SHARED files={files} refused={refused} complete=yes")
+        );
+    }
+
+    #[test]
+    fn only_new_sealed_copies_of_the_same_project_are_paired() {
+        let mut fleet = Fleet::new();
+        let other_key = KEY.replace('0', "1");
+        let in_base = [
+            fleet.retain(&format!("source-content-pair-{KEY}")),
+            fleet.retain(&format!("source-content-pair-{other_key}")),
+            fleet.retain(&format!("source-content-pair-{KEY}")),
+        ];
+        // Their names do not sort by age, and file times advance in steps.
+        let step = || std::thread::sleep(Duration::from_millis(20));
+        let first = fleet.retain(&format!("project/paired-{KEY}"));
+        step();
+        let second = fleet.retain(&format!("project/{}", &KEY[..16]));
+        step();
+        let third = fleet.retain(&format!("project/paired-{other_key}"));
+        let in_project = [first, second, third];
+        let off_root = [
+            fleet.retain(&format!("offroot/project/paired-{KEY}")),
+            fleet.retain(&format!("offroot/project/paired-{KEY}")),
+        ];
+        fleet.retain(&format!("alone/paired-{KEY}"));
+        std::fs::create_dir_all(fleet.base.join("project/notes.retained-by-hand")).unwrap();
+        std::fs::create_dir_all(fleet.base.join(format!("project/paired-{KEY}"))).unwrap();
+
+        let planned = plan(&fleet, "3600");
+        let mut lines: Vec<&str> = planned.lines().collect();
+        lines.sort_unstable();
+        let mut expected = [
+            pair(&in_base[2], &in_base[0]),
+            pair(&in_project[1], &in_project[0]),
+            pair(&in_project[2], &in_project[1]),
+            pair(&off_root[1], &off_root[0]),
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected);
+        age();
+        // What sharing does to the top folder does not make a copy new again.
+        std::fs::write(in_project[1].join("top"), b"").unwrap();
+        assert_eq!(plan(&fleet, "1"), "", "an old copy would stay longer");
+
+        // The seal names the identity of the copy, so another name is refused.
+        let renamed = fleet
+            .base
+            .join(format!("project/paired-{KEY}.retained-{IDENTITY}"));
+        std::fs::rename(&in_project[2], &renamed).unwrap();
+        for (copy, earlier) in [
+            (&renamed, &in_project[0]),
+            (&in_project[1], &renamed),
+            (&in_project[1], &in_project[1]),
+            (&fleet.base.join("alone"), &in_project[0]),
+        ] {
+            assert_refused(&share(copy, earlier, "60").unwrap_err());
+        }
+        assert_ne!(
+            std::fs::metadata(in_project[1].join("src/input"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(in_project[0].join("src/input"))
+                .unwrap()
+                .ino()
+        );
+    }
+
+    #[test]
+    fn a_pass_shares_new_copies_and_counts_shared_space_once() {
+        let mut fleet = Fleet::new();
+        let large = [7u8; 256 * 1024];
+        let mut copies = |project: &str| -> Vec<PathBuf> {
+            (0..3)
+                .map(|_| {
+                    let copy = fleet.retain(&format!("{project}/paired-{KEY}"));
+                    std::fs::write(copy.join("src/large"), large).unwrap();
+                    copy
+                })
+                .collect()
+        };
+        let plain = copies("plain");
+        // In each of these, only the copy in the middle is special.
+        let claimed = copies("claimed");
+        let protected = copies("protected");
+        let open = copies("open");
+        fleet.claim("aa01", &claimed[1], "claim");
+        std::fs::write(protected[1].join("src/.sbh-protect"), b"").unwrap();
+        let handle = std::fs::File::open(open[1].join("src/input")).unwrap();
+        let inode = |copy: &Path| std::fs::metadata(copy.join("src/large")).unwrap().ino();
+        let shares = |copies: &[PathBuf]| {
+            (
+                inode(&copies[1]) == inode(&copies[0]),
+                inode(&copies[2]) == inode(&copies[1]),
+            )
+        };
+
+        let (sweep, stdout) = fleet.sweep_under(60, None, 50);
+        assert_eq!((sweep.seen, sweep.young, sweep.shared), (12, 12, 0));
+        assert_eq!(sweep.sharing, "io-pressure", "{stdout}");
+        let tools = fleet.root.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        rch_common::testing::write_program(&tools.join("ps"), "#!/bin/sh\nexit 1\n", 0o755);
+        let (sweep, stdout) = fleet.sweep(60, Some(&tools));
+        assert_eq!(sweep.sharing, "no-snapshot", "{stdout}");
+        assert_eq!((sweep.shared, shares(&plain)), (0, (false, false)));
+
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!(sweep.sharing, "yes", "{stdout}");
+        assert_eq!(shares(&plain), (true, true), "{stdout}");
+        // A write to a shared file would change both copies, so a claimed, open or
+        // protected copy is neither the new nor the earlier one.
+        for copies in [&claimed, &open, &protected] {
+            assert_eq!(shares(copies), (false, false), "{stdout}");
+        }
+        assert_eq!((sweep.removed, sweep.shared), (0, 2), "{stdout}");
+        assert!(sweep.shared_kb >= 2 * 256, "{stdout}");
+        let skips = parse_gc_skips(&stdout);
+        for (copy, reason) in [
+            (&claimed[1], "source-ownership"),
+            (&claimed[2], "earlier-ownership"),
+            (&protected[1], "marker"),
+            (&protected[2], "earlier-marker"),
+            (&open[1], "gate"),
+            (&open[2], "gate"),
+        ] {
+            assert!(
+                skips
+                    .iter()
+                    .any(|skip| skip.reason == reason && Path::new(&skip.path) == *copy),
+                "no {reason} for {}: {stdout}",
+                copy.display()
+            );
+        }
+        fleet.assert_no_grant_left();
+
+        // Nothing uses it any more: all three share.
+        drop(handle);
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!((sweep.shared, shares(&open)), (2, (true, true)), "{stdout}");
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!(
+            (sweep.shared, sweep.sharing.as_str()),
+            (0, "yes"),
+            "{stdout}"
+        );
+
+        for copy in plain.iter().chain(&claimed).chain(&protected).chain(&open) {
+            assert_eq!(std::fs::read(copy.join("src/input")).unwrap(), b"source");
+            assert_eq!(std::fs::read(copy.join("src/large")).unwrap(), large);
+        }
+        age();
+        let (sweep, stdout) = fleet.sweep(0, None);
+        assert_eq!((sweep.seen, sweep.removed), (12, 10), "{stdout}");
+        // Large files that no remaining copy holds: the one of all three `plain`
+        // copies, that of all three `open` ones, and two each of `claimed` and
+        // `protected`, whose copies in the middle stay.
+        let files = 1 + 1 + 2 + 2;
+        assert!(
+            (files * 256..(files + 1) * 256).contains(&sweep.freed_kb),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read(claimed[1].join("src/large")).unwrap(), large);
+    }
+
+    /// Every build on the worker waits for the registry lock, so no pass may read
+    /// a new copy for the first time, or compare it, while holding that lock.
+    #[test]
+    fn builds_never_wait_for_the_comparison_and_an_unreadable_copy_costs_only_its_pair() {
+        let mut fleet = Fleet::new();
+        let unreadable = [(); 2].map(|()| fleet.retain(&format!("a/paired-{KEY}")));
+        let copies = [(); 2].map(|()| fleet.retain(&format!("b/paired-{KEY}")));
+        let tools = fleet.root.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let log = fleet.root.join("log");
+        let note = format!(
+            "note() {{ if flock -n -x '{}' true; then echo \"$1 free\"; else echo \"$1 held\"; fi \
+             >> '{}'; }}\n",
+            fleet.registry.join("metadata.lock").display(),
+            log.display(),
+        );
+        let find = format!(
+            "#!/bin/sh\n{note}PATH='{}'\ncase \"$1\" in *.retained-*) note \"$1\";; esac\n\
+             if [ \"$1\" = '{}' ]; then echo 'find: permission denied' >&2; exit 1; fi\n\
+             exec find \"$@\"\n",
+            std::env::var("PATH").unwrap(),
+            unreadable[1].display(),
+        );
+        rch_common::testing::write_program(&tools.join("find"), &find, 0o755);
+        // It also writes a line that is no pair, as a program loader can.
+        let worker = format!(
+            "#!/bin/sh\n{note}case \"$1 $2\" in\n'source-retain share') note share;;\n\
+             'source-retain share-plan') echo 'a warning of five words' >&2;;\nesac\n\
+             exec '{}' \"$@\"\n",
+            fleet.worker.display(),
+        );
+        fleet.worker = fleet.root.join("rch-wkr");
+        rch_common::testing::write_program(&fleet.worker, &worker, 0o755);
+
+        let (sweep, stdout) = fleet.sweep(60, Some(&tools));
+        assert_eq!(
+            (sweep.seen, sweep.shared, sweep.sharing.as_str()),
+            (4, 1, "yes"),
+            "{stdout}"
+        );
+        assert!(
+            parse_gc_skips(&stdout)
+                .iter()
+                .any(|skip| skip.reason == "marker" && Path::new(&skip.path) == unreadable[1]),
+            "{stdout}"
+        );
+        let inode = |copy: &Path| std::fs::metadata(copy.join("src/input")).unwrap().ino();
+        assert_eq!(inode(&copies[0]), inode(&copies[1]));
+        assert_ne!(inode(&unreadable[0]), inode(&unreadable[1]));
+        fleet.assert_no_grant_left();
+
+        let log = std::fs::read_to_string(&log).unwrap();
+        for name in [&copies[0], &copies[1]].map(|copy| copy.to_str().unwrap()) {
+            let first = log.lines().find(|line| line.starts_with(name));
+            assert_eq!(first, Some(format!("{name} free").as_str()), "{log}");
+        }
+        // The check under the lock is still there, and this log can show it.
+        let checked = format!("{} held", copies[1].display());
+        assert!(log.lines().any(|line| line == checked), "{log}");
+        let comparisons: Vec<&str> = log.lines().filter(|l| l.starts_with("share ")).collect();
+        assert_eq!(comparisons, ["share free"], "{log}");
+    }
+
+    #[test]
+    fn a_worker_without_the_share_step_still_sweeps() {
+        let mut fleet = Fleet::new();
+        let old = fleet.retain(&format!("project/paired-{KEY}"));
+        fleet.retain(&format!("project/paired-{KEY}"));
+        let share_plan = |fleet: &mut Fleet, answer: &str| {
+            fleet.worker = fleet.root.join("rch-wkr");
+            let program = format!(
+                "#!/bin/sh\ncase \"$1 $2\" in 'source-retain share-plan') \
+                 echo 'RCH_SOURCE_RETENTION_REFUSED: {answer}' >&2; exit 74;; esac\n\
+                 exec '{}' \"$@\"\n",
+                env!("CARGO_BIN_EXE_rch-wkr")
+            );
+            rch_common::testing::write_program(&fleet.worker, &program, 0o755);
+        };
+        share_plan(&mut fleet, "invalid retention arguments");
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!(
+            (sweep.young, sweep.sharing.as_str()),
+            (2, "unsupported"),
+            "{stdout}"
+        );
+        share_plan(&mut fleet, "read the clock");
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!(sweep.sharing, "failed", "{stdout}");
+        age();
+        let (sweep, stdout) = fleet.sweep(0, None);
+        assert_eq!(
+            (sweep.removed, sweep.stopped.as_str()),
+            (2, "no"),
+            "{stdout}"
+        );
+        assert!(!old.exists());
     }
 
     #[test]

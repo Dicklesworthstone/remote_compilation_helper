@@ -3068,6 +3068,16 @@ const RETAINED_SOURCE_PASS_SECONDS: u32 = 300;
 /// `full avg10`). The copies can wait an hour; the builds cannot.
 const RETAINED_SOURCE_MAX_IO_STALL: u32 = 50;
 
+/// Only copies that were sealed less than this long ago share files with the copy
+/// before them. Sharing renews the times that the age limit is read from, but
+/// not the time of the seal, so this bounds how much longer such a copy stays.
+const RETAINED_SOURCE_SHARE_WITHIN_SECONDS: u32 = 6 * 60 * 60;
+
+/// How long one pass compares copies, in steps of a fixed length. Before each
+/// step it looks at the worker's IO again.
+const RETAINED_SOURCE_SHARE_SECONDS: u32 = 120;
+const RETAINED_SOURCE_SHARE_STEP_SECONDS: u32 = 30;
+
 /// Remove retained source copies past [`RETAINED_SOURCE_MIN_AGE_MINUTES`] from
 /// a Linux worker's staging base (bd-psywj).
 ///
@@ -3090,6 +3100,14 @@ const RETAINED_SOURCE_MAX_IO_STALL: u32 = 50;
 ///
 /// A check that cannot be completed keeps the copy. The seal is removed last,
 /// so a later pass still recognizes a copy whose removal was interrupted.
+///
+/// The copies that stay repeat most of their files: about two thirds of their
+/// space on four workers on 2026-12-25 (bd-ojagc). So `rch-wkr source-retain
+/// share` then gives the files of a new copy one inode with the same files of
+/// the copy before it. That needs the same claim on the new copy. Neither copy
+/// may have a keep marker, a source claim, a mount or a process that uses it. An
+/// `rch-wkr` without this operation skips the step. A copy that cannot be read
+/// or claimed does not end the pass here.
 ///
 /// # Errors
 /// Refuses a base that is not a safe GC scan root.
@@ -3134,9 +3152,30 @@ __rs_unmapped() {{
   # match proves anything here. The snapshot is the check that fails closed.
   ! cat /proc/[0-9]*/maps 2>/dev/null | grep -qF -- " $1/";
 }};
+__rs_stalled() {{
+  __rs_stall=$(awk '$1=="full" {{sub(/^avg10=/, "", $2); print int($2)}}' "${{RCH_GC_IO_PRESSURE:-/proc/pressure/io}}" 2>/dev/null);
+  [ "${{__rs_stall:-0}}" -ge {max_io_stall} ];
+}};
+__rs_own_kb() {{
+  # What a removal frees: a file that another copy shares stays there.
+  find "$1" -xdev -printf '%i %n %y %k\n' 2>/dev/null \
+    | awk '$3=="d" || $2<2 {{s+=$4; next}} ++names[$1]==$2 {{s+=$4}} END {{print s+0}}';
+}};
+__rs_may_share() {{
+  # A step passes over a file that takes longer than all of it, so none is short.
+  __rs_now=$(date +%s) || return 1;
+  if [ "$((__rs_until - __rs_now))" -lt {share_step_seconds} ]; then sharing=time; return 1; fi;
+  if __rs_stalled; then sharing=io-pressure; return 1; fi;
+}};
+__rs_unmarked() {{
+  # No keep marker is in or above this copy, and its seal is its own.
+  rch_retiring_identity=${{1##*.retained-}};
+  rch_retained_source_gc_hold "$1"; [ "$?" -eq 1 ];
+}};
 __rs_skip() {{ printf 'RCH_GC_SKIP retained-source %s %s\n' "$1" "$d"; }};
 __held=""; __proc=""; __rs_start=$(date +%s) || exit 1;
 seen=0; removed=0; freed_kb=0; young=0; held=0; claimed=0; busy=0; unknown=0; failed=0; stopped=no;
+shared=0; shared_kb=0; sharing=no; __rs_plan="";
 base=$(cd {base} 2>/dev/null && pwd -P) || base="";
 case "$base" in /*/*) ;; *) base=""; stopped=no-base;; esac;
 if [ -n "$base" ]; then
@@ -3152,8 +3191,7 @@ for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"
     continue;
   fi;
   if [ "$((__rs_now - __rs_start))" -ge {pass_seconds} ]; then stopped=time; break; fi;
-  __rs_stall=$(awk '$1=="full" {{sub(/^avg10=/, "", $2); print int($2)}}' "${{RCH_GC_IO_PRESSURE:-/proc/pressure/io}}" 2>/dev/null);
-  if [ "${{__rs_stall:-0}}" -ge {max_io_stall} ]; then stopped=io-pressure; break; fi;
+  if __rs_stalled; then stopped=io-pressure; break; fi;
   # Exact text matching below needs a plain path that is also the physical one.
   case "$d" in *[!A-Za-z0-9._/+@=,:-]*) unknown=$((unknown + 1)); __rs_skip unusual-path; continue;; esac;
   if [ "$(cd "$d" 2>/dev/null && pwd -P)" != "$d" ]; then unknown=$((unknown + 1)); __rs_skip aliased; continue; fi;
@@ -3178,7 +3216,7 @@ for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"
     if [ "$__rs_why" = gate ] && [ "$((__held_ok + __proc_ok))" -ne 2 ]; then stopped=no-snapshot; break; fi;
     continue;
   fi;
-  sz=$(du -sk -- "$d" 2>/dev/null | awk '{{print $1}}'); [ -n "$sz" ] || sz=0;
+  sz=$(__rs_own_kb "$d"); [ -n "$sz" ] || sz=0;
   if __rmerr=$(find "$d" -mindepth 1 -maxdepth 1 ! -name .rch-retention-v1 -exec rm -rf --one-file-system -- {{}} + 2>&1 \
       && rm -rf --one-file-system -- "$d" 2>&1); then
     removed=$((removed + 1)); freed_kb=$((freed_kb + sz));
@@ -3188,10 +3226,64 @@ for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"
   fi;
   {source_end}
 done;
+if [ "$stopped" = no ] && [ "$seen" -gt 0 ]; then
+  __rs_share_failed=no; sharing=yes;
+  if ! __rs_plan=$("${{RCH_RECOVERY_RESERVE_WKR-}}" source-retain share-plan "$base" {share_within_seconds} 2>&1 8>&-); then
+    case "$__rs_plan" in
+      *': invalid retention arguments'*) sharing=unsupported;;
+      *) __rs_share_failed=yes; printf 'RCH_GC_SHARE_FAILED %s\n' "$__rs_plan" >&2;;
+    esac;
+    __rs_plan="";
+  fi;
+  __rs_until=$(($(date +%s) + {share_seconds}));
+  # Pairs of a copy and the one before it. Every planned path is plain text, and
+  # a line that something else wrote is no pair.
+  set -- $(printf '%s\n' "$__rs_plan" | awk '$1=="RCH_SOURCE_PAIR" && NF==3 {{print $2, $3}}');
+  while [ "$#" -ge 2 ]; do
+    d=$1; __rs_earlier=$2; shift 2;
+    __rs_may_share || break;
+    # Read both trees before the claim. The check under the registry lock is
+    # quick then, and a tree that cannot be read costs no more than its pair.
+    if ! __rs_unmarked "$__rs_earlier"; then __rs_skip earlier-marker; continue; fi;
+    if ! __gc_source_records_free "$__rs_earlier" read-only; then __rs_skip earlier-ownership; continue; fi;
+    if ! __rs_unmarked "$d"; then __rs_skip marker; continue; fi;
+    if __gc_source_begin "$d"; then __gc_source_yield; else
+      case "$?" in
+        1) __rs_skip source-ownership; continue;;
+        3|4) continue;;
+        *) printf 'RCH_GC_ADMISSION_UNKNOWN %s\n' "$d" >&2; __rs_share_failed=yes; break;;
+      esac;
+    fi;
+    __rs_why="";
+    # Comparing takes long. Never let other builds wait for the registry then.
+    # From here on a write to one copy could change both, so neither is in use.
+    if [ "$__gc_unlocked" -ne 1 ]; then __rs_why=registry-locked; sharing=registry-locked;
+    elif ! __rs_unmounted "$d" || ! __rs_unmounted "$__rs_earlier"; then __rs_why=mounted;
+    else
+      __rs_snapshot;
+      if ! __gc_gates_ok "$d" || ! __gc_gates_ok "$__rs_earlier"; then __rs_why=gate;
+      elif ! __rs_unmapped "$d" || ! __rs_unmapped "$__rs_earlier"; then __rs_why=mapped; fi;
+      if [ "$((__held_ok + __proc_ok))" -ne 2 ]; then sharing=no-snapshot; fi;
+    fi;
+    while [ -z "$__rs_why" ] && __rs_may_share; do
+      if __rs_out=$("$RCH_RECOVERY_RESERVE_WKR" source-retain share "$d" "$__rs_earlier" {share_step_seconds} 8>&-); then
+        __rs_kb=${{__rs_out##* kib=}}; shared_kb=$((shared_kb + ${{__rs_kb%% *}}));
+        case "$__rs_out" in *' complete=yes') shared=$((shared + 1)); break;; esac;
+      elif [ -d "$__rs_earlier" ]; then
+        __rs_why=share-failed; __rs_share_failed=yes;
+        printf 'RCH_GC_SHARE_FAILED %s\n' "$d" >&2;
+      else __rs_why=earlier-copy-gone; fi;
+    done;
+    {source_end}
+    if [ -n "$__rs_why" ]; then __rs_skip "$__rs_why"; fi;
+    [ "$sharing" = yes ] || break;
+  done;
+  if [ "$__rs_share_failed" = yes ]; then sharing=failed; fi;
+fi;
 fi;
 {gate_cleanup}
-printf 'RCH_RETAINED_SOURCES seen=%s removed=%s freed_kb=%s young=%s held=%s claimed=%s busy=%s unknown=%s failed=%s stopped=%s\n' \
-  "$seen" "$removed" "$freed_kb" "$young" "$held" "$claimed" "$busy" "$unknown" "$failed" "$stopped"
+printf 'RCH_RETAINED_SOURCES seen=%s removed=%s freed_kb=%s young=%s held=%s claimed=%s busy=%s unknown=%s failed=%s stopped=%s shared=%s shared_kb=%s sharing=%s\n' \
+  "$seen" "$removed" "$freed_kb" "$young" "$held" "$claimed" "$busy" "$unknown" "$failed" "$stopped" "$shared" "$shared_kb" "$sharing"
 "#,
         source_gate = source_claim_gate_fragment(registry),
         gates = gate_snapshot_fragment(),
@@ -3199,6 +3291,9 @@ printf 'RCH_RETAINED_SOURCES seen=%s removed=%s freed_kb=%s young=%s held=%s cla
         min_age_seconds = min_age_minutes.saturating_mul(60),
         pass_seconds = RETAINED_SOURCE_PASS_SECONDS,
         max_io_stall = RETAINED_SOURCE_MAX_IO_STALL,
+        share_within_seconds = RETAINED_SOURCE_SHARE_WITHIN_SECONDS,
+        share_seconds = RETAINED_SOURCE_SHARE_SECONDS,
+        share_step_seconds = RETAINED_SOURCE_SHARE_STEP_SECONDS,
         base = shell_escape::unix::escape(staging_base.into()),
         source_end = SOURCE_GC_CHECKED_RETIREMENT,
         error_event = reap_error_event("retained-source"),
@@ -3228,6 +3323,15 @@ pub struct RetainedSourceSweep {
     /// `no`, or why the pass ended early: `time`, `io-pressure`,
     /// `no-snapshot` or `no-base`.
     pub stopped: String,
+    /// New copies whose files are now compared with the copy before them.
+    pub shared: u64,
+    /// Space of the files that became one file with that copy's.
+    pub shared_kb: u64,
+    /// `yes`; `no` without a copy or after an early end of the pass;
+    /// `unsupported` by an older `rch-wkr`; `failed`, with the reason on stderr;
+    /// or why it ended early: `time`, `io-pressure`, `no-snapshot` or
+    /// `registry-locked`.
+    pub sharing: String,
 }
 
 /// Parse the closing `RCH_RETAINED_SOURCES` line. `None` means the pass never
@@ -3254,6 +3358,9 @@ pub fn parse_retained_source_sweep(stdout: &str) -> Option<RetainedSourceSweep> 
         unknown: count("unknown")?,
         failed: count("failed")?,
         stopped: field("stopped")?.to_string(),
+        shared: count("shared")?,
+        shared_kb: count("shared_kb")?,
+        sharing: field("sharing")?.to_string(),
     })
 }
 
@@ -8574,7 +8681,8 @@ esac
             assert!(retained_source_retirement_command(base).is_err(), "{base}");
         }
         let line = "RCH_RETAINED_SOURCES seen=9 removed=2 freed_kb=4096 young=3 held=1 \
-                    claimed=1 busy=1 unknown=1 failed=0 stopped=time";
+                    claimed=1 busy=1 unknown=1 failed=0 stopped=time shared=2 shared_kb=512 \
+                    sharing=no";
         assert_eq!(
             parse_retained_source_sweep(&format!("RCH_REAP_RM 1 retained-source /a\n{line}\n")),
             Some(RetainedSourceSweep {
@@ -8588,6 +8696,9 @@ esac
                 unknown: 1,
                 failed: 0,
                 stopped: "time".into(),
+                shared: 2,
+                shared_kb: 512,
+                sharing: "no".into(),
             })
         );
         for cut in ["", "RCH_REAP_RM 1 retained-source /a", &line[..60]] {

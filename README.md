@@ -4342,6 +4342,14 @@ claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
 
+The same pass saves space in the siblings that stay. In one that became final
+less than six hours ago, a file with the same path, content, mode and owner as in
+the sibling before it becomes a hard link to that file, so it takes its older
+modification time. Neither of the two may be claimed, in use or marked
+`.sbh-protect`. A sibling changed in this way can stay up to about six hours
+longer. The daemon log counts these siblings and the space saved. A worker with
+an older `rch-wkr` skips this step.
+
 This owned route validates Cargo manifests and configuration against the
 captured transfer inventory. Relative and absolute `--manifest-path` and `-m`
 selectors map into that inventory, including attached (`-mcrates/app/Cargo.toml`),
