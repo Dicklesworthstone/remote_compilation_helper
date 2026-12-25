@@ -101,14 +101,12 @@ fn identity(info: &Stat) -> Identity {
     (info.st_dev as u64, info.st_ino as u64)
 }
 
-fn os_result<T>(result: rustix::io::Result<T>) -> Result<T> {
-    result.map_err(|error| std::io::Error::from(error).into())
-}
-
 fn vanished(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    // `STALE` is a network share's word for a removed entry that is still open.
     matches!(
         error,
-        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::STALE
     )
 }
 
@@ -863,7 +861,13 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
                 return Ok(Vec::new());
             }
         };
-        let current = os_result(rustix::fs::fstat(&file))?;
+        let current = match rustix::fs::fstat(&file) {
+            Ok(current) => current,
+            Err(error) => {
+                self.skip(error, found.is_output_root)?;
+                return Ok(Vec::new());
+            }
+        };
         if identity(&current) != found.identity {
             if found.is_output_root {
                 return Err(Failure::unavailable("output directory changed during scan"));
@@ -949,13 +953,15 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
     }
 
     /// Let go of a directory. The last to do so checks that it is unchanged,
-    /// and lets go of the one above it.
+    /// and lets go of the one above it. A build may have removed it since it
+    /// was opened, and a network share then has no answer for it (bd-5hrwy).
     fn finish(&self, directory: Arc<Directory>) -> Result<()> {
         let mut above = Some(directory);
         while let Some(finished) = above.and_then(Arc::into_inner) {
-            if Signature::of(&os_result(rustix::fs::fstat(&finished.file))?)? != finished.signature
-            {
-                self.shared().walker.incomplete();
+            match rustix::fs::fstat(&finished.file) {
+                Ok(info) if Signature::of(&info)? == finished.signature => {}
+                Ok(_) => self.shared().walker.incomplete(),
+                Err(error) => self.skip(error, finished.parent.is_none())?,
             }
             above = finished.parent;
         }
@@ -1783,6 +1789,11 @@ mod tests {
             assert!(can_skip_entry_error(error, false));
             assert!(!can_skip_entry_error(error, true));
         }
+        // An output root that is gone is refused by the check of the roots.
+        for error in [Errno::NOENT, Errno::STALE] {
+            assert!(can_skip_entry_error(error, false));
+            assert!(can_skip_entry_error(error, true));
+        }
         for error in [Errno::IO, Errno::BADF, Errno::NOMEM] {
             assert!(!can_skip_entry_error(error, false));
             assert!(!can_skip_entry_error(error, true));
@@ -2031,6 +2042,37 @@ mod tests {
         assert_eq!(opened, 3);
         assert!(scan.output_complete);
         assert!(scan.added.unwrap() >= added);
+        assert!(scan.records.is_none());
+        assert!(scan.pool_state.is_none());
+    }
+
+    /// A build also removes directories that the walk has open. A local disk
+    /// still answers for them and a network share does not, so only a worker
+    /// with its build folders on a share can fail this test (bd-5hrwy).
+    #[test]
+    fn a_directory_removed_while_the_walk_has_it_open_does_not_end_it() {
+        let (root, target) = tree();
+        let parent = target.join("parent");
+        fs::create_dir_all(parent.join("child")).unwrap();
+        let value = scanner(&target, &[]);
+        let mut opened = 0;
+        let scan = measure_outputs(
+            &value.outputs,
+            &target,
+            value.initial.records.as_deref(),
+            100,
+            || {
+                // The target, the parent, and the child that keeps it open.
+                opened += 1;
+                if opened == 3 {
+                    fs::rename(parent.join("child"), root.path().join("child")).unwrap();
+                    fs::remove_dir(&parent).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(opened, 3);
+        assert!(scan.output_complete);
         assert!(scan.records.is_none());
         assert!(scan.pool_state.is_none());
     }
