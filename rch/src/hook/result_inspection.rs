@@ -775,28 +775,24 @@ mod tests {
         let journal = job.writer.path.parent().unwrap();
         let before = snapshot(journal);
         let selected = serde_json::to_value(subset(&job, &paths).unwrap()).unwrap();
-        assert_eq!(selected["wrapper_id"], *wrapper);
-        assert_eq!(selected["remote_build_id"], "41");
-        assert_eq!(selected["worker_id"], lease.worker_id.as_deref().unwrap());
-        assert_eq!(selected["command_fingerprint"], lease.command_fingerprint);
-        assert_eq!(selected["delivery"], "delivered");
-        assert_eq!(
-            selected["files"],
-            json!([
+        // Check the entire document. The actual worker ID contains
+        // "recovery", which is legitimate as data and forbidden as a field.
+        let expected = json!({
+            "version": 1,
+            "wrapper_id": wrapper,
+            "remote_build_id": "41",
+            "worker_id": lease.worker_id.as_deref().unwrap(),
+            "command_fingerprint": lease.command_fingerprint,
+            "delivery": "delivered",
+            "payload_exit_code": 17,
+            "wrapper_exit_code": 17,
+            "files": [
                 {"relative_path":"reports/absent","result_dir":"reports","historical":"absent"},
                 {"relative_path":"reports/chosen","result_dir":"reports","historical":"published",
                     "blake3":blake3::hash(b"original").to_hex().to_string()}
-            ])
-        );
-        let encoded = selected.to_string();
-        for private in [
-            "not-selected",
-            "recovery",
-            "publication_journal",
-            "fixture --job",
-        ] {
-            assert!(!encoded.contains(private));
-        }
+            ]
+        });
+        assert_eq!(selected, expected);
         let output = &job.recipe.phases[0].local;
         fs::write(output.join(paths[0]), b"replacement").unwrap();
         fs::write(output.join(paths[1]), b"leftover").unwrap();
