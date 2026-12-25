@@ -80,7 +80,8 @@ const TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const WARM_WORKER_SAMPLE_WAIT: Duration = Duration::from_secs(3);
 /// How long after a worker's last good health probe a waiting build still
 /// counts on it (bd-6h6nr). Of 136 outages on one dispatcher, half were over
-/// within 85 s and the longest took 591 s.
+/// within 85 s and the longest took 591 s. A bypass that can end by itself gets
+/// as long, from its first failure (bd-b7wsp).
 const WAITED_OUT_OUTAGE: Duration = Duration::from_secs(600);
 
 /// Weights for the selection scoring algorithm (legacy compatibility).
@@ -2869,8 +2870,8 @@ impl WorkerSelector {
 
     /// Whether a worker this request may use has yet to report for the first
     /// time, or missed a probe without being declared down. A queued request
-    /// with nowhere else to run also sits out a short outage. Checks what
-    /// configuration already settles: the requested set, pinned-only drains,
+    /// with nowhere else to run also sits out a short outage or bypass. Checks
+    /// what configuration already settles: the requested set, pinned-only drains,
     /// exclusions and the OS gate. A worker that has reported before is also
     /// held to the tools it reported.
     async fn awaits_worker_report(
@@ -2887,7 +2888,8 @@ impl WorkerSelector {
                 && !worker.missed_probe_before_outage().await
                 && !(self.wait.queued
                     && self.wait.patient
-                    && worker.out_of_service_briefly(WAITED_OUT_OUTAGE).await)
+                    && (worker.out_of_service_briefly(WAITED_OUT_OUTAGE).await
+                        || pool.bypassed_briefly(&worker, WAITED_OUT_OUTAGE).await))
             {
                 continue;
             }
@@ -15773,9 +15775,14 @@ printf 'cargo 1.99.0\n'
     }
 
     /// bd-6h6nr: a request that already waits sits out a short outage of a
-    /// worker it could use, however the worker went out of service.
+    /// worker it could use, however the worker went out of service. bd-b7wsp:
+    /// also a bypass that can end by itself, but none that needs somebody.
     #[tokio::test]
     async fn a_waiter_sits_out_a_short_outage_of_a_usable_worker() {
+        use rch_common::BypassFailureClass::{
+            CircuitBreaker, DiskInodePressure, ProcessObservation, Ssh, WorkerBinary,
+        };
+        use rch_common::bypass_record::{BypassRecord, BypassRecordStore};
         const MINUTE_MS: i64 = 60_000;
         let circuit = CircuitBreakerConfig::default();
         let refusals = [
@@ -15793,9 +15800,17 @@ printf 'cargo 1.99.0\n'
             "drained",
             "disabled",
             "quarantined",
+            "unconfirmed build",
+            "bypassed connection",
+            "bypassed circuit",
+            "canary",
+            "full disk",
+            "bypassed and drained",
         ] {
             for minutes_ago in [1, 20] {
                 let pool = WorkerPool::new();
+                let directory = tempfile::tempdir().unwrap();
+                let mut records = BypassRecordStore::with_path(directory.path().join("bypass"));
                 let state = make_worker("only", 4, 80.0);
                 prepare_fixture_worker(&state, Some("1.87.0"), PressureState::Healthy, "healthy")
                     .await;
@@ -15816,6 +15831,8 @@ printf 'cargo 1.99.0\n'
                         worker.half_open_circuit().await;
                         while worker.start_probe(&circuit).await {}
                     }
+                    // These workers still connect.
+                    "unconfirmed build" | "canary" | "full disk" | "bypassed and drained" => {}
                     _ => {
                         for _ in 0..circuit.failure_threshold {
                             worker
@@ -15824,14 +15841,28 @@ printf 'cargo 1.99.0\n'
                         }
                     }
                 }
-                match case {
-                    "drained" => worker.drain().await,
-                    "disabled" => worker.disable(Some("maintenance".into())).await,
-                    "quarantined" => {
-                        worker
-                            .enter_bypass(rch_common::BypassFailureClass::WorkerBinary)
-                            .await;
+                let bypass = match case {
+                    "quarantined" => Some(WorkerBinary),
+                    "unconfirmed build" | "canary" | "bypassed and drained" => {
+                        Some(ProcessObservation)
                     }
+                    "bypassed connection" => Some(Ssh),
+                    "bypassed circuit" => Some(CircuitBreaker),
+                    "full disk" => Some(DiskInodePressure),
+                    _ => None,
+                };
+                if let Some(class) = bypass {
+                    let began = u64::try_from(now - minutes_ago * MINUTE_MS).unwrap();
+                    records
+                        .upsert(BypassRecord::new("only", "host", "user", class, began))
+                        .unwrap();
+                    worker.enter_bypass(class).await;
+                }
+                pool.attach_bypass_store(Arc::new(tokio::sync::Mutex::new(records)));
+                match case {
+                    "drained" | "bypassed and drained" => worker.drain().await,
+                    "disabled" => worker.disable(Some("maintenance".into())).await,
+                    "canary" => worker.recover_to_canary().await.unwrap(),
                     _ => {}
                 }
                 let ask = async |pin: &str, queued: bool, patient: bool| {
@@ -15860,8 +15891,17 @@ printf 'cargo 1.99.0\n'
                     result.reason
                 };
                 let context = format!("{case}, {minutes_ago} min");
-                let sits_out =
-                    minutes_ago == 1 && ["connection", "circuit", "half-open"].contains(&case);
+                let sits_out = minutes_ago == 1
+                    && [
+                        "connection",
+                        "circuit",
+                        "half-open",
+                        "unconfirmed build",
+                        "bypassed connection",
+                        "bypassed circuit",
+                        "canary",
+                    ]
+                    .contains(&case);
                 let waiting = ask("only", true, true).await;
                 if sits_out {
                     assert_eq!(waiting, SelectionReason::AllWorkersBusy, "{context}");

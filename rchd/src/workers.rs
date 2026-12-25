@@ -4021,6 +4021,46 @@ impl WorkerPool {
             .unwrap_or_else(|error| error.into_inner()) = Some(store);
     }
 
+    /// Whether this worker's temporary bypass began within `grace` and can end
+    /// by itself (bd-b7wsp). One build whose end nobody confirmed bypasses its
+    /// worker until two probes and a canary pass: 41 to 118 s in 20 of 22 cases
+    /// on one dispatcher. A full disk, a wrong binary or a missing tool usually
+    /// lasts until somebody acts.
+    pub(crate) async fn bypassed_briefly(&self, worker: &WorkerState, grace: Duration) -> bool {
+        let lifecycle = worker.lifecycle().await;
+        if lifecycle.admin != AdminIntent::Active
+            || !matches!(
+                lifecycle.eligibility,
+                EligibilityState::TemporaryBypass | EligibilityState::RecoveredPendingCanary
+            )
+        {
+            return false;
+        }
+        let id = worker.config.read().await.id.clone();
+        let Some(store) = self
+            .bypass_store
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        // Somebody is writing a record, perhaps this one. Never make a
+        // selection wait for that: the build asks again with its next poll.
+        let Ok(store) = store.try_lock() else {
+            return true;
+        };
+        let now = u64::try_from(current_unix_ms()).unwrap_or(0);
+        store.get(id.as_str()).is_some_and(|record| {
+            matches!(
+                record.failure_class,
+                BypassFailureClass::ProcessObservation
+                    | BypassFailureClass::Ssh
+                    | BypassFailureClass::CircuitBreaker
+            ) && Duration::from_millis(now.saturating_sub(record.first_failure_unix_ms)) <= grace
+        })
+    }
+
     /// Honor only durable, explicit deadlines. Publish recovery quarantine
     /// before retiring administrative intent, so every crash boundary restores
     /// either the disable or the obligation to pass fresh probes and a canary.
