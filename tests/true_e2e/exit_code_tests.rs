@@ -38,6 +38,59 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
 
+/// Invalid observations fail before a daemon reservation or local fallback.
+#[cfg(unix)]
+#[test]
+fn result_digest_rejected_before_reservation_or_command_start() {
+    let home = rch_common::testing::short_socket_dir();
+    let socket = home.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for (machine, mock, selectors) in [
+        (false, false, &["reports/test"][..]),
+        (true, true, &["reports/test"]),
+        (true, false, &["reports/test", "reports/test"]),
+        (true, false, &["reports2/test"]),
+        (true, false, &["reports/../outside"]),
+        (true, false, &["reports/*"]),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CONFIG_DIR", home.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", "1")
+            .env("RCH_MOCK_SSH", if mock { "1" } else { "0" })
+            .current_dir(home.path())
+            .arg("--no-self-healing");
+        if machine {
+            cmd.arg("--json");
+        }
+        cmd.args(["exec", "--job", "--result-dir=reports"]);
+        for selector in selectors {
+            cmd.args(["--result-digest", selector]);
+        }
+        let output = cmd.args(["--", "touch", "started"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!home.path().join("started").exists());
+        if machine {
+            let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(doc["error_code"], "RCH-E001", "{doc}");
+            assert_eq!(doc["outcome"], "collection_error");
+            for key in ["admission", "result_digests", "remote_exit_code"] {
+                assert!(doc.get(key).is_none());
+            }
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
 /// Get an isolated per-test copy of the hello_world fixture directory (valid Rust project)
 fn hello_world_fixture_dir() -> crate::IsolatedFixture {
     crate::isolated_fixture("hello_world")

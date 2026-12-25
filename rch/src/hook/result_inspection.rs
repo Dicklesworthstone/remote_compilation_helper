@@ -14,8 +14,9 @@ use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, open, openat, stat
 
 /// No recovery paths, destination state or unselected members cross this
 /// boundary. A publisher's historical statement grants no retry authority.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(in crate::hook) struct Digests {
+    #[schemars(range(min = 1, max = 1))]
     version: u8,
     wrapper_id: String,
     remote_build_id: String,
@@ -24,10 +25,11 @@ pub(in crate::hook) struct Digests {
     payload_exit_code: i32,
     wrapper_exit_code: i32,
     delivery: &'static str,
+    #[schemars(length(min = 1, max = 64))]
     files: Vec<SelectedFile>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 struct SelectedFile {
     relative_path: PathBuf,
     result_dir: Option<PathBuf>,
@@ -35,15 +37,20 @@ struct SelectedFile {
     outcome: Membership,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(tag = "historical", rename_all = "snake_case")]
 enum Membership {
-    Published { blake3: String },
+    Published {
+        #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
+        blake3: String,
+    },
     Absent,
-    Unavailable { reason: Unavailable },
+    Unavailable {
+        reason: Unavailable,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[error("{self:?}")]
 pub(in crate::hook) enum Unavailable {
@@ -79,6 +86,131 @@ impl Unavailable {
 const MAX_PATHS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_DIGEST_BYTES: usize = 96 * 1024;
+const METADATA_RESERVE: usize = 4096;
+const ITEM_RESERVE: usize = 512;
+
+/// Bound the compact JSON representation before admission. Paths are
+/// printable ASCII with no backslashes, so only double quotes expand.
+/// Reserve space for both the selected name and its declared scope.
+pub(in crate::hook) fn validate_digest_request(dirs: &[PathBuf], paths: &[PathBuf]) -> Result<()> {
+    ensure!(
+        (1..=MAX_PATHS).contains(&dirs.len()) && (1..=MAX_PATHS).contains(&paths.len()),
+        "--result-digest requires 1 to 64 declared directories and 1 to 64 files"
+    );
+    let literal = |path: &Path| {
+        !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|c| b"*?[]{}".contains(c))
+    };
+    for (i, dir) in dirs.iter().enumerate() {
+        ensure!(
+            dir.as_os_str().len() <= 4096
+                && normalize_repository_relative_path("--result-dir", dir)?.as_os_str()
+                    == dir.as_os_str()
+                && literal(dir)
+                && !crate::transfer::is_internal_transfer_data(dir)
+                && dirs[..i]
+                    .iter()
+                    .all(|other| !dir.starts_with(other) && !other.starts_with(dir)),
+            "--result-digest requires distinct, non-overlapping, literal normalized result directories"
+        );
+    }
+    let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    let selected = selected_paths(&refs).context(
+        "--result-digest requires distinct normalized file paths up to 4096 bytes each and 16 KiB total",
+    )?;
+    let encoded = |path: &Path| {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        bytes.len() + bytes.iter().filter(|&&c| c == b'"').count()
+    };
+    let mut remaining = MAX_DIGEST_BYTES - METADATA_RESERVE;
+    let mut previous = None;
+    for path in selected {
+        ensure!(
+            literal(path),
+            "--result-digest does not accept glob patterns"
+        );
+        // Path ordering groups children immediately after their parent.
+        ensure!(
+            previous.is_none_or(|parent: &Path| !path.starts_with(parent)),
+            "--result-digest cannot name both a file and its descendant"
+        );
+        previous = Some(path);
+        let dir = dirs
+            .iter()
+            .find(|dir| path.starts_with(dir) && path != dir.as_path())
+            .context("--result-digest must name a file inside one declared --result-dir")?;
+        remaining = remaining
+            .checked_sub(ITEM_RESERVE + encoded(path) + encoded(dir))
+            .context("--result-digest exceeds the 96 KiB encoded receipt budget")?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(in crate::hook) enum DigestReceipt {
+    Available(Digests),
+    Unavailable {
+        #[schemars(range(min = 1, max = 1))]
+        version: u8,
+        reason: Unavailable,
+    },
+}
+
+/// Only a terminal, acknowledged attempt may expose membership. Losing a
+/// journal or failing an observation never changes execution or delivery.
+pub(in crate::hook) fn receipt(
+    writer: &DurableLeaseWriter,
+    env: &crate::hook::ExecResultEnvelope<'_>,
+    payload_exit: Option<i32>,
+    paths: &[PathBuf],
+) -> Option<DigestReceipt> {
+    if paths.is_empty() {
+        return None;
+    }
+    let read = || -> Result<DigestReceipt, Unavailable> {
+        let admission = env.admission.as_ref().ok_or(Unavailable::UnboundHistory)?;
+        if !admission.terminal_acknowledged {
+            return Err(Unavailable::Unacknowledged);
+        }
+        let owner = writer
+            .recovery_ownership
+            .as_deref()
+            .ok_or(Unavailable::UnboundHistory)?;
+        let lease = writer.lease.lock().map_err(|_| Unavailable::HistoryBusy)?;
+        let build = lease.identity.remote_build_id.map(|n| n.to_string());
+        if !admission.strict_remote
+            || !lease.strict_remote
+            || env.location != "remote"
+            || env.worker_id != Some(admission.worker_id.as_str())
+            || lease.worker_id.as_ref() != Some(&admission.worker_id)
+            || build.as_ref() != Some(&admission.remote_build_id)
+            || lease.identity.local_wrapper_id != admission.local_wrapper_id
+            || lease.command_fingerprint != admission.caller_command_fingerprint
+            || writer.path != Path::new(&admission.journal_path)
+            || lease.exit_code != env.remote_exit_code
+        {
+            return Err(Unavailable::InvalidHistory);
+        }
+        let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+        let selected = project(owner, &admission.local_wrapper_id, Some(&lease), &refs)?.digests;
+        if Some(selected.payload_exit_code) != payload_exit.or(env.remote_exit_code)
+            || (selected.delivery == "collection_error") != (env.outcome == "collection_error")
+        {
+            return Err(Unavailable::InvalidHistory);
+        }
+        let result = DigestReceipt::Available(selected);
+        let bytes = serde_json::to_vec(&result).map_err(|_| Unavailable::InvalidHistory)?;
+        if bytes.len() > MAX_DIGEST_BYTES {
+            return Err(Unavailable::HistoryLimit);
+        }
+        Ok(result)
+    };
+    Some(read().unwrap_or_else(|reason| DigestReceipt::Unavailable { version: 1, reason }))
+}
 
 fn valid_path(relative: &Path) -> bool {
     relative.as_os_str().len() <= 4096
@@ -648,12 +780,21 @@ fn current_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook::{ExecMeasurements, ExecResultEnvelope, remote_result::terminal_result};
+    use crate::ui::{
+        OutputWriter, SharedOutputBuffer,
+        context::{OutputConfig, OutputContext, OutputFormat, OutputMode},
+    };
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     fn owned_job() -> RecoverySession {
+        owned_job_with_exit(17, false)
+    }
+
+    fn owned_job_with_exit(exit: i32, readmitted: bool) -> RecoverySession {
         // The fixture retains all three roots. Bind an actual writer and
         // gate before publishing so the test exercises the compact format.
         let (source, _stage, _output, mut job) = super::super::tests::mapped_result_fixture();
@@ -667,23 +808,163 @@ mod tests {
         writer
             .bind_daemon_socket(&source.path().join("sock"))
             .unwrap();
+        if readmitted {
+            writer.admit(40, &job.recipe.worker.id).unwrap();
+            writer
+                .record_attempt_exit(120, Some(crate::hook::ResourceRefusal::Disk))
+                .unwrap();
+            writer.begin_retry_selection(Some(40)).unwrap();
+        }
         writer.admit(41, &job.recipe.worker.id).unwrap();
         job.recipe.wrapper_id = writer.wrapper_id();
         job.writer = writer;
         job.persist().unwrap();
         job.starting_execution().unwrap();
-        job.completed(17).unwrap();
+        job.completed(exit).unwrap();
         job
     }
 
     fn finish(job: &mut RecoverySession, failed: bool) {
-        job.record_job_delivery(17, failed, true).unwrap();
+        record_delivery(job, failed);
+        job.writer.acknowledge_terminal().unwrap();
+    }
+
+    fn record_delivery(job: &mut RecoverySession, failed: bool) {
+        let payload = job.recipe.exit_code.unwrap();
+        job.record_job_delivery(payload, failed, true).unwrap();
         job.sources_released().unwrap();
         job.retired().unwrap();
         job.writer
-            .record_exit(if failed { 102 } else { 17 })
+            .record_exit(if failed { 102 } else { payload })
             .unwrap();
-        job.writer.acknowledge_terminal().unwrap();
+    }
+
+    fn envelope<'a>(job: &'a RecoverySession, outcome: &'static str) -> ExecResultEnvelope<'a> {
+        use std::time::Duration;
+        let worker = &job.recipe.worker.id;
+        ExecResultEnvelope {
+            api_version: "1.0",
+            command: "fixture --job",
+            location: "remote",
+            outcome,
+            fallback_reason: None,
+            worker_id: Some(worker.as_str()),
+            remote_exit_code: job.writer.snapshot().exit_code,
+            measurements: ExecMeasurements::remote(
+                None,
+                Some(rch_common::ReleaseTransferCounts {
+                    upload_bytes: 11,
+                    download_bytes: 9,
+                    ..Default::default()
+                }),
+                2,
+                None,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            result_dirs: Some(&[]),
+            error_code: (outcome == "collection_error").then_some("RCH-E400"),
+            admission: Some(
+                job.writer
+                    .admission_reference(&job.writer.wrapper_id(), 41, worker)
+                    .unwrap(),
+            ),
+            refusal: None,
+        }
+    }
+
+    fn check_formats(document: &impl Serialize) -> Value {
+        let expected = serde_json::to_value(document).unwrap();
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let context = |stdout| {
+                OutputContext::with_writers(
+                    OutputConfig {
+                        force_mode: Some(OutputMode::Json),
+                        format,
+                        ..Default::default()
+                    },
+                    stdout,
+                    OutputWriter::stderr(),
+                )
+            };
+            let output = SharedOutputBuffer::new();
+            context(output.as_writer(false))
+                .json_compact(document)
+                .unwrap();
+            let raw = output.to_string_lossy();
+            let json = match format {
+                OutputFormat::Json => raw,
+                OutputFormat::Toon => toon_rust::toon_to_json(&raw).unwrap(),
+            };
+            let mut parsed: Value = serde_json::from_str(&json).unwrap();
+            rch_common::testing::normalize_toon_integral_floats(&mut parsed);
+            assert_eq!(parsed, expected, "{format:?}");
+
+            let short = context(OutputWriter::new(std::io::Cursor::new([0_u8; 7]), false));
+            assert!(short.json_compact(document).is_err());
+            assert!(short.delivery_failure().is_some());
+            assert!(short.json_compact(&true).is_err());
+        }
+        expected
+    }
+
+    #[test]
+    fn result_digest_binds_only_the_completed_attempt_and_preserves_exit_codes() {
+        let schema = jsonschema::validator_for(&crate::exec_response_schema()).unwrap();
+        let paths = [PathBuf::from("reports/absent")];
+        for payload in [0, 17, 102, 103, 120, 137] {
+            let mut job = owned_job_with_exit(payload, true);
+            job.ensure_publication_journal(0).unwrap();
+            job.seal_publication(0).unwrap();
+            job.recipe.phases[0].complete = true;
+            finish(&mut job, false);
+            let outcome = if payload == 137 {
+                "deadline_exceeded"
+            } else {
+                "completed"
+            };
+            let mut env = envelope(&job, outcome);
+            let legacy = serde_json::to_value(&env).unwrap();
+            assert!(schema.is_valid(&legacy));
+            assert_eq!(
+                serde_json::to_value(terminal_result(&env, None, &job.writer, &[])).unwrap(),
+                legacy
+            );
+            let mut doc = check_formats(&terminal_result(&env, None, &job.writer, &paths));
+            assert!(schema.is_valid(&doc), "{doc}");
+            assert_eq!(doc["outcome"], outcome);
+            assert_eq!(doc["remote_exit_code"], payload);
+            assert_eq!(doc["transfer"]["upload_bytes"], 11);
+            assert_eq!(doc["transfer"]["download_bytes"], 9);
+            assert_eq!(doc["remote_attempts"], 2);
+            let selected = &doc["result_digests"];
+            assert_eq!(selected["remote_build_id"], "41", "{doc}");
+            assert_eq!(selected["status"], "available");
+            assert_eq!(selected["payload_exit_code"], payload);
+            assert_eq!(selected["wrapper_exit_code"], payload);
+            assert_eq!(selected["delivery"], "delivered");
+            assert_eq!(selected["files"][0]["historical"], "absent");
+            assert!(selected["files"][0].get("blake3").is_none());
+            doc["result_digests"]["version"] = json!(2);
+            assert!(!schema.is_valid(&doc));
+            doc["result_digests"]["version"] = json!(1);
+            doc["admission"]["terminal_acknowledged"] = json!(false);
+            assert!(!schema.is_valid(&doc));
+            doc["admission"]["terminal_acknowledged"] = json!(true);
+            doc.as_object_mut().unwrap().remove("result_digests");
+            assert_eq!(doc, legacy);
+
+            env.admission.as_mut().unwrap().remote_build_id = "40".into();
+            let wrong =
+                serde_json::to_value(terminal_result(&env, None, &job.writer, &paths)).unwrap();
+            assert_eq!(
+                wrong["result_digests"],
+                json!({
+                    "status":"unavailable","version":1,"reason":"invalid_history"
+                })
+            );
+        }
     }
 
     fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Value> {
@@ -718,6 +999,94 @@ mod tests {
             paths,
         )
         .map(|selection| selection.digests)
+    }
+
+    #[test]
+    fn result_digest_requires_one_literal_scope_per_file() {
+        let dir = [PathBuf::from("reports")];
+        let file = [PathBuf::from("reports/sub/file")];
+        assert!(validate_digest_request(&dir, &file).is_ok());
+        assert!(validate_digest_request(&[], &file).is_err());
+        assert!(validate_digest_request(&dir, &[]).is_err());
+        for paths in [
+            &["reports/test", "reports/test"][..],
+            &["reports/test/child", "reports/test"],
+            &[""],
+            &["reports"],
+            &["reports2/test"],
+            &["reports/../outside"],
+            &["reports/./x"],
+            &["reports//x"],
+            &["reports/x/"],
+            &["/reports/x"],
+            &["reports/x\n"],
+            &["reports/x\\y"],
+            &["reports/é"],
+            &["reports/[ab]"],
+            &["reports/{a,b}"],
+            &["reports/*"],
+            &["reports/?"],
+        ] {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            assert!(validate_digest_request(&dir, &paths).is_err(), "{paths:?}");
+        }
+        for second in ["reports", "reports/sub", "a//b", "./a", "*", "x/../y"] {
+            let dirs = [dir[0].clone(), second.into()];
+            assert!(validate_digest_request(&dirs, &file).is_err(), "{dirs:?}");
+        }
+    }
+
+    #[test]
+    fn result_digest_enforces_input_and_escaped_output_boundaries() {
+        let dirs: Vec<_> = (0..65).map(|i| PathBuf::from(format!("d{i}"))).collect();
+        let paths: Vec<_> = (0..65).map(|i| PathBuf::from(format!("d0/{i}"))).collect();
+        for count in [63, 64, 65] {
+            assert_eq!(
+                validate_digest_request(&dirs[..1], &paths[..count]).is_ok(),
+                count <= 64
+            );
+            assert_eq!(
+                validate_digest_request(&dirs[..count], &paths[..1]).is_ok(),
+                count <= 64
+            );
+            let deep = PathBuf::from(format!("d0/{}x", "a/".repeat(count - 2)));
+            assert_eq!(
+                validate_digest_request(&dirs[..1], &[deep]).is_ok(),
+                count <= 64
+            );
+        }
+        for len in [4095, 4096, 4097] {
+            let file = PathBuf::from(format!("d0/{}", "x".repeat(len - 3)));
+            assert_eq!(
+                validate_digest_request(&dirs[..1], &[file]).is_ok(),
+                len <= 4096
+            );
+        }
+        for total in [16383, 16384, 16385] {
+            let files: Vec<_> = (0..5)
+                .map(|i| {
+                    let len = if i < 4 { 4000 } else { total - 16000 };
+                    PathBuf::from(format!("d0/{i}{}", "x".repeat(len - 4)))
+                })
+                .collect();
+            assert_eq!(
+                validate_digest_request(&dirs[..1], &files).is_ok(),
+                total <= 16384
+            );
+        }
+        // 64 pairs with a 472-byte escaped root and 488-byte escaped
+        // path use the full 96 KiB budget. Vary just the first file.
+        let root = "\"".repeat(236);
+        for tail in [12, 13, 14] {
+            let files: Vec<_> = (0..64)
+                .map(|i| {
+                    let suffix = "x".repeat(if i == 0 { tail } else { 13 });
+                    PathBuf::from(format!("{root}/{i:02}{suffix}"))
+                })
+                .collect();
+            let result = validate_digest_request(&[PathBuf::from(&root)], &files);
+            assert_eq!(result.is_ok(), tail <= 13, "{result:?}");
+        }
     }
 
     #[test]
@@ -793,6 +1162,16 @@ mod tests {
             ]
         });
         assert_eq!(selected, expected);
+        let env = envelope(&job, "completed");
+        let doc = check_formats(&terminal_result(
+            &env,
+            None,
+            &job.writer,
+            &paths.map(Path::to_owned),
+        ));
+        let mut available = expected;
+        available["status"] = json!("available");
+        assert_eq!(doc["result_digests"], available);
         let output = &job.recipe.phases[0].local;
         fs::write(output.join(paths[0]), b"replacement").unwrap();
         fs::write(output.join(paths[1]), b"leftover").unwrap();
@@ -942,7 +1321,21 @@ mod tests {
         job.ensure_publication_journal(0).unwrap();
         job.seal_publication(0).unwrap();
         job.recipe.phases[0].complete = true;
-        finish(&mut job, true);
+        record_delivery(&mut job, true);
+        let paths = [PathBuf::from(relative), PathBuf::from("other/test")];
+        let pending = envelope(&job, "collection_error");
+        let doc = check_formats(&terminal_result(&pending, Some(17), &job.writer, &paths));
+        assert_eq!(doc["payload_exit_code"], 17);
+        assert_eq!(doc["remote_exit_code"], 102);
+        assert_eq!(
+            doc["result_digests"],
+            json!({
+                "status":"unavailable","version":1,"reason":"unacknowledged"
+            })
+        );
+        let schema = jsonschema::validator_for(&crate::exec_response_schema()).unwrap();
+        assert!(schema.is_valid(&doc), "{doc}");
+        job.writer.acknowledge_terminal().unwrap();
         let subset = subset(&job, &[Path::new(relative), Path::new("other/test")]).unwrap();
         assert_eq!(subset.delivery, "collection_error");
         assert_eq!(
@@ -959,6 +1352,17 @@ mod tests {
             subset.files[1].outcome,
             Membership::Published { .. }
         ));
+        let env = envelope(&job, "collection_error");
+        let doc = check_formats(&terminal_result(&env, Some(17), &job.writer, &paths));
+        assert!(schema.is_valid(&doc), "{doc}");
+        assert_eq!(doc["payload_exit_code"], 17);
+        assert_eq!(doc["remote_exit_code"], 102);
+        assert_eq!(doc["error_code"], "RCH-E400");
+        assert_eq!(doc["result_digests"]["delivery"], "collection_error");
+        assert_eq!(
+            doc["result_digests"]["files"],
+            serde_json::to_value(&subset.files).unwrap()
+        );
         let lease = job.writer.path.clone();
         drop(job);
         let result = query(&lease, relative);

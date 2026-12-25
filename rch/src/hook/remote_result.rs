@@ -609,25 +609,49 @@ fn command_result(env: &ExecResultEnvelope<'_>) -> CommandResult {
     }
 }
 
-/// Preserve remote_exit_code as the status recorded in the job journal.
 /// Only failed collection needs a second field for the command's own exit.
-pub(super) fn emit_collection_error(env: &ExecResultEnvelope<'_>, payload_exit_code: i32) {
-    #[derive(serde::Serialize)]
-    struct CollectionErrorEnvelope<'a> {
-        #[serde(flatten)]
-        execution: &'a ExecResultEnvelope<'a>,
-        payload_exit_code: i32,
-    }
+/// Selected publication evidence belongs to this same terminal document.
+#[derive(serde::Serialize)]
+pub(super) struct TerminalResult<'a> {
+    #[serde(flatten)]
+    execution: &'a ExecResultEnvelope<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_digests: Option<result_inspection::DigestReceipt>,
+}
 
+pub(super) fn terminal_result<'a>(
+    env: &'a ExecResultEnvelope<'a>,
+    payload_exit_code: Option<i32>,
+    writer: &DurableLeaseWriter,
+    paths: &[PathBuf],
+) -> TerminalResult<'a> {
+    TerminalResult {
+        execution: env,
+        payload_exit_code,
+        result_digests: result_inspection::receipt(writer, env, payload_exit_code, paths),
+    }
+}
+
+pub(super) fn emit_terminal_result(
+    env: &ExecResultEnvelope<'_>,
+    payload_exit_code: Option<i32>,
+    writer: &DurableLeaseWriter,
+    paths: &[PathBuf],
+) {
+    if paths.is_empty() && payload_exit_code.is_none() {
+        return emit_exec_envelope(env);
+    }
     emit_serialized_envelope(
-        &CollectionErrorEnvelope {
-            execution: env,
-            payload_exit_code,
-        },
+        &terminal_result(env, payload_exit_code, writer, paths),
         env.remote_exit_code,
         env.admission.as_ref(),
     );
-    crate::command_ledger::end(command_result(env), Some(payload_exit_code));
+    crate::command_ledger::end(
+        command_result(env),
+        payload_exit_code.or(env.remote_exit_code),
+    );
 }
 
 pub(super) fn emit_source_sync_envelope(

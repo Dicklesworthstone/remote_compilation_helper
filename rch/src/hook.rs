@@ -6211,6 +6211,7 @@ pub async fn run_exec(
     sync_only: bool,
     job: bool,
     result_dirs: Vec<PathBuf>,
+    result_digests: Vec<PathBuf>,
     result_dest: Option<PathBuf>,
     fresh_result_dirs: bool,
     required_tools: Vec<String>,
@@ -6311,6 +6312,7 @@ pub async fn run_exec(
         || cargo_json_stdout
         || exact_worker_requested
         || result_dest.is_some()
+        || !result_digests.is_empty()
         || fresh_result_dirs
         || !required_tools.is_empty();
     let require_remote = exec_requires_remote() || caller_requires_remote;
@@ -6322,6 +6324,17 @@ pub async fn run_exec(
     // Declared job result directories (bd-p0yoo) are validated up front so an
     // unsafe path fails before any worker selection or transfer happens.
     let (result_dirs, result_destination) = match (|| -> anyhow::Result<_> {
+        if !result_digests.is_empty() {
+            anyhow::ensure!(
+                job && !sync_only && !clean_overlay && !source_content_receipt && out_ctx.is_json(),
+                "--result-digest requires --job with JSON or TOON output"
+            );
+            anyhow::ensure!(
+                !rch_common::mock::is_mock_enabled(),
+                "--result-digest requires guarded remote publication"
+            );
+            result_inspection::validate_digest_request(&result_dirs, &result_digests)?;
+        }
         let dirs = validate_job_result_dirs(result_dirs)?;
         if fresh_result_dirs {
             anyhow::ensure!(
@@ -7321,7 +7334,15 @@ pub async fn run_exec(
             tried_workers.len(),
             worker.id.as_str(),
             remote_build_id,
-            pipeline,
+            async {
+                // Mock endpoints bypass the publication journal. Refuse before
+                // transfer and let the normal release path settle this attempt.
+                anyhow::ensure!(
+                    result_digests.is_empty() || !rch_common::mock::is_mock_host(&worker.host),
+                    "--result-digest requires a real worker with guarded publication"
+                );
+                pipeline.await
+            },
         )
         .await;
         let remote_elapsed = remote_start.elapsed();
@@ -7765,6 +7786,9 @@ pub async fn run_exec(
                     crate::command_ledger::end(end, Some(result.exit_code));
                     exit_process(result.exit_code);
                 }
+                let emit_completed = |env: &ExecResultEnvelope<'_>| {
+                    remote_result::emit_terminal_result(env, None, &durable_lease, &result_digests);
+                };
                 if result.exit_code == 0 {
                     reporter.summary(&format!(
                         "[RCH] remote {} ({})",
@@ -7812,7 +7836,7 @@ pub async fn run_exec(
                             true,
                         );
                     }
-                    emit_exec_envelope(&ExecResultEnvelope {
+                    emit_completed(&ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
                         outcome: "completed",
@@ -7854,7 +7878,7 @@ pub async fn run_exec(
                          Use `rch jobs recover {wrapper_id}` only for pending delivery.",
                         worker.id, failure.payload_exit_code,
                     ));
-                    remote_result::emit_collection_error(
+                    remote_result::emit_terminal_result(
                         &ExecResultEnvelope {
                             api_version: "1.0",
                             command: &remote_command,
@@ -7873,7 +7897,9 @@ pub async fn run_exec(
                                 &worker.id,
                             )?,
                         },
-                        failure.payload_exit_code,
+                        Some(failure.payload_exit_code),
+                        &durable_lease,
+                        &result_digests,
                     );
                     exit_process(result.exit_code);
                 // A completed job's exit status is terminal truth. Build-specific
@@ -7895,7 +7921,7 @@ pub async fn run_exec(
                     {
                         warn!("Failed to persist acknowledged deadline terminal state: {error}");
                     }
-                    emit_exec_envelope(&ExecResultEnvelope {
+                    emit_completed(&ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
                         outcome: "deadline_exceeded",
@@ -8067,7 +8093,7 @@ pub async fn run_exec(
                     if worker_failed_the_command(&result.stderr, result.exit_code) {
                         crate::command_ledger::end(CommandResult::NoResult, Some(result.exit_code));
                     }
-                    emit_exec_envelope(&ExecResultEnvelope {
+                    emit_completed(&ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
                         outcome: "completed",
@@ -8942,6 +8968,15 @@ use remote_result::{
     remote_failure_is_disk_full, remote_failure_is_worker_fault, remote_run_result,
     retryable_runtime_signal, set_machine_output, signal_name, worker_failed_the_command,
 };
+use transfer_orchestration::recovery::result_inspection;
+
+pub(crate) fn result_digest_schema() -> serde_json::Value {
+    let generator = schemars::generate::SchemaSettings::draft07()
+        .for_serialize()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator();
+    serde_json::json!(generator.into_root_schema_for::<result_inspection::DigestReceipt>())
+}
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster
 // (CARGO_TARGET_DIR forwarding, the unique-per-job + stable-pooled remote dir

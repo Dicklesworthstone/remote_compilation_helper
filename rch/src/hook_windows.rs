@@ -104,6 +104,7 @@ pub async fn run_exec(
     sync_only: bool,
     job: bool,
     result_dirs: Vec<PathBuf>,
+    result_digests: Vec<PathBuf>,
     result_dest: Option<PathBuf>,
     fresh_result_dirs: bool,
     required_tools: Vec<String>,
@@ -113,6 +114,9 @@ pub async fn run_exec(
     out_ctx: &crate::ui::context::OutputContext,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
+    if !result_digests.is_empty() {
+        anyhow::bail!("--result-digest requires guarded publication through a Unix dispatcher");
+    }
     if sync_only {
         anyhow::bail!(
             "--sync-only requires source admission and upload through the Unix daemon transport; no local command was started"

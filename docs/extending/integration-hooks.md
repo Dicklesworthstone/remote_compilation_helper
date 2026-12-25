@@ -187,6 +187,71 @@ matches without running anything. The README sections
 [Opt-in job interception](../../README.md#opt-in-job-interception) cover
 matching, output paths and recovery in full.
 
+### Saving selected file digests with a job receipt
+
+On Unix, use `--result-digest` before the workload separator to save what the
+publisher recorded for a file. The option requires remote execution, a job
+with declared result directories, and JSON or TOON output. It works with
+incremental, fresh and mapped results. A mapped job still uses the original
+relative paths. Detached jobs and mock transports cannot supply this receipt.
+
+```bash
+rch --format=json capabilities |
+  jq -e 'any(.data.features[]; .name == "job-result-digests-v1" and .enabled)' &&
+rch --format=json exec --job --result-dir reports \
+  --result-digest reports/test.json -- ./verify.sh > receipt.json
+```
+
+Keep the single stdout document even on a nonzero exit. The program and
+collection retain their original status. An empty directory can succeed.
+An exit of 102 can be the program's own result. On `collection_error`,
+`payload_exit_code` preserves the program's exit separately.
+
+The optional `result_digests` object has version 1. When its status is
+`available`, each requested path appears once in path order. A file's
+`historical` value is `published` with a lowercase BLAKE3 digest, `absent`
+from a completed publication, or `unavailable` with a reason. The whole
+observation can also be `unavailable`, for example while terminal
+acknowledgment is pending. Acknowledgment records journal state. A broken
+stdout stream can still leave an incomplete document.
+
+To require exactly one matching report, compare the saved job identity
+and digest against independently expected values. Supply the build ID as
+a decimal string. This example requires successful execution and delivery.
+
+```bash
+jq -e --arg wrapper "$WRAPPER" --arg build "$BUILD" --arg worker "$WORKER" \
+  --arg command "$COMMAND_FINGERPRINT" --arg digest "$EXPECTED_BLAKE3" '
+  .admission as $a | .result_digests as $d |
+  .location == "remote" and .outcome == "completed" and .remote_exit_code == 0 and
+  .worker_id == $worker and $a.strict_remote == true and $a.terminal_acknowledged == true and
+  $a.local_wrapper_id == $wrapper and $a.remote_build_id == $build and
+  $a.worker_id == $worker and $a.caller_command_fingerprint == $command and
+  $d.version == 1 and $d.status == "available" and
+  $d.wrapper_id == $wrapper and $d.remote_build_id == $build and
+  $d.worker_id == $worker and $d.command_fingerprint == $command and
+  $d.payload_exit_code == 0 and $d.wrapper_exit_code == 0 and $d.delivery == "delivered" and
+  ($digest | test("^[0-9a-f]{64}$")) and
+  $d.files == [{"relative_path":"reports/test.json","result_dir":"reports",
+                "historical":"published","blake3":$digest}]
+' receipt.json
+```
+
+This evidence describes historical publication, including unchanged files.
+For a current comparison use `rch jobs show "$WRAPPER" --verify-result reports/test.json`
+while the dispatcher retains the journal. Missing fields on older clients or
+unsupported versions provide no evidence. Never retry a job just because a
+receipt is missing or incomplete. Omit the option for the original behavior.
+
+Repeat the option for 1–64 distinct files under 1–64 distinct, non-overlapping
+directories. Use normalized printable ASCII paths without backslashes, glob
+patterns or traversal. Each file path has 2–64 components, at most 4096 bytes,
+and must lie strictly inside one root. The combined file names may use 16 KiB.
+The compact JSON extension has a 96 KiB limit. Admission reserves 4096 bytes
+plus 512 per file and the JSON-escaped lengths of both path and root for each
+file. Oversized requests fail before selection. Evidence that exceeds the
+limit at runtime is unavailable as a whole.
+
 ## Reading RCH's state
 
 ### JSON and TOON output

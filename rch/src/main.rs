@@ -703,6 +703,7 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     rch exec --job --result-dir fuzz/corpus --result-dir crashes -- ./fuzz_target.sh
     rch exec --job --result-dir reports --result-dest /var/tmp/run-output -- ./verify.sh
     rch exec --job --result-dir reports --fresh-result-dirs -- ./verify.sh
+    rch --json exec --job --result-dir reports --result-digest reports/test.json -- ./verify.sh
 
 USAGE:
     This command is primarily used internally by the PreToolUse hook.
@@ -787,6 +788,18 @@ USAGE:
         /// rch jobs recover with the original wrapper ID.
         #[arg(long, value_name = "DIR", requires = "job")]
         result_dir: Vec<PathBuf>,
+        /// Include the publisher's BLAKE3 for an exact file under a declared
+        /// result directory in the JSON or TOON receipt. Repeat for up to 64
+        /// distinct paths (16 KiB total). Requires remote execution and a
+        /// Unix dispatcher. Check result_digests for absent or unavailable
+        /// files separately from the program exit and collection outcome.
+        #[arg(
+            long,
+            value_name = "DIR/FILE",
+            requires_all = ["job", "result_dir"],
+            conflicts_with_all = ["detach", "sync_only", "clean_overlay", "source_content_receipt"]
+        )]
+        result_digest: Vec<PathBuf>,
         /// Publish declared result directories under this existing absolute
         /// caller-owned directory instead of the working tree. For example,
         /// --result-dir reports writes ROOT/reports. Requires remote execution;
@@ -2984,6 +2997,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 sync_only,
                 job,
                 result_dir,
+                result_digest,
                 result_dest,
                 fresh_result_dirs,
                 require_tool,
@@ -3008,6 +3022,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                     sync_only,
                     job,
                     result_dir,
+                    result_digest,
                     result_dest,
                     fresh_result_dirs,
                     require_tool,
@@ -3493,6 +3508,20 @@ fn constrain_unix_exec_receipt(receipt: &mut serde_json::Value) {
         "cancelled", "disk_budget_exceeded", "transport_error", "source_receipt_error"
     ]});
     receipt["properties"]["payload_exit_code"] = json!({"type":"integer"});
+    receipt["properties"]["result_digests"] = hook::result_digest_schema();
+    receipt["allOf"] = json!([{
+        "if":{"required":["result_digests"]},
+        "then":{
+            "required":["admission","remote_exit_code","worker_id"],
+            "properties":{
+                "location":{"const":"remote"},
+                "outcome":{"enum":["completed","collection_error","deadline_exceeded"]},
+                "admission":{"type":"object","properties":{"strict_remote":{"const":true}}}
+            },
+            "if":{"properties":{"result_digests":{"properties":{"status":{"const":"available"}}}}},
+            "then":{"properties":{"admission":{"properties":{"terminal_acknowledged":{"const":true}}}}}
+        }
+    }]);
     receipt["properties"]["source_sync"] = json!({
         "type":"object","required":["roots"],"properties":{"roots":{"type":"array"}}
     });
@@ -4413,6 +4442,11 @@ fn build_capabilities_output() -> CapabilitiesOutput {
                 name: "toon-output".to_string(),
                 description: "TOON protocol output via --format=toon".to_string(),
                 enabled: true,
+            },
+            FeatureCapability {
+                name: "job-result-digests-v1".to_string(),
+                description: "rch exec --job --result-dir DIR --result-digest DIR/FILE returns selected publication evidence in JSON or TOON".to_string(),
+                enabled: cfg!(unix),
             },
             FeatureCapability {
                 name: "schema-introspection".to_string(),
@@ -10907,6 +10941,7 @@ mod tests {
                 sync_only,
                 job,
                 result_dir,
+                result_digest: _,
                 result_dest: _,
                 fresh_result_dirs,
                 require_tool: _,
@@ -10962,6 +10997,7 @@ mod tests {
                 sync_only,
                 job,
                 result_dir,
+                result_digest: _,
                 result_dest: _,
                 fresh_result_dirs,
                 require_tool: _,
@@ -11022,6 +11058,7 @@ mod tests {
             "--source-content-receipt",
             "--job",
             "--result-dir",
+            "--result-digest",
         ] {
             assert!(help.contains(flag), "exec help missing {flag}: {help}");
         }
@@ -11450,6 +11487,89 @@ mod tests {
                 assert_eq!(command, vec!["./run_fuzzer.sh"]);
             }
             _ => fail_expected("Expected job-mode exec with result dirs"),
+        }
+    }
+
+    #[test]
+    fn result_digest_preserves_job_arguments_and_destination_modes() {
+        let _guard = test_guard!();
+        let workload = [
+            "./verify.sh",
+            "--result-digest",
+            "literal",
+            "",
+            "two words",
+            "--",
+        ];
+        for format in ["--json", "--format=toon"] {
+            let cli = Cli::try_parse_from(
+                [
+                    "rch",
+                    format,
+                    "exec",
+                    "--job",
+                    "--result-dir=reports",
+                    "--result-digest",
+                    "reports/z",
+                    "--result-digest=reports/a file",
+                    "--fresh-result-dirs",
+                    "--result-dest=/var/tmp/outputs",
+                    "--",
+                ]
+                .into_iter()
+                .chain(workload),
+            )
+            .unwrap();
+            let Some(Commands::Exec {
+                job,
+                result_dir,
+                result_digest,
+                result_dest,
+                fresh_result_dirs,
+                command,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected exec");
+            };
+            assert!(job && fresh_result_dirs);
+            assert_eq!(result_dir, [PathBuf::from("reports")]);
+            assert_eq!(
+                result_digest,
+                [PathBuf::from("reports/z"), PathBuf::from("reports/a file")]
+            );
+            assert_eq!(result_dest, Some(PathBuf::from("/var/tmp/outputs")));
+            assert_eq!(command, workload);
+        }
+        let feature = build_capabilities_output()
+            .features
+            .into_iter()
+            .find(|f| f.name == "job-result-digests-v1")
+            .unwrap();
+        assert_eq!(feature.enabled, cfg!(unix));
+    }
+
+    #[test]
+    fn result_digest_rejects_unsupported_forms_before_dispatch() {
+        let _guard = test_guard!();
+        for flags in [
+            &["--result-dir=reports"][..],
+            &["--job"],
+            &["--job", "--result-dir=reports", "--sync-only"],
+            &["--job", "--result-dir=reports", "--detach"],
+            &["--job", "--result-dir=reports", "--clean-overlay"],
+            &["--job", "--result-dir=reports", "--source-content-receipt"],
+            &[
+                "--job",
+                "--result-dir=reports",
+                "--result-digests=reports/typo",
+            ],
+        ] {
+            let args = ["rch", "--json", "exec"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["--result-digest=reports/test", "--", "./verify.sh"]);
+            assert!(Cli::try_parse_from(args).is_err(), "{flags:?}");
         }
     }
 
