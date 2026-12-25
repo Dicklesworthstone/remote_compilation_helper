@@ -927,20 +927,7 @@ impl WorkerSelector {
         request: &SelectionRequest,
         endpoint: &WorkerEndpointSnapshot,
     ) -> Option<rch_common::BuildDiskBudget> {
-        let mut cold = self.build_disk_budget(request)?;
-        // Bun and Node builds first install their packages out of the same
-        // budget, and that step cannot ask for more.
-        let installs_packages = matches!(
-            request.required_runtime,
-            RequiredRuntime::Bun | RequiredRuntime::Node
-        );
-        if request.disk_growth_version == rch_common::BuildDiskBudget::GROWTH_VERSION
-            && endpoint.raises_disk_budgets
-            && !installs_packages
-            && !self.stopped_for_disk_growth(request)
-        {
-            cold = cold.starting_on_half(request.disk_headroom_gib);
-        }
+        let cold = self.build_disk_budget(request)?;
         let estimate = self.warm_budget(request, endpoint, cold).unwrap_or(cold);
         Some(
             match rch_common::types::worker_growth_cap(&endpoint.config.tags) {
@@ -949,19 +936,6 @@ impl WorkerSelector {
                 None => estimate,
             },
         )
-    }
-
-    /// The last thing known about this command's disk use is that a worker
-    /// stopped it. The estimate is then twice the size it was stopped at, so
-    /// half of it could be stopped at the same point again.
-    fn stopped_for_disk_growth(&self, request: &SelectionRequest) -> bool {
-        request
-            .command
-            .as_deref()
-            .zip(self.build_history.as_ref())
-            .is_some_and(|(command, history)| {
-                history.stopped_for_disk_growth(&request.project, command)
-            })
     }
 
     fn warm_budget(

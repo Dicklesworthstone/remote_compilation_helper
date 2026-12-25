@@ -1711,20 +1711,6 @@ impl BuildHistory {
         Self::learned_footprint_from_book(&book, project_id, command, now)
     }
 
-    /// Whether a worker recently stopped this command, or its package set, for
-    /// outgrowing its disk budget. The stop counts even if a larger run is on
-    /// record: a build that starts on half its estimate is stopped far below
-    /// that run, and would be again (bd-xpan4.6). For the package set it ends
-    /// after some finished builds, for the stopped command after 30 days
-    /// (`FootprintBook::record_finished_in_set`).
-    pub(crate) fn stopped_for_disk_growth(&self, project_id: &str, command: &str) -> bool {
-        let now = Utc::now().timestamp();
-        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
-        std::iter::once(footprint_key(project_id, command))
-            .chain(package_family_footprint_key(project_id, command))
-            .any(|key| book.has_budget_stop(&key, now))
-    }
-
     fn learned_footprint_from_book(
         book: &FootprintBook,
         project_id: &str,
@@ -7106,13 +7092,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
         };
-        let learned = |command: &str| {
-            (
-                history.learned_footprint_gib(project, command),
-                history.stopped_for_disk_growth(project, command),
-            )
-        };
-        let raised = (Some(14.0 * STOPPED_GROWTH_FACTOR), true);
+        let learned = |command: &str| history.learned_footprint_gib(project, command);
+        let raised = Some(14.0 * STOPPED_GROWTH_FACTOR);
 
         // The budget is the 10 GiB prior and its margin, 13 GiB.
         run(heavy, "stopped", DiskGrowth::Stopped(14 * GIB), 137);
@@ -7127,11 +7108,8 @@ mod tests {
         run(filtered, "finished-6", DiskGrowth::Reached(2 * GIB), 0);
         // The prior again: the set's largest run wrote 5 GiB. The stopped
         // command itself keeps its budget.
-        assert_eq!(learned(filtered), (Some(10.0), false));
-        assert_eq!(
-            learned("cargo test -p core --test other"),
-            (Some(10.0), false)
-        );
+        assert_eq!(learned(filtered), Some(10.0));
+        assert_eq!(learned("cargo test -p core --test other"), Some(10.0));
         assert_eq!(learned(heavy), raised);
 
         // A new stop raises the whole set again.

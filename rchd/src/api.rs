@@ -11423,20 +11423,22 @@ mod tests {
             .max_growth_bytes
     }
 
-    /// bd-xpan4.6: what a build holds without using it keeps other builds out.
+    /// bd-xpan4.6: the daemon of 2.1.51 gave a build that can ask for more only
+    /// half of its estimate. Workers then stopped 11 of 1,028 for their growth,
+    /// because others had reserved the rest.
     #[tokio::test]
-    async fn a_build_that_can_ask_for_more_disk_starts_on_half_its_estimate() {
+    async fn a_build_that_can_ask_for_more_disk_still_starts_on_its_whole_estimate() {
         let _guard = test_guard!();
         let gib = rch_common::BuildDiskBudget::GIB;
         // The estimate is 20 GiB. 35 GiB are free, and 10 of them protected.
         for (client, worker, requested, cap, start, limit, together) in [
-            (true, true, 0, None, 10, Some(80), 2),
+            (true, true, 0, None, 20, Some(80), 1),
             // An older client or worker stops the build at its first budget.
             (false, true, 0, None, 20, Some(80), 1),
             (true, false, 0, None, 20, Some(80), 1),
             // The caller's minimum and the operator's cap still hold.
-            (true, true, 12, None, 12, Some(80), 2),
-            (true, true, 0, Some(30), 10, Some(30), 2),
+            (true, true, 22, None, 22, Some(88), 1),
+            (true, true, 0, Some(30), 20, Some(30), 1),
             (true, true, 0, Some(9), 9, None, 2),
         ] {
             let case = format!("{client} {worker} {requested} {cap:?}");
@@ -11499,9 +11501,9 @@ mod tests {
         }
     }
 
-    /// Half of the next estimate is the size the build was just stopped at.
+    /// It would only be stopped at the same size again.
     #[tokio::test]
-    async fn a_build_stopped_for_its_growth_starts_on_its_whole_next_estimate() {
+    async fn a_build_stopped_for_its_growth_next_gets_at_least_twice_that() {
         let _guard = test_guard!();
         let gib = rch_common::BuildDiskBudget::GIB;
         let pool = WorkerPool::new();
@@ -11516,21 +11518,17 @@ mod tests {
             )
         };
         let start = run_growth_test_build(&ctx, &request, &stop(24)).await;
-        assert_eq!(start, 10 * gib);
+        assert_eq!(start, 20 * gib);
         let budget_for = async |request: &SelectionRequest| {
             let preview = handle_select_worker_dry_run(&ctx, request).await;
             preview.worker.unwrap().disk_budget.unwrap()
         };
-        // Such a client always gets the whole estimate.
-        let whole = budget_for(&growth_test_request("stopped", false)).await;
-        assert!(whole.max_growth_bytes >= 48 * gib);
-        assert_eq!(budget_for(&request).await, whole);
+        assert!(budget_for(&request).await.max_growth_bytes >= 48 * gib);
         // Another command of this project has not been stopped.
         let mut sibling = request.clone();
         sibling.command = Some("cargo check --workspace".into());
-        assert_eq!(budget_for(&sibling).await.max_growth_bytes, 7 * gib);
-        // A larger run is on record, and a stop far below it still counts:
-        // half would be stopped there again.
+        assert_eq!(budget_for(&sibling).await.max_growth_bytes, 13 * gib);
+        // A stop far below the largest finished run says nothing new.
         let known = growth_test_request("known", true);
         let finished = format!(
             "exit_code=0&disk_peak_output_bytes={0}&disk_raised_growth_bytes={0}",
@@ -11538,20 +11536,8 @@ mod tests {
         );
         run_growth_test_build(&ctx, &known, &finished).await;
         let start = run_growth_test_build(&ctx, &known, &stop(16)).await;
-        assert_eq!(start, 15 * gib);
+        assert_eq!(start, 30 * gib);
         assert_eq!(budget_for(&known).await.max_growth_bytes, 30 * gib);
-        // Bun installs packages out of the same budget and cannot ask there.
-        let mut bun = growth_test_request("bun", true);
-        bun.command = Some("bun test".into());
-        let half = budget_for(&bun).await;
-        bun.required_runtime = RequiredRuntime::Bun;
-        let endpoint = ctx.pool.get(&WorkerId::new("w")).await.unwrap();
-        let whole = ctx
-            .worker_selector
-            .build_disk_budget_for_endpoint(&bun, &endpoint.endpoint_snapshot().await)
-            .unwrap();
-        assert_eq!(half.max_growth_bytes, 3 * gib);
-        assert_eq!(whole.max_growth_bytes, 6 * gib);
     }
 
     /// bd-xpan4.10: what a build grew by is on record whether or not its worker
@@ -11563,21 +11549,21 @@ mod tests {
         let gib = rch_common::BuildDiskBudget::GIB;
         // Recorded for the exact command and for its family.
         for (outcome, growth, records, next_start) in [
-            ("exit_code=0&disk_raised_growth_bytes=", 24, 2, 15),
-            ("exit_code=101&disk_raised_growth_bytes=", 24, 2, 15),
+            ("exit_code=0&disk_raised_growth_bytes=", 24, 2, 30),
+            ("exit_code=101&disk_raised_growth_bytes=", 24, 2, 30),
             // The workload was killed for memory. Its budget did not end it.
-            ("exit_code=137&disk_raised_growth_bytes=", 24, 2, 15),
+            ("exit_code=137&disk_raised_growth_bytes=", 24, 2, 30),
             // Nor did it end this one: another program filled the disk.
             (
                 "exit_code=137&worker_fault=1&disk_growth_stopped=0&disk_peak_growth_bytes=",
                 24,
                 2,
-                15,
+                30,
             ),
             // Within its budget. One such run does not lower the default.
-            ("exit_code=0&disk_raised_growth_bytes=", 9, 2, 10),
+            ("exit_code=0&disk_raised_growth_bytes=", 9, 2, 20),
             // More than its whole output is impossible, but the release counts.
-            ("exit_code=0&disk_raised_growth_bytes=", 31, 0, 10),
+            ("exit_code=0&disk_raised_growth_bytes=", 31, 0, 20),
         ] {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("w", 8)).await;
@@ -11589,7 +11575,7 @@ mod tests {
                 30 * gib
             );
             let start = run_growth_test_build(&ctx, &request, &release).await;
-            assert_eq!(start, 10 * gib, "{outcome}");
+            assert_eq!(start, 20 * gib, "{outcome}");
             let next = handle_select_worker_dry_run(&ctx, &request).await;
             let next = next.worker.unwrap().disk_budget.unwrap();
             assert_eq!(next.max_growth_bytes, next_start * gib, "{outcome}{growth}");
