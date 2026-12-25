@@ -10685,10 +10685,12 @@ printf 'cargo 1.99.0\n'
         request.command = None;
         request.disk_headroom_gib = 64;
         request.preferred_workers = vec![WorkerId::new("active-project")];
-        request.source_topology = Some(rch_common::SourceTopology {
-            canonical_root: "/data/projects".into(),
-            alias_root: "/dp".into(),
-        });
+        let topology = |canonical: &str, alias: &str| {
+            Some(rch_common::SourceTopology {
+                canonical_root: canonical.into(),
+                alias_root: alias.into(),
+            })
+        };
         let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
         worker.config.write().await.remote_base = Some("/mnt/staging/rch".into());
         for (projects_gb, staging_gb, told_apart, mirrored, isolated) in [
@@ -10715,6 +10717,13 @@ printf 'cargo 1.99.0\n'
             worker.set_capabilities(caps).await;
             for (isolated_source, fits) in [(false, mirrored), (true, isolated)] {
                 request.isolated_source = isolated_source;
+                // An isolated build names one staging root, which the worker's
+                // own replaces.
+                request.source_topology = if isolated_source {
+                    topology("/data/tmp/rch", "/data/tmp/rch")
+                } else {
+                    topology("/data/projects", "/dp")
+                };
                 let selected = selector.select(&pool, &request).await;
                 assert_eq!(
                     selected.worker.is_some(),

@@ -13509,7 +13509,7 @@ mod tests {
                 assert_eq!(selected.id.as_str(), "only");
             } else {
                 assert!(response.worker.is_none());
-                assert_eq!(response.reason, SelectionReason::NoMatchingWorkers);
+                assert_eq!(response.reason, SelectionReason::AllWorkersUnreachable);
             }
         }
     }
