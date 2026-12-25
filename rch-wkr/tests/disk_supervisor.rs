@@ -977,15 +977,17 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
 }
 
 /// A build that writes four times its budget, but in a folder that it was not
-/// given. It then works on there until a file `done` appears.
+/// given. It then works on there until a file `done` appears. It writes in small
+/// steps, because some workers have only 256 MiB of memory disk: all at once
+/// between two samples would be a write rate that soon fills that.
 #[cfg(target_os = "linux")]
 fn writes_elsewhere(fixture: &Fixture, floor: u64) -> (PathBuf, OwnedGroup) {
     let (path, build) = fixture.shell(
         MIB,
         floor,
-        "mkdir -p ../elsewhere && cd ../elsewhere && \
-         head -c 4194304 /dev/urandom >output && echo ready >../ready; \
-         while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
+        "mkdir -p ../elsewhere && cd ../elsewhere || exit 1; n=0; \
+         while [ $n -lt 64 ]; do head -c 65536 /dev/urandom; sleep 0.01; n=$((n+1)); done >output; \
+         echo ready >../ready; while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
     );
     build.ready(&fixture.root.join("ready"));
     (path, build)

@@ -1625,12 +1625,14 @@ impl BuildHistory {
 
     /// Snapshot effective disk reservations (in GiB) held by active remote builds
     /// on a specific worker, combining authoritative `disk_headroom_gib` (and
-    /// recovered-build priors) with any larger pending learned footprint.
+    /// recovered-build priors) with any larger pending learned footprint. With a
+    /// `disk`, only those of builds that take room from it.
     pub(crate) fn active_disk_reservations_for_worker(
         &self,
         worker_id: &str,
+        disk: Option<BuildDisk>,
     ) -> Vec<(u64, f64, String)> {
-        self.active_disk_reservations_filtered(Some(worker_id))
+        self.active_disk_reservations_filtered(Some((worker_id, disk)))
             .into_iter()
             .map(|(build_id, _worker_id, reserved_gb, project_id)| {
                 (build_id, reserved_gb, project_id)
@@ -1646,7 +1648,7 @@ impl BuildHistory {
 
     fn active_disk_reservations_filtered(
         &self,
-        worker_filter: Option<&str>,
+        filter: Option<(&str, Option<BuildDisk>)>,
     ) -> Vec<(u64, String, f64, String)> {
         let active_rows: Vec<(u64, String, String, String, f64, f64)> = self
             .active
@@ -1655,7 +1657,10 @@ impl BuildHistory {
             .values()
             .filter(|state| {
                 state.location == BuildLocation::Remote
-                    && worker_filter.is_none_or(|worker_id| state.worker_id == worker_id)
+                    && filter.is_none_or(|(worker_id, disk)| {
+                        state.worker_id == worker_id
+                            && BuildDisk::may_share(disk, state.build_disk())
+                    })
             })
             .map(|state| {
                 let authoritative = active_disk_reservation_gib(state) as f64;
@@ -8683,7 +8688,7 @@ mod tests {
             let _ = sender.send(("warm budget", warm.is_some()));
             let report = other.footprint_snapshot("engine", Some(command));
             let _ = sender.send(("footprint report", report.learned_gib == Some(40.0)));
-            let reserved = other.active_disk_reservations_for_worker(&worker);
+            let reserved = other.active_disk_reservations_for_worker(&worker, None);
             let _ = sender.send(("active reservations", reserved.len() == 1));
         });
         for expected in [

@@ -410,6 +410,17 @@ impl DiskCapacityObservation {
         self.disk
     }
 
+    /// The disk with less free space, if the worker reports two apart. The
+    /// worker-wide figure of [`PressureAssessment::capacity_free_gb`] is its.
+    pub(crate) fn smaller_disk(&self) -> Option<BuildDisk> {
+        let staging_gib = self.separate?.staging_gib;
+        Some(if staging_gib < self.projects_gib {
+            BuildDisk::Staging
+        } else {
+            BuildDisk::Projects
+        })
+    }
+
     /// The admission view of this sample while its worker holds space on `disk`
     /// for builds this daemon does not own (see
     /// `WorkerState::admission_disk_capacity`).

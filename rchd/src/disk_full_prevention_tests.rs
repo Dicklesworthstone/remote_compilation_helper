@@ -413,7 +413,7 @@ mod tests {
         let wid = WorkerId::new("w1");
 
         // First build: score should be decent (30GB free, 17.5 required)
-        let score1 = estimator.headroom_score(&wid, "proj-a", 30.0).await;
+        let score1 = estimator.headroom_score(&wid, "proj-a", 30.0, None).await;
         assert!(score1 > 0.4, "Should have good headroom score: {}", score1);
 
         // Reserve for 3 concurrent builds (3 * 7.5 = 22.5GB reserved)
@@ -423,7 +423,7 @@ mod tests {
 
         // After reservations: effective_free = 30 - 22.5 = 7.5GB
         // Required = 17.5GB → score = (7.5/17.5)/2 ≈ 0.21
-        let score_after = estimator.headroom_score(&wid, "proj-a", 30.0).await;
+        let score_after = estimator.headroom_score(&wid, "proj-a", 30.0, None).await;
         assert!(
             score_after < score1,
             "Score should decrease with reservations: {} vs {}",
