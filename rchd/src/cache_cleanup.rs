@@ -2351,11 +2351,14 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .unwrap();
         let script = format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_cwds \"$1\"");
         // The real scan, narrowed to one process: this test's user may not be
-        // able to read the others.
+        // able to read the others. The scan names every process on the host.
         let scan = |shell: &str, pid: u32| {
             let (_, path) = activity_guard_stubs(&[(
                 "find",
-                &format!("shift\nexec /usr/bin/find /proc/{pid}/cwd \"$@\""),
+                &format!(
+                    "while case $1 in /proc/*) true;; *) false;; esac; do shift; done\n\
+                     exec /usr/bin/find /proc/{pid}/cwd \"$@\""
+                ),
             )]);
             Command::new(shell)
                 .args(["-c", &script, "one-process-scan"])
