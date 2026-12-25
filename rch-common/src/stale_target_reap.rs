@@ -731,7 +731,9 @@ __gc_source_end() {
         __gc_actual=$(sha256sum -- "$__gc_reservation") || { exec 8>&-; return 1; };
         [ "${__gc_actual%% *}" = "$__gc_reservation_digest" ] || { exec 8>&-; return 1; };
         [ ! -L "$__gc_source_registry/released" ] || { exec 8>&-; return 1; };
-        mkdir -p -- "$__gc_source_registry/released" || { exec 8>&-; return 1; };
+        # Private like the registry: rch-wkr refuses a released folder that
+        # others may write, and the umask of an ubuntu login is 002.
+        (umask 077; mkdir -p -- "$__gc_source_registry/released") || { exec 8>&-; return 1; };
         __gc_receipt="$__gc_source_registry/released/${__gc_reservation##*/}";
         [ ! -e "$__gc_receipt" ] && [ ! -L "$__gc_receipt" ] || { exec 8>&-; return 1; };
         if ! mv -- "$__gc_reservation" "$__gc_receipt" || ! sync -f "$__gc_receipt" \
@@ -2992,7 +2994,7 @@ for c in "$r"/fc-*.claim; do
     elif [ "$h" != free ]; then why=live-process;
     elif [ "$apply" = 1 ]; then
       dest="$r/released/$n";
-      if [ ! -L "$r/released" ] && mkdir -p -- "$r/released" && [ ! -e "$dest" ] && [ ! -L "$dest" ] \
+      if [ ! -L "$r/released" ] && (umask 077; mkdir -p -- "$r/released") && [ ! -e "$dest" ] && [ ! -L "$dest" ] \
         && mv -- "$c" "$dest" && sync -f "$dest" && sync -f "$r/released"; then v=released; why=abandoned;
       else why=release-failed; fi;
     else v=would-release; why=abandoned; fi;
