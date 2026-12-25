@@ -3880,7 +3880,8 @@ enabled, it asks the daemon to keep the same queue entry for up to 1,499
 seconds. This wait ends at admission. Source sync and compilation follow.
 After two minutes, the oldest build with such a wait, or the oldest `--job`,
 can hold one worker that is only short of free slots or disk space. Newer
-builds are kept off that worker until it fits.
+builds are kept off that worker until it fits. It holds no worker on which
+other dispatchers' builds alone reserve too much disk for it.
 A build first waits for a worker with all the slots it asks for. After two
 minutes in the queue it also takes a free smaller worker and runs there with
 fewer slots, unless `RCH_WORKER` names the worker.

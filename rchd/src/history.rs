@@ -978,8 +978,8 @@ pub struct BuildHistory {
     /// When each active build's heartbeat was last submitted for persistence.
     heartbeat_persisted: Mutex<HashMap<u64, Instant>>,
     /// Learned per-project build-disk growth (bd-wv746). Advisory only.
-    /// Every queued build looks its budget up for every worker once a second,
-    /// so lookups share the lock (bd-27vpy).
+    /// Every queued build looks its budget up for every worker every one to
+    /// five seconds, so lookups share the lock (bd-27vpy).
     footprints: RwLock<FootprintBook>,
     /// A duplicate release may resume a fault, but never race the first
     /// completion's slot release or its quarantine acknowledgment.
@@ -1754,20 +1754,6 @@ impl BuildHistory {
         Self::learned_footprint_from_book(&book, project_id, command, now)
     }
 
-    /// Whether a worker recently stopped this command, or its package set, for
-    /// outgrowing its disk budget. The stop counts even if a larger run is on
-    /// record: a build that starts on half its estimate is stopped far below
-    /// that run, and would be again (bd-xpan4.6). For the package set it ends
-    /// after some finished builds, for the stopped command after 30 days
-    /// (`FootprintBook::record_finished_in_set`).
-    pub(crate) fn stopped_for_disk_growth(&self, project_id: &str, command: &str) -> bool {
-        let now = Utc::now().timestamp();
-        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
-        std::iter::once(footprint_key(project_id, command))
-            .chain(package_family_footprint_key(project_id, command))
-            .any(|key| book.has_budget_stop(&key, now))
-    }
-
     fn learned_footprint_from_book(
         book: &FootprintBook,
         project_id: &str,
@@ -2251,37 +2237,49 @@ impl BuildHistory {
         if (disk.requested_gib > 0 || disk.floor_gib > 0) && self.ownership_failed() {
             return Err(DiskHeadroomRejection::Unknown);
         }
-        let completed = self
-            .disk_budget_completed_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut floor_gib = disk.floor_gib;
-        let mut reserved_gib = 0u64;
-        let mut pending_gib = 0u64;
-        for state in builds_on_disk(active, worker_id, disk.disk()) {
-            floor_gib = floor_gib.max(state.disk_floor_gib);
-            let growth = active_disk_reservation_gib(state);
-            reserved_gib = reserved_gib.saturating_add(growth);
-            if !state.disk_budget_in_ledger()
-                || disk.capacity.as_ref().is_some_and(|sample| {
-                    state
-                        .disk_launch_reported_at
-                        .unwrap_or(state.started_at_mono)
-                        >= sample.observed_at()
-                })
-            {
-                pending_gib = pending_gib.saturating_add(growth);
-            }
-        }
+        let own = own_disk_charges(active, worker_id, disk);
         let disk = DiskHeadroomAdmission {
-            floor_gib,
+            floor_gib: own.floor_gib,
             ..disk.clone()
         };
         disk.check_after_completion(
             worker_id,
-            reserved_gib,
-            pending_gib,
-            completed.get(worker_id).copied(),
+            own.reserved_gib,
+            own.pending_gib,
+            self.disk_budget_completed(worker_id),
+        )
+    }
+
+    fn disk_budget_completed(&self, worker_id: &str) -> Option<Instant> {
+        self.disk_budget_completed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
+            .copied()
+    }
+
+    /// Whether this request would not fit on the worker even if every build of
+    /// this daemon left it: other dispatchers' builds take the space, and a
+    /// queue hold cannot make them leave (bd-8oubc). A stale sample does not
+    /// say so.
+    ///
+    /// All budgets of this daemon's builds come off the ledger in full. It does
+    /// not tell how much of them is written, and it can have an uploading build
+    /// before this daemon knows that. Too much taken off only keeps a hold that
+    /// does not help, until those builds end. Too little would count this
+    /// daemon's own builds as others'.
+    pub(crate) fn disk_filled_by_others(
+        &self,
+        worker_id: &str,
+        disk: &DiskHeadroomAdmission,
+    ) -> bool {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let own = own_disk_charges(&active, worker_id, disk);
+        let others = disk.without_reservations_of(own.reserved_gib);
+        matches!(
+            others.check_after_completion(worker_id, 0, 0, self.disk_budget_completed(worker_id)),
+            Err(DiskHeadroomRejection::Insufficient { .. }
+                | DiskHeadroomRejection::CargoCacheFull { .. })
         )
     }
 
@@ -5253,6 +5251,44 @@ fn reserved_disk_headroom(
     })
 }
 
+/// What this daemon's builds on one worker charge the disk that a request is
+/// judged on.
+struct OwnDiskCharges {
+    /// The largest floor of the request and these builds.
+    floor_gib: u64,
+    reserved_gib: u64,
+    /// The part of `reserved_gib` that the sampled ledger does not have yet.
+    pending_gib: u64,
+}
+
+fn own_disk_charges(
+    active: &HashMap<u64, ActiveBuildState>,
+    worker_id: &str,
+    disk: &DiskHeadroomAdmission,
+) -> OwnDiskCharges {
+    let mut own = OwnDiskCharges {
+        floor_gib: disk.floor_gib,
+        reserved_gib: 0,
+        pending_gib: 0,
+    };
+    for state in builds_on_disk(active, worker_id, disk.disk()) {
+        own.floor_gib = own.floor_gib.max(state.disk_floor_gib);
+        let growth = active_disk_reservation_gib(state);
+        own.reserved_gib = own.reserved_gib.saturating_add(growth);
+        if !state.disk_budget_in_ledger()
+            || disk.capacity.as_ref().is_some_and(|sample| {
+                state
+                    .disk_launch_reported_at
+                    .unwrap_or(state.started_at_mono)
+                    >= sample.observed_at()
+            })
+        {
+            own.pending_gib = own.pending_gib.saturating_add(growth);
+        }
+    }
+    own
+}
+
 fn active_disk_reservation_gib(state: &ActiveBuildState) -> u64 {
     if state.disk_headroom_gib > 0 || !state.recovered {
         return u64::from(state.disk_headroom_gib);
@@ -7166,13 +7202,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
         };
-        let learned = |command: &str| {
-            (
-                history.learned_footprint_gib(project, command),
-                history.stopped_for_disk_growth(project, command),
-            )
-        };
-        let raised = (Some(14.0 * STOPPED_GROWTH_FACTOR), true);
+        let learned = |command: &str| history.learned_footprint_gib(project, command);
+        let raised = Some(14.0 * STOPPED_GROWTH_FACTOR);
 
         // The budget is the 10 GiB prior and its margin, 13 GiB.
         run(heavy, "stopped", DiskGrowth::Stopped(14 * GIB), 137);
@@ -7187,11 +7218,8 @@ mod tests {
         run(filtered, "finished-6", DiskGrowth::Reached(2 * GIB), 0);
         // The prior again: the set's largest run wrote 5 GiB. The stopped
         // command itself keeps its budget.
-        assert_eq!(learned(filtered), (Some(10.0), false));
-        assert_eq!(
-            learned("cargo test -p core --test other"),
-            (Some(10.0), false)
-        );
+        assert_eq!(learned(filtered), Some(10.0));
+        assert_eq!(learned("cargo test -p core --test other"), Some(10.0));
         assert_eq!(learned(heavy), raised);
 
         // A new stop raises the whole set again.
@@ -8650,8 +8678,8 @@ mod tests {
         );
     }
 
-    /// Every queued build looks its budget up for every worker once a second.
-    /// A lookup in progress must not hold up the others (bd-27vpy).
+    /// Many queued builds look their budgets up at the same time. A lookup in
+    /// progress must not hold up the others (bd-27vpy).
     #[tokio::test]
     async fn disk_budget_lookups_do_not_wait_for_each_other() {
         let history = Arc::new(BuildHistory::new(10));
@@ -9588,11 +9616,11 @@ mod tests {
     /// bd-q7cdr: a Cargo build needs its whole budget on the cache's own drive
     /// too. It may wait for room that other builds hold there, but not for a
     /// drive that is full of something else.
-    #[test]
-    fn a_cargo_build_waits_only_for_room_that_builds_hold_on_the_cache_drive() {
+    #[tokio::test]
+    async fn a_cargo_build_waits_only_for_room_that_builds_hold_on_the_cache_drive() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
         let history = BuildHistory::new(10);
-        let judge = |command: Option<&str>, free: u64, held: u64| {
+        let request = |command: Option<&str>, free: u64, held: u64| {
             let sample = DiskCapacityObservation::from_capabilities(
                 "worker".into(),
                 &rch_common::WorkerCapabilities {
@@ -9612,15 +9640,18 @@ mod tests {
                 Arc::new(AtomicU64::new(1)),
                 Instant::now(),
             );
-            history.disk_headroom_availability(
-                "worker",
-                &DiskHeadroomAdmission {
-                    requested_gib: 20,
-                    floor_gib: 10,
-                    warm_policy: None,
-                    capacity: sample.map(|sample| sample.for_command(command)),
-                },
-            )
+            DiskHeadroomAdmission {
+                requested_gib: 20,
+                floor_gib: 10,
+                warm_policy: None,
+                capacity: sample.map(|sample| sample.for_command(command)),
+            }
+        };
+        let judge = |command, free, held| {
+            history.disk_headroom_availability("worker", &request(command, free, held))
+        };
+        let filled_by_others = |command, free, held| {
+            history.disk_filled_by_others("worker", &request(command, free, held))
         };
         let short = |free_gib, required_gib| DiskHeadroomRejection::CargoCacheFull {
             free_gib,
@@ -9639,6 +9670,11 @@ mod tests {
                     expected,
                     "{command:?}, {free} GiB free, {held} held"
                 );
+                assert_eq!(
+                    filled_by_others(command, free, held),
+                    expected != DiskHeadroomAvailability::Available,
+                    "{command:?}, {free} GiB free, {held} held by others"
+                );
             }
         }
         for (free, held) in [(0, 0), (60, 60)] {
@@ -9646,7 +9682,12 @@ mod tests {
                 judge(Some("bun test"), free, held),
                 DiskHeadroomAvailability::Available
             );
+            assert!(!filled_by_others(Some("bun test"), free, held));
         }
+        // 8 of the held GiB belong to a build of this daemon, which will end.
+        disk_budget_admit(&history, "own", "worker", 8, 60.0).unwrap();
+        assert!(!filled_by_others(Some("cargo test"), 60, 38));
+        assert!(filled_by_others(Some("cargo test"), 60, 39));
     }
 
     /// A worker whose staging root is on a share: the free GiB of its projects
@@ -9823,6 +9864,60 @@ mod tests {
         assert!(admit(&history, share, 21, &sample(false)).is_none());
         assert!(admit(&history, share, 45, &sample(true)).is_some());
         assert!(admit(&history, mirror, 20, &sample(true)).is_some());
+
+        // A queue hold asks what others alone leave free there (bd-8oubc).
+        // Only this daemon's builds on the same disk come off its ledger.
+        let left_by_others = |history: &BuildHistory, disk, told_apart| {
+            (0..100).rev().find(|&requested_gib| {
+                let request = DiskHeadroomAdmission {
+                    requested_gib,
+                    floor_gib: 10,
+                    capacity: Some(sample(told_apart).on(disk)),
+                    warm_policy: None,
+                };
+                !history.disk_filled_by_others("mini", &request)
+            })
+        };
+        let (on_share, in_mirror) = (Some(BuildDisk::Staging), Some(BuildDisk::Projects));
+        let history = BuildHistory::new(10);
+        assert_eq!(left_by_others(&history, on_share, true), Some(45));
+        assert_eq!(left_by_others(&history, in_mirror, true), Some(20));
+        assert_eq!(left_by_others(&history, None, true), Some(20));
+        assert_eq!(left_by_others(&history, on_share, false), Some(20));
+        assert!(admit(&history, share, 5, &sample(true)).is_some());
+        assert_eq!(left_by_others(&history, on_share, true), Some(50));
+        assert_eq!(left_by_others(&history, in_mirror, true), Some(20));
+        assert_eq!(left_by_others(&history, None, true), Some(25));
+        assert_eq!(left_by_others(&history, on_share, false), Some(25));
+    }
+
+    /// bd-8oubc: 20 GiB fit beside 30 of others' on the 60 free GiB, of which
+    /// 10 are protected.
+    #[tokio::test]
+    async fn only_what_other_dispatchers_reserve_cannot_be_drained() {
+        let history = BuildHistory::new(10);
+        let held = |gib| ledger_request(Instant::now(), 20, gib);
+        let filled = |disk: &DiskHeadroomAdmission| history.disk_filled_by_others("worker", disk);
+        assert!(!filled(&held(30)));
+        assert!(filled(&held(31)));
+
+        // The ledger can have the 8 GiB of an uploading build already.
+        let owner = disk_budget_admit(&history, "own", "worker", 8, 60.0).unwrap();
+        assert!(history.check_disk_headroom("worker", &held(30)).is_err());
+        assert!(!filled(&held(38)));
+        assert!(filled(&held(39)));
+
+        // It has them for certain once the build runs.
+        history.record_test_remote_execution(&owner);
+        assert!(history.check_disk_headroom("worker", &held(38)).is_err());
+        assert!(!filled(&held(38)));
+        let too_full = held(39);
+        assert!(filled(&too_full));
+
+        // This sample still has the build that has ended, so it cannot tell.
+        finish_owned(&history, &owner, 0);
+        assert!(!filled(&too_full));
+        assert!(filled(&held(31)));
     }
 
     /// bd-xehux.3: while a worker holds an uploading build's room, that room is

@@ -918,13 +918,13 @@ impl WorkerSelector {
             min_free_bytes: self.disk_floor_gib().saturating_mul(gib),
             warm_policy: None,
         };
+        let sample = worker.admission_disk_capacity().await;
         let on = |disk| {
-            self.budget_disk_availability(worker, worker_id, budget, move |sample| {
-                sample.on(Some(disk)).without_cargo_cache()
-            })
+            let sample = sample.clone();
+            let sample = sample.map(|sample| sample.on(Some(disk)).without_cargo_cache());
+            self.disk_availability(worker_id, &Self::disk_admission(budget, sample))
         };
-        let projects = on(BuildDisk::Projects).await;
-        projects.or_sooner(on(BuildDisk::Staging).await)
+        on(BuildDisk::Projects).or_sooner(on(BuildDisk::Staging))
     }
 
     /// A warm allowance is specific to this endpoint and remains conditional
@@ -935,20 +935,7 @@ impl WorkerSelector {
         request: &SelectionRequest,
         endpoint: &WorkerEndpointSnapshot,
     ) -> Option<rch_common::BuildDiskBudget> {
-        let mut cold = self.build_disk_budget(request)?;
-        // Bun and Node builds first install their packages out of the same
-        // budget, and that step cannot ask for more.
-        let installs_packages = matches!(
-            request.required_runtime,
-            RequiredRuntime::Bun | RequiredRuntime::Node
-        );
-        if request.disk_growth_version == rch_common::BuildDiskBudget::GROWTH_VERSION
-            && endpoint.raises_disk_budgets
-            && !installs_packages
-            && !self.stopped_for_disk_growth(request)
-        {
-            cold = cold.starting_on_half(request.disk_headroom_gib);
-        }
+        let cold = self.build_disk_budget(request)?;
         let estimate = self.warm_budget(request, endpoint, cold).unwrap_or(cold);
         Some(
             match rch_common::types::worker_growth_cap(&endpoint.config.tags) {
@@ -957,19 +944,6 @@ impl WorkerSelector {
                 None => estimate,
             },
         )
-    }
-
-    /// The last thing known about this command's disk use is that a worker
-    /// stopped it. The estimate is then twice the size it was stopped at, so
-    /// half of it could be stopped at the same point again.
-    fn stopped_for_disk_growth(&self, request: &SelectionRequest) -> bool {
-        request
-            .command
-            .as_deref()
-            .zip(self.build_history.as_ref())
-            .is_some_and(|(command, history)| {
-                history.stopped_for_disk_growth(&request.project, command)
-            })
     }
 
     fn warm_budget(
@@ -1026,48 +1000,77 @@ impl WorkerSelector {
         worker_id: &str,
         request: &SelectionRequest,
     ) -> DiskHeadroomAvailability {
-        let endpoint = worker.endpoint_snapshot().await;
-        let Some(budget) = self.build_disk_budget_for_endpoint(request, &endpoint) else {
+        let Some(disk) = self.request_disk_admission(worker, request).await else {
             return DiskHeadroomAvailability::Available;
         };
+        self.disk_availability(worker_id, &disk)
+    }
+
+    fn disk_availability(
+        &self,
+        worker_id: &str,
+        disk: &DiskHeadroomAdmission,
+    ) -> DiskHeadroomAvailability {
+        match &self.build_history {
+            Some(history) => history.disk_headroom_availability(worker_id, disk),
+            None => DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown),
+        }
+    }
+
+    /// What the request needs on this worker, with a sample of the disks that
+    /// it writes to there. `None` if it has no disk budget.
+    async fn request_disk_admission(
+        &self,
+        worker: &WorkerState,
+        request: &SelectionRequest,
+    ) -> Option<DiskHeadroomAdmission> {
+        let endpoint = worker.endpoint_snapshot().await;
+        let budget = self.build_disk_budget_for_endpoint(request, &endpoint)?;
         let disk = self
             .source_topology_for_worker(request, &endpoint.config)
             .ok()
             .map(|topology| BuildDisk::of(&topology, &endpoint.config));
-        self.budget_disk_availability(worker, worker_id, budget, |sample| {
-            sample.on(disk).for_command(request.command.as_deref())
-        })
-        .await
+        let sample = worker.admission_disk_capacity().await;
+        Some(Self::disk_admission(
+            budget,
+            sample.map(|sample| sample.on(disk).for_command(request.command.as_deref())),
+        ))
     }
 
-    /// Whether `budget` fits on the worker, by its disk sample as `reduce`
-    /// leaves it for this build.
-    async fn budget_disk_availability(
+    fn disk_admission(
+        budget: rch_common::BuildDiskBudget,
+        capacity: Option<DiskCapacityObservation>,
+    ) -> DiskHeadroomAdmission {
+        DiskHeadroomAdmission {
+            requested_gib: u32::try_from(
+                budget
+                    .max_growth_bytes
+                    .div_ceil(rch_common::BuildDiskBudget::GIB),
+            )
+            .unwrap_or(u32::MAX),
+            floor_gib: budget
+                .min_free_bytes
+                .div_ceil(rch_common::BuildDiskBudget::GIB),
+            capacity,
+            warm_policy: budget.warm_policy,
+        }
+    }
+
+    /// Whether other dispatchers' builds alone leave this worker too little
+    /// disk for the request (see [`BuildHistory::disk_filled_by_others`]).
+    pub(crate) async fn disk_filled_by_others(
         &self,
         worker: &WorkerState,
-        worker_id: &str,
-        budget: rch_common::BuildDiskBudget,
-        reduce: impl FnOnce(DiskCapacityObservation) -> DiskCapacityObservation + Send,
-    ) -> DiskHeadroomAvailability {
-        let Some(history) = &self.build_history else {
-            return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
+        request: &SelectionRequest,
+    ) -> bool {
+        let (Some(history), Some(disk)) = (
+            &self.build_history,
+            self.request_disk_admission(worker, request).await,
+        ) else {
+            return false;
         };
-        history.disk_headroom_availability(
-            worker_id,
-            &DiskHeadroomAdmission {
-                requested_gib: u32::try_from(
-                    budget
-                        .max_growth_bytes
-                        .div_ceil(rch_common::BuildDiskBudget::GIB),
-                )
-                .unwrap_or(u32::MAX),
-                floor_gib: budget
-                    .min_free_bytes
-                    .div_ceil(rch_common::BuildDiskBudget::GIB),
-                capacity: worker.admission_disk_capacity().await.map(reduce),
-                warm_policy: budget.warm_policy,
-            },
-        )
+        let worker_id = worker.config.read().await.id.clone();
+        history.disk_filled_by_others(worker_id.as_str(), &disk)
     }
 
     async fn source_topology_mismatch(
@@ -10736,6 +10739,12 @@ printf 'cargo 1.99.0\n'
                     "{case}, isolated: {isolated_source}, {:?}",
                     selected.reason
                 );
+                // A queue hold is judged on the same disk (bd-8oubc).
+                assert_eq!(
+                    selector.disk_filled_by_others(&worker, &request).await,
+                    !fits,
+                    "{case}, isolated: {isolated_source}"
+                );
             }
         }
 
@@ -10818,6 +10827,11 @@ printf 'cargo 1.99.0\n'
                             cache_fits || !uses_cache || elsewhere,
                             "{remote_base:?}, {cache_gib:?} GiB, {command:?}, isolated: {isolated}, {:?}",
                             selected.reason
+                        );
+                        // No queue hold can free that drive.
+                        assert_eq!(
+                            selector.disk_filled_by_others(&worker, &request).await,
+                            selected.worker.is_none()
                         );
                     }
                 }

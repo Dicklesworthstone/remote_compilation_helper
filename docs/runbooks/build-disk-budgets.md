@@ -184,16 +184,13 @@ worker must all support this. With an older version of any of them, a build is
 stopped at its first budget as before. Admission previews show only the budget
 a build starts with.
 
-Because a build can get more, it starts on half its cold estimate. Most builds
-write far less than their estimate, and the unused rest kept other builds off
-the worker. These builds still start on the whole estimate:
-
-- a command that a worker stopped for its growth in the last 30 days, and the
-  other commands with the same packages until six of their runs have finished
-- Bun and Node builds, because installing their packages cannot ask for more
-- builds with an older client or worker
-
-`disk_headroom_gib` is still the least that a build starts with.
+A build starts on its whole cold estimate. The daemon of 2.1.51 starts it on
+half of that if it can get more later (`bd-xpan4.6`). From 24 December 20:35 to
+25 December 2026 03:50 UTC, ten workers turned far fewer builds away for disk
+space than before, 36 beside 1,028 started ones. But they stopped 11 of those
+1,028 for their growth, more than the one in a hundred allowed beforehand. Each
+of the eleven disks still had at least 26 GiB free; nine of the builds had been
+refused more because others had reserved the space.
 
 ### Retained Cargo pools and incremental admission
 
@@ -375,8 +372,9 @@ per eligibility round for workers with stale capacity. A queued request does not
 depend on another build completing, a new project arriving, or a background
 health check to request this probe.
 
-The durable queue waits one second between selection rounds, retaining its
-original deadline and cancellation identity. Each refresh uses the shared SSH
+The durable queue waits one second between selection rounds, or up to five when
+more than 50 builds wait, retaining its original deadline and cancellation
+identity. Each refresh uses the shared SSH
 pool and the selection refresh budget (15 seconds per phase and 31 seconds
 overall at the default timing scale, subject to the global control-timeout
 cap). If another probe is already running for the worker, selection skips the

@@ -1088,9 +1088,6 @@ pub struct WorkerState {
     registry_storage_pressure: RwLock<Option<RegistryStoragePressureEvidence>>,
     /// Runtime capabilities (Bun, Node, Rust versions).
     capabilities: RwLock<WorkerCapabilities>,
-    /// Copy of one fact in `capabilities`, for snapshots that must not wait
-    /// for a report being published.
-    raises_disk_budgets: AtomicBool,
     disk_capacity_generation: Arc<AtomicU64>,
     disk_capacity_observation: RwLock<Option<DiskCapacityObservation>>,
     /// Space other dispatchers hold in this worker's disk ledger, inferred
@@ -1211,10 +1208,6 @@ pub(crate) struct WorkerEndpointSnapshot {
     pub generation: u64,
     #[serde(skip)]
     incarnation: Option<Arc<WorkerEndpointIncarnation>>,
-    /// Its latest capability report says that it can raise a running build's
-    /// disk budget.
-    #[serde(skip)]
-    pub raises_disk_budgets: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1443,7 +1436,6 @@ impl WorkerState {
             last_error_msg: RwLock::new(None),
             registry_storage_pressure: RwLock::new(None),
             capabilities: RwLock::new(capabilities),
-            raises_disk_budgets: AtomicBool::new(false),
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
             disk_capacity_observation: RwLock::new(None),
             foreign_disk_hold: std::sync::Mutex::new(None),
@@ -1772,7 +1764,6 @@ impl WorkerState {
                 config: config.clone(),
                 generation: self.endpoint_incarnation.generation.load(Ordering::Acquire),
                 incarnation: Some(self.endpoint_incarnation.clone()),
-                raises_disk_budgets: self.raises_disk_budgets.load(Ordering::Acquire),
             },
             isolated: !self.connection_is_ready(),
             transport,
@@ -1869,7 +1860,6 @@ impl WorkerState {
             config: config.clone(),
             generation: self.endpoint_incarnation.generation.load(Ordering::Acquire),
             incarnation: Some(Arc::clone(&self.endpoint_incarnation)),
-            raises_disk_budgets: self.raises_disk_budgets.load(Ordering::Acquire),
         }
     }
 
@@ -1975,7 +1965,6 @@ impl WorkerState {
                 PressureAssessment::default()
             };
             *self.capabilities.write().await = capabilities;
-            self.raises_disk_budgets.store(false, Ordering::Release);
             *self.disk_capacity_observation.write().await = None;
             self.set_pressure_assessment(pressure).await;
             self.lifecycle
@@ -3004,11 +2993,6 @@ impl WorkerState {
             // No await follows the commit. Readers cannot observe a cancelled
             // publication's new disk generation paired with old capabilities.
             *disk = observation;
-            self.raises_disk_budgets.store(
-                capabilities.build_disk_growth_version
-                    == rch_common::BuildDiskBudget::GROWTH_VERSION,
-                Ordering::Release,
-            );
             *cached = capabilities;
             self.note_critical_pressure(next_pressure.state);
             *pressure = next_pressure;

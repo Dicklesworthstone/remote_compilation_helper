@@ -710,6 +710,19 @@ impl DiskHeadroomAdmission {
         alone
     }
 
+    /// This request against the worker's ledger without `own_gib` of its
+    /// reservations, those of this daemon's own builds.
+    pub(crate) fn without_reservations_of(&self, own_gib: u64) -> Self {
+        let own_bytes = own_gib.saturating_mul(rch_common::BuildDiskBudget::GIB);
+        let mut others = self.clone();
+        if let Some(sample) = &mut others.capacity {
+            for row in sample.ledger.iter_mut().chain(&mut sample.cargo_cache) {
+                row.reserved_bytes = row.reserved_bytes.saturating_sub(own_bytes);
+            }
+        }
+        others
+    }
+
     /// Releasing a budget does not imply its bytes became free. A new probe
     /// must start strictly after completion before its capacity can fund
     /// another build, including probes still in flight at completion.

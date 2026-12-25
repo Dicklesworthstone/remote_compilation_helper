@@ -168,8 +168,9 @@ pub struct SelectionRequest {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub disk_observation_version: u32,
     /// Whether this client lets the worker raise its disk budget while the
-    /// build runs, up to `BuildDiskBudget::growth_limit_bytes`. An older client
-    /// must get the whole estimate at once: its build would be stopped there.
+    /// build runs, up to `BuildDiskBudget::growth_limit_bytes`. The daemon of
+    /// 2.1.51 starts such a build on half its estimate; others ignore this
+    /// (bd-xpan4.6).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub disk_growth_version: u32,
     /// Preferred worker IDs (e.g., from project config).
@@ -897,9 +898,10 @@ struct CommandShape {
 
 impl CommandShape {
     /// Read the shape of `command`. Each thread keeps the last one: the daemon
-    /// asks dozens of times per worker for every queued build, once a second,
-    /// and parsing the command each time was most of that work (bd-27vpy). The
-    /// shape depends on the text alone, so a kept one is never out of date.
+    /// asks dozens of times per worker for every queued build, every one to five
+    /// seconds, and parsing the command each time was most of that work
+    /// (bd-27vpy). The shape depends on the text alone, so a kept one is never
+    /// out of date.
     fn of<T>(command: &str, read: impl FnOnce(&Self) -> T) -> T {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, CommandShape)>> =
@@ -1014,24 +1016,9 @@ impl BuildDiskBudget {
         self
     }
 
-    /// Start on half the estimate, for a build that can ask for the rest while
-    /// it runs. Most builds write a tenth of their estimate, and what they hold
-    /// without using keeps others out (bd-xpan4.6). `minimum_gib` is what the
-    /// caller asked for explicitly.
-    #[must_use]
-    pub fn starting_on_half(mut self, minimum_gib: u32) -> Self {
-        let least = Self::growth_budget_gib(0.0).max(minimum_gib);
-        let half = self.max_growth_bytes.div_ceil(2 * Self::GIB);
-        self.max_growth_bytes = half
-            .max(u64::from(least))
-            .saturating_mul(Self::GIB)
-            .min(self.max_growth_bytes);
-        self
-    }
-
     /// Let the worker raise this budget while the build runs, never past the
     /// operator's cap for that worker. `estimate_bytes` is the whole estimate,
-    /// which a warm budget or a start on half of it is smaller than.
+    /// which a warm budget is smaller than.
     #[must_use]
     pub fn with_growth_limit(mut self, estimate_bytes: u64, cap_bytes: Option<u64>) -> Self {
         let limit = self
@@ -2024,7 +2011,8 @@ pub struct WorkerCapabilities {
     pub build_overlay_pools_v1: Vec<String>,
     /// Version of the running-build budget increase that this worker supports
     /// ([`BuildDiskBudget::GROWTH_VERSION`]). Zero: it stops a build at its
-    /// first budget.
+    /// first budget. Only the daemon of 2.1.51 reads it, see
+    /// [`SelectionRequest::disk_growth_version`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub build_disk_growth_version: u32,
     /// Exact staging-root evidence when the dispatcher configures a worker
@@ -7639,7 +7627,7 @@ retry_max = 2
         // A running build may outgrow its budget, but not the operator's cap.
         // An older daemon sends no limit, and an older client ignores it.
         for (estimate, cap, limit) in [
-            // A warm budget, or a start on half, may grow to 4 estimates.
+            // A warm budget may grow to 4 estimates.
             (100, None, Some(400 * gib)),
             (100, Some(500), Some(400 * gib)),
             (100, Some(50), Some(50 * gib)),
@@ -7664,26 +7652,6 @@ retry_max = 2
             ..budget
         };
         assert_eq!(huge.with_growth_limit(0, None).growth_limit_bytes, None);
-
-        // Half of the estimate in whole GiB, never below the smallest budget
-        // or what the caller asked for, and never above the estimate.
-        for (estimate, minimum, start) in [
-            (20, 0, 10),
-            (15, 0, 8),
-            (15, 12, 12),
-            (3, 0, 2),
-            (2, 0, 2),
-            (1, 0, 1),
-            (15, 15, 15),
-            (15, 40, 15),
-        ] {
-            let halved = BuildDiskBudget {
-                max_growth_bytes: estimate * gib,
-                ..budget
-            }
-            .starting_on_half(minimum);
-            assert_eq!(halved.max_growth_bytes, start * gib, "{estimate} {minimum}");
-        }
 
         assert!(!policy.valid_for_budget(0));
         assert!(!policy.valid_for_budget(policy.cold_growth_bytes));
