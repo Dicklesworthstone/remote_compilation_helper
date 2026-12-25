@@ -920,6 +920,9 @@ pub struct BuildHistory {
     capacity: usize,
     /// Maximum queue depth (0 = unlimited).
     max_queue_depth: usize,
+    /// When the full queue last said so in the log. Taken while `queued` is
+    /// held, and holds nothing else.
+    queue_full_warnings: Mutex<QueueFullWarnings>,
     /// Next build ID.
     next_id: AtomicU64,
     /// Next queue ID.
@@ -970,6 +973,34 @@ impl Drop for ConnectionLoan<'_> {
 /// Default maximum queue depth.
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 100;
 
+/// How often a full queue says so in the log, with the number of builds it
+/// turned away since the last line (bd-spkom). One line per refusal reached
+/// 586 a minute on mac-studio (2.1.50, 2026-12-24): 41% of its log.
+const QUEUE_FULL_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The builds a full queue turned away since its last warning.
+#[derive(Debug, Default)]
+struct QueueFullWarnings {
+    last: Option<Instant>,
+    refused: u64,
+}
+
+impl QueueFullWarnings {
+    /// Counts one refusal. When a line is due (the first refusal, then at
+    /// most once per interval), returns how many builds it reports.
+    fn refuse(&mut self, now: Instant) -> Option<u64> {
+        self.refused += 1;
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < QUEUE_FULL_WARNING_INTERVAL)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.refused))
+    }
+}
+
 /// A stopped build grew to at least its whole budget. This times that growth,
 /// plus the 25% margin of every budget, doubles what the next run may use.
 const STOPPED_GROWTH_FACTOR: f64 = 1.6;
@@ -1009,6 +1040,7 @@ impl BuildHistory {
             lent_connections: Mutex::new(HashSet::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            queue_full_warnings: Mutex::new(QueueFullWarnings::default()),
             next_id: AtomicU64::new(initial_id),
             next_queue_id: AtomicU64::new(QUEUE_ID_NAMESPACE | initial_id),
             next_waiter_claim: AtomicU64::new(1),
@@ -3159,12 +3191,20 @@ impl BuildHistory {
 
         // Check queue depth limit
         if self.max_queue_depth > 0 && queue.len() >= self.max_queue_depth {
-            warn!(
-                "Wait queue full ({} builds, `[queue] max_depth` is {}), refusing build for {}",
-                queue.len(),
-                self.max_queue_depth,
-                project_id
-            );
+            let due = self
+                .queue_full_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refuse(Instant::now());
+            if let Some(refused) = due {
+                warn!(
+                    "Wait queue full ({} builds, `[queue] max_depth` is {}), refusing build for {}; {} refused since the last such line",
+                    queue.len(),
+                    self.max_queue_depth,
+                    project_id,
+                    refused
+                );
+            }
             return None;
         }
 
@@ -4103,6 +4143,7 @@ impl BuildHistory {
             lent_connections: Mutex::new(HashSet::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            queue_full_warnings: Mutex::new(QueueFullWarnings::default()),
             next_id: AtomicU64::new(initial_id),
             next_queue_id: AtomicU64::new(next_queue_id),
             next_waiter_claim: AtomicU64::new(1),
@@ -14104,6 +14145,37 @@ mod tests {
 
         assert_eq!(history.queue_depth(), 1000);
         assert_eq!(history.full_queue_limit(), None);
+    }
+
+    /// bd-spkom: one line per refusal reached 586 a minute on mac-studio and
+    /// made up 41% of its log.
+    #[test]
+    fn a_full_queue_says_so_once_a_minute_with_the_count() {
+        let _guard = test_guard!();
+        let start = Instant::now();
+        let mut warnings = QueueFullWarnings::default();
+        assert_eq!(warnings.refuse(start), Some(1));
+        for second in 1..60 {
+            assert_eq!(warnings.refuse(start + Duration::from_secs(second)), None);
+        }
+        assert_eq!(warnings.refuse(start + Duration::from_secs(60)), Some(60));
+        assert_eq!(warnings.refuse(start + Duration::from_secs(61)), None);
+
+        let history = BuildHistory::new(10).with_max_queue_depth(1);
+        assert!(
+            history
+                .enqueue_build("waiting".into(), "build".into(), 1, 2, None)
+                .is_some()
+        );
+        for _ in 0..3 {
+            assert!(
+                history
+                    .enqueue_build("late".into(), "build".into(), 2, 2, None)
+                    .is_none()
+            );
+        }
+        // The first refusal was written; the other two wait for the next line.
+        assert_eq!(history.queue_full_warnings.lock().unwrap().refused, 2);
     }
 
     // =========================================================================
