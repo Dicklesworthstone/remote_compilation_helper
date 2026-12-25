@@ -1916,10 +1916,8 @@ async fn probe_rustup_inventory() -> (Vec<String>, Vec<String>, Vec<String>) {
             &home,
             &cache,
             &inventory_environment(),
-            // The lock holder may be mid-scan (up to the scan budget) and fsyncs under the lock;
-            // on a saturated disk a 1s wait made concurrent health checks report no runtime.
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(20),
+            INVENTORY_LOCK_WAIT,
+            INVENTORY_SCAN_BUDGET,
         )
         .await
     }
@@ -1939,6 +1937,10 @@ async fn probe_rustup_inventory() -> (Vec<String>, Vec<String>, Vec<String>) {
 const INVENTORY_CACHE_LIMIT: usize = 2 * 1024 * 1024;
 const INVENTORY_FRESH_MS: i64 = 300_000;
 const INVENTORY_FAILURE_MS: i64 = 5_000;
+/// The lock holder may be mid-scan (up to the scan budget) and fsyncs under the lock;
+/// on a saturated disk a 1s wait made concurrent health checks report no runtime.
+const INVENTORY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const INVENTORY_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct RustupInventoryCache {
@@ -3011,7 +3013,7 @@ esac
     async fn inventory_custom_toolchain_records_only_verified_runtime_components() {
         let fixture = custom_toolchain_fixture();
         assert!(!fixture.home.join("toolchains/tc-a/bin/cargo").exists());
-        let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let initial = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(initial.0, ["tc-a", "tc-b", "tc-c"]);
         assert_eq!(
             initial.1,
@@ -3032,10 +3034,7 @@ esac
             "{initial:?}"
         );
         assert_eq!(fixture.command_count(), 8);
-        assert_eq!(
-            fixture.probe(Duration::from_secs(5)).await.unwrap(),
-            initial
-        );
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), initial);
         assert_eq!(
             fixture.command_count(),
             8,
@@ -3050,10 +3049,7 @@ esac
         assert!(entry.error.is_some());
         entry.checked_at = current_unix_ms().saturating_sub(INVENTORY_FAILURE_MS + 1);
         std::fs::write(&fixture.cache, serde_json::to_vec(&cache).unwrap()).unwrap();
-        assert_eq!(
-            fixture.probe(Duration::from_secs(5)).await.unwrap(),
-            initial
-        );
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), initial);
         assert_eq!(
             fixture.command_count(),
             11,
@@ -3065,7 +3061,7 @@ esac
     async fn inventory_custom_toolchain_cargo_change_revokes_cached_runtime() {
         for mode in ["failed", "timeout", "wrong_banner"] {
             let fixture = custom_toolchain_fixture();
-            let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
+            let initial = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
             assert!(initial.1.contains(&"tc-a:cargo".into()));
             assert!(initial.1.contains(&"tc-a:rustc".into()));
             let cargo = fixture.home.join("toolchains/tc-a/bin/cargo");
@@ -3107,7 +3103,7 @@ esac
                 "#!/bin/sh\nprintf 'cargo 1.99.0 (repaired fixture)\\n'\n",
                 0o700,
             );
-            let recovered = fixture.probe(Duration::from_secs(5)).await.unwrap();
+            let recovered = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
             assert_eq!(recovered.1, initial.1, "{mode}");
             assert_eq!(
                 fixture.command_count(),
@@ -3130,7 +3126,7 @@ esac
             "#!/bin/sh\nexec cat \"${0%/*}/cargo-output\"\n",
             0o700,
         );
-        let result = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let result = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert!(result.1.is_empty(), "{result:?}");
         assert!(
             result
@@ -3169,8 +3165,8 @@ esac
             &root.join("rustup-home"),
             &root.join("inventory.json"),
             &[],
-            Duration::from_secs(5),
-            Duration::from_secs(5),
+            INVENTORY_LOCK_WAIT,
+            INVENTORY_SCAN_BUDGET,
         )
         .await
         .unwrap();
@@ -3201,7 +3197,8 @@ esac
             );
         }
         for child in children {
-            let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            let longest = 2 * (INVENTORY_LOCK_WAIT + INVENTORY_SCAN_BUDGET);
+            let output = tokio::time::timeout(longest, child.wait_with_output())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3222,20 +3219,17 @@ esac
     #[tokio::test]
     async fn inventory_reuses_and_invalidates_only_changed_toolchain() {
         let fixture = Fixture::new();
-        let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let initial = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(initial.1.len(), 6);
         assert_eq!(fixture.command_count(), 7);
-        assert_eq!(
-            fixture.probe(Duration::from_secs(5)).await.unwrap(),
-            initial
-        );
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), initial);
         assert_eq!(fixture.command_count(), 7);
         std::fs::write(
             fixture.home.join("toolchains/tc-b/lib/rustlib/components"),
             b"clippy-test-host\n",
         )
         .unwrap();
-        let changed = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let changed = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert!(!changed.1.contains(&"tc-b:rustfmt".to_owned()));
         assert!(changed.1.contains(&"tc-a:rustfmt".to_owned()));
         assert_eq!(
@@ -3250,7 +3244,7 @@ esac
             b"manifest-version = '3'\n",
         )
         .unwrap();
-        fixture.probe(Duration::from_secs(5)).await.unwrap();
+        fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(
             fixture.command_count(),
             11,
@@ -3342,7 +3336,7 @@ esac
 "#,
             0o700,
         );
-        let first = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let first = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert!(first.1.is_empty());
         let cache: RustupInventoryCache =
             serde_json::from_slice(&std::fs::read(&fixture.cache).unwrap()).unwrap();
@@ -3352,7 +3346,7 @@ esac
             "never-started entries must remain missing: {first:?}"
         );
         assert_eq!(fixture.command_count(), 2);
-        let next = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let next = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(next.1, ["tc-b:clippy", "tc-c:clippy"]);
         assert_eq!(
             fixture.command_count(),
@@ -3365,7 +3359,7 @@ esac
     async fn inventory_changed_during_scan_and_unreadable_metadata_fail_closed() {
         let fixture = Fixture::new();
         std::fs::write(fixture.directory.path().join("mutate"), b"1").unwrap();
-        let error = fixture.probe(Duration::from_secs(5)).await.unwrap_err();
+        let error = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap_err();
         assert!(error.to_string().contains("changed during inventory scan"));
         assert!(
             std::fs::read(&fixture.cache).unwrap().is_empty(),
@@ -3375,7 +3369,7 @@ esac
         let metadata = fixture.home.join("toolchains/tc-a/lib/rustlib/components");
         std::fs::rename(&metadata, metadata.with_extension("saved")).unwrap();
         std::fs::create_dir(&metadata).unwrap();
-        assert!(fixture.probe(Duration::from_secs(5)).await.is_err());
+        assert!(fixture.probe(INVENTORY_SCAN_BUDGET).await.is_err());
         assert_eq!(
             fixture.command_count(),
             0,
@@ -3390,7 +3384,7 @@ esac
         let first = fixture.directory.path().join("linked-first");
         std::fs::rename(&link, &first).unwrap();
         std::os::unix::fs::symlink(&first, &link).unwrap();
-        fixture.probe(Duration::from_secs(5)).await.unwrap();
+        fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         let second = fixture.directory.path().join("linked-second");
         std::fs::create_dir_all(second.join("bin")).unwrap();
         std::fs::create_dir_all(second.join("lib/rustlib")).unwrap();
@@ -3398,7 +3392,7 @@ esac
         std::fs::write(second.join("lib/rustlib/components"), b"clippy-test-host\n").unwrap();
         std::fs::rename(&link, fixture.directory.path().join("previous-link")).unwrap();
         std::os::unix::fs::symlink(second, &link).unwrap();
-        let result = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let result = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert!(!result.1.contains(&"tc-a:rustfmt".to_owned()));
         assert_eq!(fixture.command_count(), 9);
     }
@@ -3411,10 +3405,10 @@ esac
             "#!/bin/sh\nroot=${0%/*}\nprintf command >> \"$root/commands\"\nprintf unavailable >&2\nexit 7\n",
             0o700,
         );
-        let first = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let first = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert!(first.0.is_empty() && first.1.is_empty());
         assert!(first.2[0].contains("unavailable"));
-        assert_eq!(fixture.probe(Duration::from_secs(5)).await.unwrap(), first);
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), first);
         assert_eq!(
             std::fs::read_to_string(fixture.directory.path().join("commands")).unwrap(),
             "command"
@@ -3447,7 +3441,7 @@ esac
     async fn inventory_corruption_and_future_timestamp_cannot_reuse_facts() {
         let fixture = Fixture::new();
         std::fs::write(&fixture.cache, b"truncated cache").unwrap();
-        let observed = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        let observed = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(observed.1.len(), 6);
         assert_eq!(
             fixture.command_count(),
@@ -3458,10 +3452,10 @@ esac
             serde_json::from_slice(&std::fs::read(&fixture.cache).unwrap()).unwrap();
         cache.entries.get_mut("tc-a").unwrap().checked_at = i64::MAX;
         std::fs::write(&fixture.cache, serde_json::to_vec(&cache).unwrap()).unwrap();
-        fixture.probe(Duration::from_secs(5)).await.unwrap();
+        fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
         assert_eq!(fixture.command_count(), 9);
         std::fs::write(&fixture.cache, vec![b'x'; INVENTORY_CACHE_LIMIT + 1]).unwrap();
-        assert!(fixture.probe(Duration::from_secs(5)).await.is_err());
+        assert!(fixture.probe(INVENTORY_SCAN_BUDGET).await.is_err());
         assert_eq!(
             fixture.command_count(),
             9,
