@@ -1849,6 +1849,20 @@ wait
             bogus == "/data/tmp" || bogus == "/tmp",
             "a non-directory $TMPDIR must be rejected, got {bogus:?}"
         );
+
+        // The worker's capability report finds the same base without a shell.
+        for tmpdir in [
+            None,
+            Some(""),
+            Some(real),
+            Some("/nonexistent-rch-tmpdir-xyz"),
+        ] {
+            assert_eq!(
+                crate::cargo_home_base(tmpdir.map(std::ffi::OsStr::new)),
+                PathBuf::from(run(tmpdir)),
+                "{tmpdir:?}"
+            );
+        }
     }
 
     /// Issue #182: a worker whose temp base belongs to another user runs

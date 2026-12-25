@@ -18,7 +18,8 @@ use crate::admission::{
     rustup_component_capability_mismatch, toolchain_from_command_text,
 };
 use crate::disk_pressure::{
-    DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection, PressureState,
+    BuildDisk, DiskCapacityObservation, DiskHeadroomAdmission, DiskHeadroomAvailability,
+    DiskHeadroomRejection, PressureState,
 };
 #[cfg(test)]
 use crate::metrics::selection_reason_label;
@@ -80,7 +81,8 @@ const TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const WARM_WORKER_SAMPLE_WAIT: Duration = Duration::from_secs(3);
 /// How long after a worker's last good health probe a waiting build still
 /// counts on it (bd-6h6nr). Of 136 outages on one dispatcher, half were over
-/// within 85 s and the longest took 591 s.
+/// within 85 s and the longest took 591 s. A bypass that can end by itself gets
+/// as long, from its first failure (bd-b7wsp).
 const WAITED_OUT_OUTAGE: Duration = Duration::from_secs(600);
 
 /// Weights for the selection scoring algorithm (legacy compatibility).
@@ -913,7 +915,8 @@ impl WorkerSelector {
     }
 
     /// Whether this worker has disk for a build with the smallest budget there
-    /// is. No other build can fit where that one does not (bd-8u95x).
+    /// is, on either of its disks if it reports two. No other build can fit
+    /// where that one does not (bd-8u95x).
     pub(crate) async fn smallest_build_disk(
         &self,
         worker: &WorkerState,
@@ -927,8 +930,13 @@ impl WorkerSelector {
             min_free_bytes: self.disk_floor_gib().saturating_mul(gib),
             warm_policy: None,
         };
-        self.budget_disk_availability(worker, worker_id, budget)
-            .await
+        let sample = worker.admission_disk_capacity().await;
+        let on = |disk| {
+            let sample = sample.clone();
+            let sample = sample.map(|sample| sample.on(Some(disk)).without_cargo_cache());
+            self.disk_availability(worker_id, &Self::disk_admission(budget, sample))
+        };
+        on(BuildDisk::Projects).or_sooner(on(BuildDisk::Staging))
     }
 
     /// A warm allowance is specific to this endpoint and remains conditional
@@ -1004,30 +1012,46 @@ impl WorkerSelector {
         worker_id: &str,
         request: &SelectionRequest,
     ) -> DiskHeadroomAvailability {
-        let endpoint = worker.endpoint_snapshot().await;
-        let Some(budget) = self.build_disk_budget_for_endpoint(request, &endpoint) else {
+        let Some(disk) = self.request_disk_admission(worker, request).await else {
             return DiskHeadroomAvailability::Available;
         };
-        self.budget_disk_availability(worker, worker_id, budget)
-            .await
+        self.disk_availability(worker_id, &disk)
     }
 
-    async fn budget_disk_availability(
+    fn disk_availability(
+        &self,
+        worker_id: &str,
+        disk: &DiskHeadroomAdmission,
+    ) -> DiskHeadroomAvailability {
+        match &self.build_history {
+            Some(history) => history.disk_headroom_availability(worker_id, disk),
+            None => DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown),
+        }
+    }
+
+    /// What the request needs on this worker, with a sample of the disks that
+    /// it writes to there. `None` if it has no disk budget.
+    async fn request_disk_admission(
         &self,
         worker: &WorkerState,
-        worker_id: &str,
-        budget: rch_common::BuildDiskBudget,
-    ) -> DiskHeadroomAvailability {
-        let Some(history) = &self.build_history else {
-            return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
-        };
-        let disk = Self::disk_admission(worker, budget).await;
-        history.disk_headroom_availability(worker_id, &disk)
+        request: &SelectionRequest,
+    ) -> Option<DiskHeadroomAdmission> {
+        let endpoint = worker.endpoint_snapshot().await;
+        let budget = self.build_disk_budget_for_endpoint(request, &endpoint)?;
+        let disk = self
+            .source_topology_for_worker(request, &endpoint.config)
+            .ok()
+            .map(|topology| BuildDisk::of(&topology, &endpoint.config));
+        let sample = worker.admission_disk_capacity().await;
+        Some(Self::disk_admission(
+            budget,
+            sample.map(|sample| sample.on(disk).for_command(request.command.as_deref())),
+        ))
     }
 
-    async fn disk_admission(
-        worker: &WorkerState,
+    fn disk_admission(
         budget: rch_common::BuildDiskBudget,
+        capacity: Option<DiskCapacityObservation>,
     ) -> DiskHeadroomAdmission {
         DiskHeadroomAdmission {
             requested_gib: u32::try_from(
@@ -1039,7 +1063,7 @@ impl WorkerSelector {
             floor_gib: budget
                 .min_free_bytes
                 .div_ceil(rch_common::BuildDiskBudget::GIB),
-            capacity: worker.admission_disk_capacity().await,
+            capacity,
             warm_policy: budget.warm_policy,
         }
     }
@@ -1051,15 +1075,14 @@ impl WorkerSelector {
         worker: &WorkerState,
         request: &SelectionRequest,
     ) -> bool {
-        let endpoint = worker.endpoint_snapshot().await;
-        let (Some(history), Some(budget)) = (
+        let (Some(history), Some(disk)) = (
             &self.build_history,
-            self.build_disk_budget_for_endpoint(request, &endpoint),
+            self.request_disk_admission(worker, request).await,
         ) else {
             return false;
         };
-        let disk = Self::disk_admission(worker, budget).await;
-        history.disk_filled_by_others(endpoint.config.id.as_str(), &disk)
+        let worker_id = worker.config.read().await.id.clone();
+        history.disk_filled_by_others(worker_id.as_str(), &disk)
     }
 
     async fn source_topology_mismatch(
@@ -2992,8 +3015,8 @@ impl WorkerSelector {
 
     /// Whether a worker this request may use has yet to report for the first
     /// time, or missed a probe without being declared down. A queued request
-    /// with nowhere else to run also sits out a short outage. Checks what
-    /// configuration already settles: the requested set, pinned-only drains,
+    /// with nowhere else to run also sits out a short outage or bypass. Checks
+    /// what configuration already settles: the requested set, pinned-only drains,
     /// exclusions and the OS gate. A worker that has reported before is also
     /// held to the tools it reported.
     async fn awaits_worker_report(
@@ -3020,7 +3043,8 @@ impl WorkerSelector {
                 && !worker.missed_probe_before_outage().await
                 && !(self.wait.queued
                     && self.wait.patient
-                    && worker.out_of_service_briefly(WAITED_OUT_OUTAGE).await)
+                    && (worker.out_of_service_briefly(WAITED_OUT_OUTAGE).await
+                        || pool.bypassed_briefly(&worker, WAITED_OUT_OUTAGE).await))
             {
                 continue;
             }
@@ -10792,6 +10816,169 @@ printf 'cargo 1.99.0\n'
         );
     }
 
+    /// bd-m4cd8: the Mac mini's share had 450 GiB free, but its isolated builds
+    /// waited because its own disk was short of room.
+    #[tokio::test]
+    async fn a_build_is_placed_by_the_disk_it_writes_to() {
+        let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+        selector.set_build_history(Arc::new(crate::history::BuildHistory::new(10)));
+        request.estimated_cores = 1;
+        request.command = None;
+        request.disk_headroom_gib = 64;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        let topology = |canonical: &str, alias: &str| {
+            Some(rch_common::SourceTopology {
+                canonical_root: canonical.into(),
+                alias_root: alias.into(),
+            })
+        };
+        let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        worker.config.write().await.remote_base = Some("/mnt/staging/rch".into());
+        for (projects_gb, staging_gb, told_apart, mirrored, isolated) in [
+            (51.0, 450.0, true, false, true),
+            (450.0, 51.0, true, true, false),
+            (51.0, 51.0, true, false, false),
+            (450.0, 450.0, true, true, true),
+            // One pool of free space, or a worker that does not say.
+            (51.0, 450.0, false, false, false),
+            (450.0, 51.0, false, false, false),
+            (450.0, 450.0, false, true, true),
+        ] {
+            let case = format!("{projects_gb} and {staging_gb} GiB, told apart: {told_apart}");
+            let mut caps = worker.capabilities().await;
+            caps.build_disk_free_gb = Some(projects_gb);
+            caps.build_disk_total_gb = Some(1000.0);
+            caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                root: "/mnt/staging/rch".into(),
+                free_gb: Some(staging_gb),
+                total_gb: Some(1000.0),
+            });
+            caps.separate_staging_disk_v1 =
+                told_apart.then(rch_common::types::SeparateStagingDisk::default);
+            worker.set_capabilities(caps).await;
+            for (isolated_source, fits) in [(false, mirrored), (true, isolated)] {
+                request.isolated_source = isolated_source;
+                // An isolated build names one staging root, which the worker's
+                // own replaces.
+                request.source_topology = if isolated_source {
+                    topology("/data/tmp/rch", "/data/tmp/rch")
+                } else {
+                    topology("/data/projects", "/dp")
+                };
+                let selected = selector.select(&pool, &request).await;
+                assert_eq!(
+                    selected.worker.is_some(),
+                    fits,
+                    "{case}, isolated: {isolated_source}, {:?}",
+                    selected.reason
+                );
+                // A queue hold is judged on the same disk (bd-8oubc).
+                assert_eq!(
+                    selector.disk_filled_by_others(&worker, &request).await,
+                    !fits,
+                    "{case}, isolated: {isolated_source}"
+                );
+            }
+        }
+
+        // The worker counts as full only if neither disk has room for anything.
+        for (projects_gb, staging_gb, available) in [
+            (10.0, 450.0, true),
+            (450.0, 10.0, true),
+            (10.0, 10.0, false),
+        ] {
+            let mut caps = worker.capabilities().await;
+            caps.build_disk_free_gb = Some(projects_gb);
+            caps.staging_disk.as_mut().unwrap().free_gb = Some(staging_gb);
+            caps.separate_staging_disk_v1 = Some(Default::default());
+            worker.set_capabilities(caps).await;
+            let smallest = selector
+                .smallest_build_disk(&worker, "active-project")
+                .await;
+            assert_eq!(
+                smallest == DiskHeadroomAvailability::Available,
+                available,
+                "{projects_gb} and {staging_gb} GiB: {smallest:?}"
+            );
+        }
+    }
+
+    /// bd-q7cdr: trj keeps its Cargo cache on a drive of its own. When that was
+    /// full, builds were still sent there and refused after the upload.
+    #[tokio::test]
+    async fn a_full_cargo_cache_drive_turns_away_only_builds_that_use_it() {
+        for remote_base in [None, Some("/mnt/staging/rch")] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            selector.set_build_history(Arc::new(crate::history::BuildHistory::new(10)));
+            request.estimated_cores = 1;
+            request.disk_headroom_gib = 64;
+            request.preferred_workers = vec![WorkerId::new("active-project")];
+            let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            worker.config.write().await.remote_base = remote_base.map(Into::into);
+            // Without the field, the cache is on a filesystem reported already,
+            // or the worker is older.
+            for (cache_gib, cache_fits) in [(Some(4), false), (Some(450), true), (None, true)] {
+                let mut caps = worker.capabilities().await;
+                caps.build_disk_free_gb = Some(450.0);
+                caps.build_disk_total_gb = Some(1000.0);
+                caps.staging_disk = remote_base.map(|root| rch_common::types::StagingDiskProbe {
+                    root: root.into(),
+                    free_gb: Some(450.0),
+                    total_gb: Some(1000.0),
+                });
+                caps.cargo_cache_disk_v1 =
+                    cache_gib.map(|free: u64| rch_common::types::BuildDiskReservation {
+                        free_bytes: free * rch_common::BuildDiskBudget::GIB,
+                        reserved_bytes: 0,
+                        floor_bytes: 0,
+                        written_bytes: 0,
+                    });
+                worker.set_capabilities(caps).await;
+                for (command, uses_cache) in [
+                    (Some("cargo test"), true),
+                    (Some("bun test"), false),
+                    (None, true),
+                ] {
+                    for isolated in [false, true] {
+                        let (canonical, alias) = if isolated {
+                            ("/data/tmp/rch", "/data/tmp/rch")
+                        } else {
+                            ("/data/projects", "/dp")
+                        };
+                        request.command = command.map(Into::into);
+                        request.isolated_source = isolated;
+                        request.source_topology = Some(rch_common::SourceTopology {
+                            canonical_root: canonical.into(),
+                            alias_root: alias.into(),
+                        });
+                        // An isolated build under a staging root of the
+                        // worker's own keeps its Cargo cache there as well.
+                        let elsewhere = isolated && remote_base.is_some();
+                        let selected = selector.select(&pool, &request).await;
+                        assert_eq!(
+                            selected.worker.is_some(),
+                            cache_fits || !uses_cache || elsewhere,
+                            "{remote_base:?}, {cache_gib:?} GiB, {command:?}, isolated: {isolated}, {:?}",
+                            selected.reason
+                        );
+                        // No queue hold can free that drive.
+                        assert_eq!(
+                            selector.disk_filled_by_others(&worker, &request).await,
+                            selected.worker.is_none()
+                        );
+                    }
+                }
+                // It still counts as a worker with room: other builds fit.
+                assert_eq!(
+                    selector
+                        .smallest_build_disk(&worker, "active-project")
+                        .await,
+                    DiskHeadroomAvailability::Available
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn staging_only_evidence_cannot_admit_an_unrelated_explicit_namespace() {
         let (pool, selector, mut request) = active_project_capacity_fixture().await;
@@ -16261,9 +16448,14 @@ printf 'cargo 1.99.0\n'
     }
 
     /// bd-6h6nr: a request that already waits sits out a short outage of a
-    /// worker it could use, however the worker went out of service.
+    /// worker it could use, however the worker went out of service. bd-b7wsp:
+    /// also a bypass that can end by itself, but none that needs somebody.
     #[tokio::test]
     async fn a_waiter_sits_out_a_short_outage_of_a_usable_worker() {
+        use rch_common::BypassFailureClass::{
+            CircuitBreaker, DiskInodePressure, ProcessObservation, Ssh, WorkerBinary,
+        };
+        use rch_common::bypass_record::{BypassRecord, BypassRecordStore};
         const MINUTE_MS: i64 = 60_000;
         let circuit = CircuitBreakerConfig::default();
         let refusals = [
@@ -16281,9 +16473,17 @@ printf 'cargo 1.99.0\n'
             "drained",
             "disabled",
             "quarantined",
+            "unconfirmed build",
+            "bypassed connection",
+            "bypassed circuit",
+            "canary",
+            "full disk",
+            "bypassed and drained",
         ] {
             for minutes_ago in [1, 20] {
                 let pool = WorkerPool::new();
+                let directory = tempfile::tempdir().unwrap();
+                let mut records = BypassRecordStore::with_path(directory.path().join("bypass"));
                 let state = make_worker("only", 4, 80.0);
                 prepare_fixture_worker(&state, Some("1.87.0"), PressureState::Healthy, "healthy")
                     .await;
@@ -16304,6 +16504,8 @@ printf 'cargo 1.99.0\n'
                         worker.half_open_circuit().await;
                         while worker.start_probe(&circuit).await {}
                     }
+                    // These workers still connect.
+                    "unconfirmed build" | "canary" | "full disk" | "bypassed and drained" => {}
                     _ => {
                         for _ in 0..circuit.failure_threshold {
                             worker
@@ -16312,14 +16514,28 @@ printf 'cargo 1.99.0\n'
                         }
                     }
                 }
-                match case {
-                    "drained" => worker.drain().await,
-                    "disabled" => worker.disable(Some("maintenance".into())).await,
-                    "quarantined" => {
-                        worker
-                            .enter_bypass(rch_common::BypassFailureClass::WorkerBinary)
-                            .await;
+                let bypass = match case {
+                    "quarantined" => Some(WorkerBinary),
+                    "unconfirmed build" | "canary" | "bypassed and drained" => {
+                        Some(ProcessObservation)
                     }
+                    "bypassed connection" => Some(Ssh),
+                    "bypassed circuit" => Some(CircuitBreaker),
+                    "full disk" => Some(DiskInodePressure),
+                    _ => None,
+                };
+                if let Some(class) = bypass {
+                    let began = u64::try_from(now - minutes_ago * MINUTE_MS).unwrap();
+                    records
+                        .upsert(BypassRecord::new("only", "host", "user", class, began))
+                        .unwrap();
+                    worker.enter_bypass(class).await;
+                }
+                pool.attach_bypass_store(Arc::new(tokio::sync::Mutex::new(records)));
+                match case {
+                    "drained" | "bypassed and drained" => worker.drain().await,
+                    "disabled" => worker.disable(Some("maintenance".into())).await,
+                    "canary" => worker.recover_to_canary().await.unwrap(),
                     _ => {}
                 }
                 let ask = async |pin: &str, queued: bool, patient: bool| {
@@ -16348,8 +16564,17 @@ printf 'cargo 1.99.0\n'
                     result.reason
                 };
                 let context = format!("{case}, {minutes_ago} min");
-                let sits_out =
-                    minutes_ago == 1 && ["connection", "circuit", "half-open"].contains(&case);
+                let sits_out = minutes_ago == 1
+                    && [
+                        "connection",
+                        "circuit",
+                        "half-open",
+                        "unconfirmed build",
+                        "bypassed connection",
+                        "bypassed circuit",
+                        "canary",
+                    ]
+                    .contains(&case);
                 let waiting = ask("only", true, true).await;
                 if sits_out {
                     assert_eq!(waiting, SelectionReason::AllWorkersBusy, "{context}");
@@ -20073,6 +20298,16 @@ printf 'cargo 1.99.0\n'
             w_x.release_slots(4).await;
         }
 
+        /// How long this thread has been ready to run without a CPU to run on.
+        /// Other work on a busy worker causes that, not the code a test times.
+        /// Sleeping and waiting for a lock are not part of it. Zero off Linux.
+        fn waited_for_cpu() -> Duration {
+            std::fs::read_to_string("/proc/thread-self/schedstat")
+                .ok()
+                .and_then(|stat| stat.split_whitespace().nth(1)?.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_nanos)
+        }
+
         #[tokio::test]
         async fn test_convergence_selection_latency_stays_within_10ms_budget() {
             let pool = WorkerPool::new();
@@ -20126,6 +20361,7 @@ printf 'cargo 1.99.0\n'
             };
             let request = make_selection_request("app");
 
+            let waited_before = waited_for_cpu();
             let start = Instant::now();
             for _ in 0..50 {
                 let res = selector
@@ -20133,10 +20369,12 @@ printf 'cargo 1.99.0\n'
                     .await;
                 assert!(res.worker.is_some());
             }
-            let mean_ms = start.elapsed().as_secs_f64() * 1000.0 / 50.0;
+            let elapsed = start.elapsed();
+            let waited = waited_for_cpu().saturating_sub(waited_before);
+            let mean_ms = elapsed.saturating_sub(waited).as_secs_f64() * 1000.0 / 50.0;
             assert!(
                 mean_ms < 10.0,
-                "closure-scoped selection must stay well within 10ms budget (observed mean {mean_ms:.3}ms)"
+                "closure-scoped selection must stay well within 10ms budget (observed mean {mean_ms:.3}ms, and {waited:?} of {elapsed:?} waiting for a CPU)"
             );
         }
     }

@@ -4,9 +4,15 @@
 //! process group keeps its entire reservation, even if its original leader
 //! disappeared or its numeric PID was reused. Only a complete census or a
 //! different verified boot can retire a record; age never grants authority.
+//!
+//! No record outlives its boot, so nothing here waits for the disk. A crash
+//! may leave the ledger unreadable; if it was last written before this boot,
+//! it holds no live record and counts as empty.
 
 use super::{Failure, Result};
-use rch_common::types::{BuildCpuReservation, BuildDiskBudget, BuildDiskReservation};
+use rch_common::types::{
+    BuildCpuReservation, BuildDiskBudget, BuildDiskReservation, SeparateStagingDisk,
+};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -15,11 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroU32;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESERVATIONS: usize = 4096;
@@ -382,6 +386,19 @@ fn private_directory(info: &Stat) -> Result<()> {
     Ok(())
 }
 
+/// Without a readable clock the answer is no, which keeps the file refused.
+fn written_before_this_boot(file: &File) -> bool {
+    let Some(booted) = crate::control_clock::continuous_ns()
+        .ok()
+        .and_then(|uptime| SystemTime::now().checked_sub(Duration::from_nanos(uptime)))
+    else {
+        return false;
+    };
+    file.metadata()
+        .and_then(|info| info.modified())
+        .is_ok_and(|written| written < booted)
+}
+
 struct Lock {
     descriptor: OwnedFd,
     identity: Stat,
@@ -569,8 +586,11 @@ impl Registry {
             ));
         }
         self.check_ledger(Some(&before))?;
-        let ledger: Ledger = serde_json::from_slice(&bytes)
-            .map_err(|_| Failure::unavailable("invalid worker disk ledger"))?;
+        let ledger: Ledger = match serde_json::from_slice(&bytes) {
+            Ok(ledger) => ledger,
+            Err(_) if written_before_this_boot(&file) => return Ok((Vec::new(), Some(before))),
+            Err(_) => return Err(Failure::unavailable("invalid worker disk ledger")),
+        };
         if ledger.version != 1 {
             return Err(Failure::unavailable("unrecognized worker disk ledger"));
         }
@@ -643,8 +663,9 @@ impl Registry {
         }
         let (name, mut file) = temporary
             .ok_or_else(|| Failure::unavailable("cannot reserve worker disk ledger staging"))?;
+        // Not synced: on a disk that stalls, that takes many seconds, under the
+        // lock that every other build on this worker waits for.
         file.write_all(&bytes)?;
-        file.sync_all()?;
         let staged = rustix::fs::fstat(&file).map_err(io::Error::from)?;
         private_regular(&staged)?;
         self.check_lock(lock)?;
@@ -663,7 +684,6 @@ impl Registry {
         )
         .map_err(io::Error::from)?;
         let published = rustix::fs::fstat(&file).map_err(io::Error::from)?;
-        rustix::fs::fsync(&self.descriptor).map_err(io::Error::from)?;
         self.check_lock(lock)?;
         self.check_ledger(Some(&published))?;
         Ok(())
@@ -915,14 +935,43 @@ pub(crate) struct BuildReservations {
     pub cpu: Option<BuildCpuReservation>,
     /// The target pools that clean-overlay builds use, each once.
     pub overlay_pools: Vec<String>,
+    /// Set if the staging root has free space of its own.
+    pub separate_staging: Option<SeparateStagingDisk>,
+    /// The shared Cargo cache's filesystem, if builds put nothing else there.
+    pub cargo_cache: Option<BuildDiskReservation>,
+}
+
+/// Where builds put their files on this worker.
+#[derive(Debug, Default)]
+pub(crate) struct BuildRoots {
+    pub projects: Vec<PathBuf>,
+    pub staging: Option<PathBuf>,
+    /// The folder of the shared Cargo cache. Isolated builds with a configured
+    /// staging root keep theirs under that root instead.
+    pub cargo_cache: Option<PathBuf>,
+}
+
+impl BuildRoots {
+    /// The staging root, if filling it takes nothing from a project root and
+    /// the other way round. Different device numbers do not show that: ZFS
+    /// datasets, Btrfs subvolumes and APFS volumes have their own and share
+    /// one pool. Only a share is known to have its space on another host.
+    fn separate_staging(&self, on_share: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+        self.staging.as_ref().filter(|staging| {
+            !self.projects.is_empty()
+                && on_share(staging)
+                && !self.projects.iter().any(|root| on_share(root))
+        })
+    }
 }
 
 /// Advisory only. Never create a registry, contend with an admission lock,
 /// or publish the census. The supervisor still admits under its own lock.
-pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReservations> {
+pub(crate) fn probe_build_reservations(roots: &BuildRoots) -> Result<BuildReservations> {
     probe_at(
         Registry::root_path(),
-        paths,
+        roots,
+        crate::cache::on_network,
         // The same count CPU admission uses. Without it, report disk alone.
         build_slots().ok(),
         Instant::now() + Duration::from_millis(250),
@@ -931,10 +980,12 @@ pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReserva
 
 fn probe_at(
     root: PathBuf,
-    paths: &[PathBuf],
+    roots: &BuildRoots,
+    on_share: impl Fn(&Path) -> bool,
     cpu_capacity: Option<u32>,
     deadline: Instant,
 ) -> Result<BuildReservations> {
+    let separate = roots.separate_staging(on_share);
     let cpu = |entries: &[Entry]| {
         cpu_capacity.map(|capacity| {
             let (capacity_slots, reserved_slots) = cpu_charges(entries, capacity);
@@ -944,16 +995,30 @@ fn probe_at(
             }
         })
     };
-    let idle = || BuildReservations {
-        cpu: cpu(&[]),
-        ..Default::default()
+    let shared: Vec<_> = (roots.projects.iter())
+        .chain(roots.staging.as_ref().filter(|_| separate.is_none()))
+        .cloned()
+        .collect();
+    let cargo_cache = |entries: &[Entry]| {
+        (roots.cargo_cache.as_ref())
+            .map(|cache| cargo_cache_row(cache, &shared, entries))
+            .transpose()
+            .map(Option::flatten)
+    };
+    let idle = || {
+        Ok(BuildReservations {
+            cpu: cpu(&[]),
+            separate_staging: separate.map(|_| SeparateStagingDisk::default()),
+            cargo_cache: cargo_cache(&[])?,
+            ..Default::default()
+        })
     };
     let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
-        return Ok(idle());
+        return idle();
     };
     let (mut entries, previous) = registry.read()?;
     if entries.is_empty() {
-        return Ok(idle());
+        return idle();
     }
     let mut heartbeat = || {
         if Instant::now() >= deadline {
@@ -965,14 +1030,27 @@ fn probe_at(
     let boot = boot_identity()?;
     retain_live(&mut entries, &boot, &process_snapshot(&mut heartbeat)?);
     heartbeat()?;
-    let free = super::scan::filesystem_sample(paths)?;
+    let mut disk = Vec::new();
+    let mut separate_staging = None;
+    if let Some(staging) = separate {
+        let free = super::scan::filesystem_sample(std::slice::from_ref(staging))?;
+        disk = reservation_rows(&entries, free);
+        separate_staging = Some(SeparateStagingDisk {
+            reservation_row: (!disk.is_empty()).then_some(0),
+        });
+    }
+    let free = super::scan::filesystem_sample(&shared)?;
+    disk.extend(reservation_rows(&entries, free));
+    let cargo_cache = cargo_cache(&entries)?;
     // Admission atomically replaces the ledger. Discard an observation that
     // raced a writer rather than combining two different snapshots.
     registry.check_ledger(previous.as_ref())?;
     heartbeat()?;
     Ok(BuildReservations {
         cpu: cpu(&entries),
-        disk: reservation_rows(&entries, free),
+        disk,
+        separate_staging,
+        cargo_cache,
         overlay_pools: (entries.into_iter())
             .filter_map(|entry| entry.overlay_pool)
             .collect::<BTreeSet<_>>()
@@ -981,18 +1059,37 @@ fn probe_at(
     })
 }
 
+/// The filesystem of `cache`, unless it is one that every build is judged on
+/// already. Admission charges each build that uses the cache its whole budget
+/// there too, so this is reported even while nothing is reserved on it.
+fn cargo_cache_row(
+    cache: &PathBuf,
+    shared: &[PathBuf],
+    entries: &[Entry],
+) -> Result<Option<BuildDiskReservation>> {
+    let builds = super::scan::filesystem_sample(shared)?;
+    let own = super::scan::filesystem_sample(std::slice::from_ref(cache))?;
+    Ok(own
+        .into_iter()
+        .find(|(device, _)| !builds.contains_key(device))
+        .map(|(device, free)| reservation_row(entries, device, free)))
+}
+
 fn reservation_rows(entries: &[Entry], free: Samples) -> Vec<BuildDiskReservation> {
     free.into_iter()
-        .filter_map(|(device, free_bytes)| {
-            let (floor_bytes, reserved, written) = reserved_on_device(entries, device, free_bytes);
-            (reserved + written > 0).then(|| BuildDiskReservation {
-                free_bytes,
-                reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
-                floor_bytes,
-                written_bytes: u64::try_from(written).unwrap_or(u64::MAX),
-            })
-        })
+        .map(|(device, free_bytes)| reservation_row(entries, device, free_bytes))
+        .filter(|row| row.reserved_bytes > 0 || row.written_bytes > 0)
         .collect()
+}
+
+fn reservation_row(entries: &[Entry], device: u64, free_bytes: u64) -> BuildDiskReservation {
+    let (floor_bytes, reserved, written) = reserved_on_device(entries, device, free_bytes);
+    BuildDiskReservation {
+        free_bytes,
+        reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
+        floor_bytes,
+        written_bytes: u64::try_from(written).unwrap_or(u64::MAX),
+    }
 }
 
 fn verify_devices(samples: &Samples, devices: &BTreeSet<u64>) -> Result<()> {
@@ -1779,9 +1876,19 @@ mod tests {
         let fixture = Fixture::new();
         let missing = fixture.root.join("absent");
         let deadline = Instant::now() + Duration::from_secs(5);
+        let probe = |root: PathBuf, cpu_capacity, deadline| {
+            probe_at(
+                root,
+                &BuildRoots::default(),
+                |_| false,
+                cpu_capacity,
+                deadline,
+            )
+        };
         let idle = |root: PathBuf| {
-            let report = probe_at(root, &[], Some(6), deadline).unwrap();
+            let report = probe(root, Some(6), deadline).unwrap();
             assert!(report.disk.is_empty());
+            assert_eq!(report.separate_staging, None);
             assert_eq!(
                 report.cpu,
                 Some(BuildCpuReservation {
@@ -1796,20 +1903,152 @@ mod tests {
         idle(root.clone());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
         fixture.write_bytes(b"corrupt");
-        assert!(probe_at(root.clone(), &[], Some(6), deadline).is_err());
+        assert!(probe(root.clone(), Some(6), deadline).is_err());
         assert_eq!(fixture.bytes(), b"corrupt");
         let before = fixture.write_entries(vec![Entry::from(&request(GIB, 0, &[7]))]);
-        let error = probe_at(root.clone(), &[], Some(6), Instant::now()).unwrap_err();
+        let error = probe(root.clone(), Some(6), Instant::now()).unwrap_err();
         assert!(error.detail.contains("deadline"));
         assert_eq!(fixture.bytes(), before);
         assert!(!root.join("lock").exists());
         // An unreadable CPU count leaves the disk report intact.
-        let report = probe_at(root.clone(), &[], None, deadline).unwrap();
+        let report = probe(root.clone(), None, deadline).unwrap();
         assert!(report.disk.is_empty());
         assert_eq!(report.cpu, None);
         // A build from another boot holds no slots.
         fixture.write_entries(vec![Entry::from(&cpu_request(3, 6, &[7]))]);
         idle(root.clone());
+    }
+
+    /// A build reports its room on one disk. The daemon can hold it to that
+    /// disk only if it knows which row belongs to the staging root (bd-m4cd8).
+    #[test]
+    fn a_staging_share_is_reported_apart_from_the_projects_disk() {
+        let fixture = Fixture::new();
+        let folder = |name: &str| {
+            let path = fixture.root.join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let both = BuildRoots {
+            projects: vec![folder("projects")],
+            staging: Some(folder("staging")),
+            cargo_cache: None,
+        };
+        let probe = |roots: &BuildRoots, shares: &[&str]| {
+            let on_share = |path: &Path| shares.iter().any(|share| path.ends_with(share));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            probe_at(
+                fixture.registry.root.clone(),
+                roots,
+                on_share,
+                Some(6),
+                deadline,
+            )
+            .unwrap()
+        };
+        let row = |reservation_row| Some(SeparateStagingDisk { reservation_row });
+        // Known before the first build, or that one is held to the wrong disk.
+        let idle = probe(&both, &["staging"]);
+        assert_eq!((idle.disk.len(), idle.separate_staging), (0, row(None)));
+
+        let samples = super::super::scan::filesystem_sample(&both.projects).unwrap();
+        let device = *samples.keys().next().unwrap();
+        let mut live = Entry::from(&request(3 * GIB, 2 * GIB, &[device]));
+        live.boot = boot_identity().unwrap();
+        live.group = rustix::process::getpgrp().as_raw_nonzero().get() as u64;
+        fixture.write_entries(vec![live.clone()]);
+        // The test's two folders are on one device, so both rows show the build.
+        let apart = probe(&both, &["staging"]);
+        assert_eq!(
+            (apart.disk.len(), apart.separate_staging),
+            (2, row(Some(0)))
+        );
+        let none: &[&str] = &[];
+        for shares in [none, &["projects"], &["projects", "staging"]] {
+            let report = probe(&both, shares);
+            assert_eq!(report.separate_staging, None, "{shares:?}");
+            assert_eq!(report.disk.len(), 1, "{shares:?}");
+            assert_eq!(report.disk[0].reserved_bytes, 3 * GIB, "{shares:?}");
+        }
+        for roots in [
+            BuildRoots {
+                projects: both.projects.clone(),
+                ..Default::default()
+            },
+            BuildRoots {
+                staging: both.staging.clone(),
+                ..Default::default()
+            },
+        ] {
+            let report = probe(&roots, &["staging"]);
+            assert_eq!(report.separate_staging, None, "{roots:?}");
+            assert_eq!(report.disk.len(), 1, "{roots:?}");
+        }
+        // A build elsewhere leaves both disks without a row.
+        live.devices = vec![device + 1];
+        fixture.write_entries(vec![live]);
+        let elsewhere = probe(&both, &["staging"]);
+        assert_eq!(
+            (elsewhere.disk.len(), elsewhere.separate_staging),
+            (0, row(None))
+        );
+    }
+
+    /// bd-q7cdr: trj keeps the Cargo cache on a drive of its own. Admission
+    /// charges it, but the report covered only the projects and staging roots,
+    /// so builds were refused after their upload.
+    #[test]
+    fn a_cargo_cache_on_its_own_filesystem_is_reported_even_without_builds() {
+        let fixture = Fixture::new();
+        let device_of = |path: &Path| {
+            let samples = super::super::scan::filesystem_sample(&[path.to_owned()]).unwrap();
+            *samples.keys().next().unwrap()
+        };
+        // A filesystem of its own on Linux and macOS.
+        let elsewhere = Path::new("/dev");
+        let (projects, cache) = (device_of(&fixture.root), device_of(elsewhere));
+        assert_ne!(projects, cache);
+        let probe = |cache: &Path, staging: Option<&Path>, on_share: bool| {
+            probe_at(
+                fixture.registry.root.clone(),
+                &BuildRoots {
+                    projects: vec![fixture.root.clone()],
+                    staging: staging.map(Path::to_owned),
+                    cargo_cache: Some(cache.to_owned()),
+                },
+                |path| on_share && path == elsewhere,
+                Some(6),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+        };
+        let reserved =
+            |report: &BuildReservations| report.cargo_cache.map(|row| row.reserved_bytes);
+        assert_eq!(reserved(&probe(elsewhere, None, false)), Some(0));
+        assert_eq!(reserved(&probe(&fixture.root, None, false)), None);
+
+        let mut live = Entry::from(&request(3 * GIB, 2 * GIB, &[projects]));
+        live.boot = boot_identity().unwrap();
+        live.group = rustix::process::getpgrp().as_raw_nonzero().get() as u64;
+        for (devices, on_projects, on_cache) in [
+            (vec![projects], 1, 0),
+            (vec![projects, cache], 1, 3 * GIB),
+            (vec![cache], 0, 3 * GIB),
+        ] {
+            live.devices = devices;
+            fixture.write_entries(vec![live.clone()]);
+            let report = probe(elsewhere, None, false);
+            // Every build is judged by `disk`, so the cache stays out of it.
+            assert_eq!(report.disk.len(), on_projects, "{:?}", live.devices);
+            assert_eq!(reserved(&report), Some(on_cache), "{:?}", live.devices);
+            // With the projects, or on a staging disk that all builds count on.
+            assert_eq!(reserved(&probe(&fixture.root, None, false)), None);
+            assert_eq!(reserved(&probe(elsewhere, Some(elsewhere), false)), None);
+            // On a share only isolated builds are judged by its row.
+            let share = probe(elsewhere, Some(elsewhere), true);
+            assert!(share.separate_staging.is_some());
+            assert_eq!(reserved(&share), Some(on_cache), "{:?}", live.devices);
+        }
     }
 
     #[test]
@@ -3346,6 +3585,52 @@ mod tests {
             assert_eq!(failure.reason, "monitor_unavailable");
             assert_eq!(fixture.bytes(), bytes);
         }
+    }
+
+    /// The ledger is not synced, so a crash may leave it empty or full of
+    /// zeros. That must not stop every build after the reboot.
+    #[test]
+    fn a_ledger_that_a_crash_left_unreadable_counts_as_empty_after_the_reboot() {
+        let admit = |fixture: &Fixture| {
+            fixture.registry.admit_with(
+                &request(GIB, 0, &[1]),
+                &mut || Ok((Samples::from([(1, 2 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600])),
+            )
+        };
+        let written_long_ago = |fixture: &Fixture| {
+            File::options()
+                .write(true)
+                .open(fixture.registry.root.join("ledger.json"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(86_400))
+                .unwrap();
+        };
+        for torn in [Vec::new(), vec![0; 300], b"{\"version\":1,\"entr".to_vec()] {
+            let fixture = Fixture::new();
+            fixture.write_bytes(&torn);
+            // Nothing in this boot leaves it like that, so it is refused.
+            assert_eq!(admit(&fixture).err().unwrap().reason, "monitor_unavailable");
+            assert_eq!(fixture.bytes(), torn);
+            written_long_ago(&fixture);
+            admit(&fixture).unwrap();
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].group, 500);
+        }
+
+        // A readable ledger keeps its live entries, however old it is, and a
+        // version this program does not know stays refused.
+        let fixture = Fixture::new();
+        let mut other = request(2 * GIB, 0, &[1]);
+        other.group = 600;
+        fixture.write_entries(vec![Entry::from(&other)]);
+        written_long_ago(&fixture);
+        assert_eq!(admit(&fixture).err().unwrap().reason, "admission");
+        fixture.write_bytes(br#"{"version":2,"entries":[]}"#);
+        written_long_ago(&fixture);
+        assert_eq!(admit(&fixture).err().unwrap().reason, "monitor_unavailable");
     }
 
     #[test]

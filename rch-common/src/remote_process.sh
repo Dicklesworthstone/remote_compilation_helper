@@ -596,10 +596,11 @@ rch_remote_cancel_loaded() (
         0) [ "$rch_kill_sent" = 1 ] || return 0;;
         1) ;;
         2)
-            # Unknown proves neither authority nor death; V1 KILL needs a leader.
+            # Unknown proves neither authority nor death. Each V1 KILL needs a
+            # leader; without one the supervisor only looks again.
             if [ "$rch_kill_sent" = 0 ]; then
                 [ "${rch_identified:-0}" = 1 ] || return 43
-                [ "${rch_scope_bound:-0}" = 1 ] || rch_posix_signal_authorized KILL || return 44
+                [ "${rch_scope_bound:-0}:$rch_external_cancel" != 0:1 ] || rch_posix_signal_authorized KILL || return 44
             fi
             rch_mode=kill;;
         *) return 44;;
@@ -634,10 +635,10 @@ rch_remote_cancel_loaded() (
     fi
     case "$rch_kill_status" in 0|43) ;; *) return "$rch_kill_status";; esac
     rch_last_state=2
-    # Start retries for 2 * scale seconds; each full census retains the
-    # shared cancel deadline. Unknown evidence never confirms cleanup.
+    # Retry for 2 * scale seconds; the supervisor for 10, since giving up loses
+    # the result. A census keeps the shared deadline; unknown never confirms.
     rch_observation_clock_checked || return 44
-    rch_timing_budget 200
+    rch_timing_budget $((1000 - rch_external_cancel * 800))
     rch_settle_deadline=$((rch_observation_now + rch_timing_scaled))
     rch_settle_previous=-1
     while :; do
@@ -651,7 +652,7 @@ rch_remote_cancel_loaded() (
         case $rch_last_state in
             0) return 0;;
             1) ;;
-            2) [ "$rch_kill_status" = 0 ] || return 43;;
+            2) [ "$rch_kill_status:$rch_external_cancel" != 43:1 ] || return 43;;
             *) return 44;;
         esac
         rch_settle_previous=$rch_observation_now

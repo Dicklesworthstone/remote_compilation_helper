@@ -45,6 +45,7 @@
 
 use crate::remediation_config::PooledTargetConfig;
 use crate::stale_target_reap::is_safe_gc_base;
+use std::path::PathBuf;
 
 /// Historical sources of persistent state in project mirrors (bd-7442e).
 /// A name match carries no information about ownership or current excludes.
@@ -272,6 +273,26 @@ pub fn remote_cargo_home_base_prelude() -> String {
          [ -d \"${{{var}}}\" ] || {var}=/tmp",
         var = RCH_CARGO_HOME_BASE_VAR
     )
+}
+
+/// The base [`remote_cargo_home_base_prelude`] picks, for a program that runs
+/// on the worker in the same login environment as its builds.
+#[must_use]
+pub fn cargo_home_base(tmpdir: Option<&std::ffi::OsStr>) -> PathBuf {
+    tmpdir
+        .into_iter()
+        .chain([std::ffi::OsStr::new("/data/tmp")])
+        .map(PathBuf::from)
+        .find(|base| base.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Whether a build of `command` gets the worker's shared Cargo cache, and so
+/// needs room on its filesystem. This includes commands that only name a file
+/// such as `cargo_bridge.c`: the worker prepares the cache for them too.
+#[must_use]
+pub fn uses_cargo_cache(command: &str) -> bool {
+    command.contains("cargo")
 }
 
 /// The shell expression (referencing the variable set by

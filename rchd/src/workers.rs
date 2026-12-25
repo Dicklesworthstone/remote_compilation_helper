@@ -5,8 +5,8 @@
 use crate::DaemonContext;
 use crate::admission::{ExecutionRequirements, TOOLCHAIN_PREFLIGHT_TTL};
 use crate::disk_pressure::{
-    DiskCapacityObservation, DiskPressurePolicyConfig, DiskSlotPolicy, PressureAssessment,
-    PressureState, refresh_pressure_policy,
+    BuildDisk, DiskCapacityObservation, DiskPressurePolicyConfig, DiskSlotPolicy,
+    PressureAssessment, PressureState, refresh_pressure_policy,
 };
 use crate::health::probe_worker_capabilities_until;
 use rch_common::bypass_record::AdminDisableStore;
@@ -1271,6 +1271,8 @@ enum HoldReport {
 pub(crate) struct RefusedDiskPlacement {
     pub growth_gib: u32,
     pub floor_gib: u64,
+    /// The one disk it was admitted on, if the worker reports two.
+    pub disk: Option<BuildDisk>,
     pub placed_at: Instant,
 }
 
@@ -1303,6 +1305,7 @@ impl ForeignDiskHold {
             self.recorded_at,
             self.refused.growth_gib,
             self.refused.floor_gib,
+            self.refused.disk,
         ) else {
             return;
         };
@@ -3050,16 +3053,17 @@ impl WorkerState {
             .foreign_disk_hold
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let withheld_gib = held
-            .filter(|held| held.charged(Instant::now(), endpoint_generation))
-            .map_or(0, |held| held.withheld_gib);
-        sample.withholding(withheld_gib)
+        match held.filter(|held| held.charged(Instant::now(), endpoint_generation)) {
+            Some(held) => sample.withholding(held.withheld_gib, held.refused.disk),
+            None => sample,
+        }
     }
 
     /// Charge admission with space other dispatchers hold on this endpoint,
     /// inferred from its prelaunch refusal of a build this daemon placed
     /// there. Both a charged hold and a new one are lower bounds, so the
-    /// larger stays.
+    /// larger stays, unless they are for the worker's two disks: only the
+    /// newer one is kept then.
     pub(crate) async fn hold_foreign_disk_reservations(
         &self,
         endpoint: &WorkerEndpointSnapshot,
@@ -3078,7 +3082,10 @@ impl WorkerState {
             .foreign_disk_hold
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let previous = hold.filter(|held| held.endpoint_generation == endpoint_generation);
+        let previous = hold.filter(|held| {
+            held.endpoint_generation == endpoint_generation
+                && BuildDisk::may_share(held.refused.disk, refused.disk)
+        });
         let charged = previous.filter(|held| held.charged(now, endpoint_generation));
         let charged_gib = charged.map_or(0, |held| held.withheld_gib);
         let misled = previous.is_some_and(|held| held.misled(refused.placed_at));
@@ -4024,6 +4031,46 @@ impl WorkerPool {
             .bypass_store
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(store);
+    }
+
+    /// Whether this worker's temporary bypass began within `grace` and can end
+    /// by itself (bd-b7wsp). One build whose end nobody confirmed bypasses its
+    /// worker until two probes and a canary pass: 41 to 118 s in 20 of 22 cases
+    /// on one dispatcher. A full disk, a wrong binary or a missing tool usually
+    /// lasts until somebody acts.
+    pub(crate) async fn bypassed_briefly(&self, worker: &WorkerState, grace: Duration) -> bool {
+        let lifecycle = worker.lifecycle().await;
+        if lifecycle.admin != AdminIntent::Active
+            || !matches!(
+                lifecycle.eligibility,
+                EligibilityState::TemporaryBypass | EligibilityState::RecoveredPendingCanary
+            )
+        {
+            return false;
+        }
+        let id = worker.config.read().await.id.clone();
+        let Some(store) = self
+            .bypass_store
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        // Somebody is writing a record, perhaps this one. Never make a
+        // selection wait for that: the build asks again with its next poll.
+        let Ok(store) = store.try_lock() else {
+            return true;
+        };
+        let now = u64::try_from(current_unix_ms()).unwrap_or(0);
+        store.get(id.as_str()).is_some_and(|record| {
+            matches!(
+                record.failure_class,
+                BypassFailureClass::ProcessObservation
+                    | BypassFailureClass::Ssh
+                    | BypassFailureClass::CircuitBreaker
+            ) && Duration::from_millis(now.saturating_sub(record.first_failure_unix_ms)) <= grace
+        })
     }
 
     /// Honor only durable, explicit deadlines. Publish recovery quarantine
@@ -10208,6 +10255,7 @@ mod tests {
             let placement = RefusedDiskPlacement {
                 growth_gib: 20,
                 floor_gib: 10,
+                disk: None,
                 placed_at,
             };
             assert!(
@@ -10276,6 +10324,85 @@ mod tests {
         assert_eq!(reported(&worker, 1).await, 0);
         assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
         assert_eq!(reported(&worker, 1).await, 46);
+    }
+
+    /// bd-m4cd8: a refusal under the staging share says nothing about the
+    /// projects disk of the same worker, nor the other way round.
+    #[tokio::test]
+    async fn a_disk_hold_keeps_builds_off_the_refused_disk_only() {
+        use crate::disk_pressure::DiskHeadroomAdmission;
+        use rch_common::types::{BuildCpuReservation, SeparateStagingDisk, StagingDiskProbe};
+        let (projects, staging) = (Some(BuildDisk::Projects), Some(BuildDisk::Staging));
+        let mut config = recovered_worker_config("two-disks", 8);
+        config.remote_base = Some("/mnt/share/rch".into());
+        let report = |told_apart: bool| WorkerCapabilities {
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            staging_disk: Some(StagingDiskProbe {
+                root: "/mnt/share/rch".into(),
+                free_gb: Some(75.0),
+                total_gb: Some(900.0),
+            }),
+            separate_staging_disk_v1: told_apart.then(SeparateStagingDisk::default),
+            // Shows that the worker's ledger was read.
+            build_cpu_reservation_v1: Some(BuildCpuReservation {
+                capacity_slots: 8,
+                reserved_slots: 0,
+            }),
+            ..Default::default()
+        };
+        // Whether 20 GiB above a floor of 10 fit on each disk, and on both.
+        let fits = async |worker: &WorkerState| {
+            let sample = worker.admission_disk_capacity().await.unwrap();
+            [projects, staging, None].map(|disk| {
+                let build = DiskHeadroomAdmission {
+                    requested_gib: 20,
+                    floor_gib: 10,
+                    capacity: Some(sample.clone().on(disk)),
+                    warm_policy: None,
+                };
+                build.check("two-disks", 0).is_ok()
+            })
+        };
+        let refuse = async |worker: &WorkerState, disk, withheld_gib| {
+            let endpoint = worker.endpoint_snapshot().await;
+            let refused = RefusedDiskPlacement {
+                growth_gib: 20,
+                floor_gib: 10,
+                disk,
+                placed_at: Instant::now(),
+            };
+            assert!(
+                worker
+                    .hold_foreign_disk_reservations(&endpoint, withheld_gib, refused)
+                    .await
+            );
+        };
+        for (told_apart, disk, after) in [
+            (true, projects, [false, true, false]),
+            (true, staging, [true, false, false]),
+            (true, None, [false; 3]),
+            (false, None, [false; 3]),
+        ] {
+            let worker = WorkerState::new(config.clone());
+            worker.set_capabilities(report(told_apart)).await;
+            assert_eq!(fits(&worker).await, [true; 3]);
+            refuse(&worker, disk, 46).await;
+            assert_eq!(fits(&worker).await, after, "{told_apart} {disk:?}");
+            worker.set_capabilities(report(told_apart)).await;
+            assert_eq!(fits(&worker).await, [true; 3], "the ledger has room");
+        }
+
+        // The larger of two guesses stays only if both are about one disk.
+        let worker = WorkerState::new(config);
+        worker.set_capabilities(report(true)).await;
+        refuse(&worker, projects, 60).await;
+        refuse(&worker, projects, 46).await;
+        let held = || worker.foreign_disk_hold.lock().unwrap().unwrap();
+        assert_eq!((held().withheld_gib, held().refused.disk), (60, projects));
+        refuse(&worker, staging, 46).await;
+        assert_eq!((held().withheld_gib, held().refused.disk), (46, staging));
+        assert_eq!(fits(&worker).await, [true, false, false]);
     }
 
     #[tokio::test]

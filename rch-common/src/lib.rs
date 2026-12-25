@@ -352,8 +352,9 @@ pub use force_resync::{
 };
 #[cfg(feature = "full")]
 pub use gc_roots::{
-    RCH_CARGO_CACHE_PREFIX, RCH_CARGO_HOME_BASE_VAR, RCH_CARGO_HOME_PREFIX,
+    RCH_CARGO_CACHE_PREFIX, RCH_CARGO_HOME_BASE_VAR, RCH_CARGO_HOME_PREFIX, cargo_home_base,
     remote_cargo_cache_expr, remote_cargo_home_base_prelude, remote_cargo_home_expr,
+    uses_cargo_cache,
 };
 #[cfg(feature = "logging")]
 pub use logging::{LogConfig, LogFormat, LoggingGuards, init_logging, init_logging_with_layer};

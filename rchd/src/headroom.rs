@@ -18,6 +18,7 @@
 
 #![allow(dead_code)] // Initial integration; consumers land in follow-on beads.
 
+use crate::disk_pressure::BuildDisk;
 use crate::history::BuildHistory;
 use rch_common::footprints::{FootprintRecord, FootprintReset, FootprintScope, FootprintSource};
 use rch_common::{BuildDiskObservation, BuildDiskPool, BuildLocation, WorkerId};
@@ -324,9 +325,15 @@ impl HeadroomEstimator {
     /// (explicit `disk_headroom_gib`, recovered-build priors, and pending
     /// learned footprints) with any non-overlapping manual reservations.
     pub async fn total_reserved_for_worker(&self, worker_id: &WorkerId) -> f64 {
+        self.reserved_on_disk(worker_id, None).await
+    }
+
+    /// The part of [`Self::total_reserved_for_worker`] that takes room from
+    /// `disk`. A build whose disk is not known counts on both.
+    async fn reserved_on_disk(&self, worker_id: &WorkerId, disk: Option<BuildDisk>) -> f64 {
         let mut by_build: HashMap<u64, f64> = self
             .history
-            .active_disk_reservations_for_worker(worker_id.as_str())
+            .active_disk_reservations_for_worker(worker_id.as_str(), disk)
             .into_iter()
             .map(|(build_id, reserved_gb, _)| (build_id, reserved_gb))
             .collect();
@@ -384,15 +391,18 @@ impl HeadroomEstimator {
     /// Compute a headroom score for worker selection scoring (0.0-1.0).
     ///
     /// Returns 1.0 if the worker has ample headroom (>2x required),
-    /// scales linearly down to 0.0 at the minimum threshold.
-    pub async fn headroom_score(
+    /// scales linearly down to 0.0 at the minimum threshold. `disk` is the one
+    /// that `disk_free_gb` was measured on, if the worker has two: what builds
+    /// hold on the other one takes nothing from it.
+    pub(crate) async fn headroom_score(
         &self,
         worker_id: &WorkerId,
         project_id: &str,
         disk_free_gb: f64,
+        disk: Option<BuildDisk>,
     ) -> f64 {
         let estimate = self.estimate_build_headroom(project_id);
-        let reserved = self.total_reserved_for_worker(worker_id).await;
+        let reserved = self.reserved_on_disk(worker_id, disk).await;
         let effective_free = disk_free_gb - reserved;
         let required = estimate.expected_gb + self.config.floor_free_gb;
 
@@ -1984,7 +1994,7 @@ mod tests {
         // 100GB free, need ~11.5GB (1.5GB estimate + 10GB floor)
         // ratio = 100/11.5 ≈ 8.7, score = 8.7/2 capped at 1.0
         let score = estimator
-            .headroom_score(&WorkerId::new("w1"), "proj-i", 100.0)
+            .headroom_score(&WorkerId::new("w1"), "proj-i", 100.0, None)
             .await;
         assert!((score - 1.0).abs() < f64::EPSILON);
     }
@@ -2001,7 +2011,7 @@ mod tests {
         // 20GB free, need ~17.5GB (7.5GB estimate + 10GB floor)
         // ratio = 20/17.5 ≈ 1.14, score = 1.14/2 ≈ 0.57
         let score = estimator
-            .headroom_score(&WorkerId::new("w1"), "proj-j", 20.0)
+            .headroom_score(&WorkerId::new("w1"), "proj-j", 20.0, None)
             .await;
         assert!(score > 0.4);
         assert!(score < 0.7);
@@ -2019,7 +2029,7 @@ mod tests {
         // 5GB free, need ~25GB (15GB estimate + 10GB floor)
         // ratio = 5/25 = 0.2, score = 0.2/2 = 0.1
         let score = estimator
-            .headroom_score(&WorkerId::new("w1"), "proj-k", 5.0)
+            .headroom_score(&WorkerId::new("w1"), "proj-k", 5.0, None)
             .await;
         assert!(score < 0.15);
     }

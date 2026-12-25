@@ -1616,6 +1616,11 @@ fn with_streamed_gc_roots(bases: &[&str], registry: &str, script: &str) -> Strin
     )
 }
 
+/// How long one sweep may measure its candidates. The daemon ends a sweep after
+/// half its interval, 600 s at the usual 20 minutes, and the discovery walk of
+/// a network share needs up to 200 s of that.
+const MEASURE_SECS: u32 = 240;
+
 fn worker_sweep_script(
     roots: DiscoveryRoots<'_>,
     idle_minutes: u64,
@@ -1679,7 +1684,10 @@ fn worker_sweep_script(
     // dir's own mtime via `date -r` (portable across GNU/BSD, and cargo
     // touches the target root constantly during builds, so it is a good
     // recency proxy — the `-mmin` tree walk remains the safety authority);
-    // sizes come from `du -sk`. Every candidate is measured once, after the
+    // sizes come from the worker program, which reads a network share with
+    // many readers and stops in time (bd-fh4ww), or from `du -sk` where it is
+    // too old for that. A folder it did not finish has no row: the pass does
+    // not count it and cannot evict it. Every candidate is measured once, after the
     // TTL passes removed theirs, and each root's pass adds up those in its own
     // scope which still exist: measuring them again for every root ran `du`
     // over the shared temp base's caches up to 1,400 times in one sweep.
@@ -1689,12 +1697,18 @@ fn worker_sweep_script(
         Some(cap_kb) => format!(
             "if [ {cap_kb} -gt 0 ] && __tmpf3=$(rch_gc_mktemp); then \
                __gc_select \"$__tmpf3\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"rch_target_*\"; \
-               while IFS= read -r d; do \
-                 [ -d \"$d\" ] || continue; \
-                 __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
-                 __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
-                 printf '%s %s %s\\n' \"$__n\" \"$__k\" \"$d\" >> \"$__gc_sizes\"; \
-               done < \"$__tmpf3\"; \
+               if [ -n \"${{__gc_snapshot_worker:-}}\" ] && \
+                 __m=$(\"$__gc_snapshot_worker\" cache-inventory sizes {MEASURE_SECS} < \"$__tmpf3\" 2>&1 >> \"$__gc_sizes\" 8>&-); then \
+                 [ -z \"$__m\" ] || printf '%s\\n' \"$__m\"; \
+               else \
+                 : > \"$__gc_sizes\"; \
+                 while IFS= read -r d; do \
+                   [ -d \"$d\" ] || continue; \
+                   __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
+                   __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
+                   printf '%s %s %s\\n' \"$__n\" \"$__k\" \"$d\" >> \"$__gc_sizes\"; \
+                 done < \"$__tmpf3\"; \
+               fi; \
                rm -f \"$__tmpf3\"; \
              fi; "
         ),
@@ -8507,6 +8521,13 @@ esac
     #[cfg(unix)]
     #[test]
     fn a_sweep_measures_a_shared_cache_once_and_still_applies_each_budget() {
+        // An older worker refuses the request, so the sweep runs `du` itself.
+        check_a_sweep_measures_a_shared_cache_once("exit 74");
+        check_a_sweep_measures_a_shared_cache_once("tee -a \"$LOG\" | \"$WORKER\" \"$@\"; exit");
+    }
+
+    #[cfg(unix)]
+    fn check_a_sweep_measures_a_shared_cache_once(sizes: &str) {
         use std::process::Command;
 
         let fixture = posix_inventory_fixture();
@@ -8542,6 +8563,14 @@ esac
                 .parse::<u64>()
                 .unwrap();
         }
+        let worker = base.join("rch-wkr");
+        let run_sizes = |sizes: &str| {
+            let program = format!(
+                "#!/bin/sh\nif [ \"$2\" = sizes ]; then {sizes}; fi\nexec \"$WORKER\" \"$@\"\n"
+            );
+            crate::testing::write_program(&worker, program, 0o755);
+        };
+        run_sizes(sizes);
         let sweep = |roots: &[&str], cap, permille| {
             let command = worker_sweep_script(
                 DiscoveryRoots::Inline(roots),
@@ -8559,12 +8588,26 @@ esac
                     log.display()
                 ))
                 .env("TMPDIR", &temporary)
+                .env("RCH_WKR_BIN", &worker)
+                .env("WORKER", crate::testing::worker_binary())
+                .env("LOG", &log)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
         let all: Vec<_> = roots.iter().map(|root| root.to_str().unwrap()).collect();
+
+        // Far over the budget, but the worker measured nothing in time.
+        run_sizes("echo RCH_REAP_UNMEASURED folders=4 >&2; exit 0");
+        let stdout = sweep(&all, Some(1), None);
+        assert!(
+            stdout.contains("\nRCH_REAP_UNMEASURED folders=4\n"),
+            "{stdout}"
+        );
+        assert!(caches.iter().all(|cache| cache.exists()), "{stdout}");
+        assert!(!log.exists(), "{stdout}");
+        run_sizes(sizes);
 
         // The shared caches fit the budget. Together with its own cache, only
         // root-5 exceeds it, by less than the oldest shared one.

@@ -11,7 +11,7 @@ use std::ffi::OsString;
 #[cfg(unix)]
 mod ledger;
 #[cfg(unix)]
-pub(super) use ledger::{probe_build_reservations, slot_limit};
+pub(super) use ledger::{BuildRoots, probe_build_reservations, slot_limit};
 #[cfg(unix)]
 mod scan;
 
@@ -181,6 +181,7 @@ mod unix {
         heartbeat: Duration,
         reservation_lock: Duration,
         admission: Duration,
+        start: Duration,
         finalization: Duration,
         receipt: Duration,
         bootstrap: Duration,
@@ -203,7 +204,11 @@ mod unix {
                 late_scan: duration(300),
                 heartbeat: duration(3),
                 reservation_lock: duration(2),
-                admission: duration(5),
+                // The upload before this can have taken many minutes, so on a
+                // stalled disk a short wait costs less than starting over.
+                admission: duration(30),
+                // From here on the build cannot be replayed.
+                start: duration(300),
                 finalization: duration(2),
                 receipt: duration(300),
                 bootstrap: duration(40),
@@ -1026,6 +1031,50 @@ mod unix {
         Ok(status)
     }
 
+    /// A thread for work that may block, made before the command starts.
+    ///
+    /// The kernel can hold up whoever creates a thread or a process, while
+    /// threads that exist run on: on one worker for 0.9 and 2.3 s. The
+    /// supervisor made a thread for each sample and walk, on the thread that
+    /// sends the heartbeat, and its silence can end a healthy build
+    /// (bd-qs0yy).
+    ///
+    /// It does one thing at a time. Work that is given to it earlier counts
+    /// against the allowance of what follows.
+    struct Helper(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+    impl Helper {
+        fn new(name: &str) -> Result<Self> {
+            let (sender, work) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(move || work.into_iter().for_each(|operation| operation()))?;
+            Ok(Self(sender))
+        }
+
+        fn run<T: Send + 'static>(
+            &self,
+            allowance: Duration,
+            description: &'static str,
+            operation: impl FnOnce() -> Result<T> + Send + 'static,
+        ) -> Result<Pending<T>> {
+            let started = Instant::now();
+            let (sender, receiver) = mpsc::sync_channel(1);
+            self.0
+                .send(Box::new(move || {
+                    let result = operation();
+                    let _ = sender.send((result, Instant::now()));
+                }))
+                .map_err(|_| Failure::unavailable("disk supervisor lost a helper thread"))?;
+            Ok(Pending {
+                receiver,
+                started,
+                deadline: started + allowance,
+                description,
+            })
+        }
+    }
+
     struct Pending<T> {
         receiver: mpsc::Receiver<(Result<T>, Instant)>,
         started: Instant,
@@ -1034,27 +1083,6 @@ mod unix {
     }
 
     impl<T: Send + 'static> Pending<T> {
-        fn spawn(
-            allowance: Duration,
-            description: &'static str,
-            operation: impl FnOnce() -> Result<T> + Send + 'static,
-        ) -> Result<Self> {
-            let started = Instant::now();
-            let (sender, receiver) = mpsc::sync_channel(1);
-            thread::Builder::new()
-                .name("rch-disk-probe".into())
-                .spawn(move || {
-                    let result = operation();
-                    let _ = sender.send((result, Instant::now()));
-                })?;
-            Ok(Self {
-                receiver,
-                started,
-                deadline: started + allowance,
-                description,
-            })
-        }
-
         /// Replace the allowance, still counted from the start.
         fn allow(&mut self, allowance: Duration) {
             self.deadline = self.started + allowance;
@@ -1116,34 +1144,22 @@ mod unix {
     }
 
     impl Extension {
-        /// Ask for more room, or return why the build has to stop.
+        /// Ask for the budget in `reservation` instead of the present one.
         fn request(
-            limit: Option<u64>,
-            accounting: &scan::Accounting,
-            overrun: Failure,
-            reservation: &ledger::Reservation,
-            written: Option<&ledger::Written>,
-            scanner: &Arc<scan::Scanner>,
+            helper: &Helper,
             allowance: Duration,
+            reservation: ledger::Reservation,
+            counted: Option<ledger::Written>,
+            scanner: &Arc<scan::Scanner>,
+            overrun: Failure,
         ) -> Result<Self> {
-            let Some(limit) = limit else {
-                return Err(overrun);
-            };
-            let Some(budget) = accounting.larger_budget(limit) else {
-                return Err(past_limit(overrun, limit));
-            };
-            let reservation = ledger::Reservation {
-                budget,
-                ..reservation.clone()
-            };
-            let counted = (written.zip(accounting.counted()))
-                .and_then(|(written, (bytes, free))| written.counted(*bytes, free));
+            let budget = reservation.budget;
             let scanner = Arc::clone(scanner);
             let withdrawn = Arc::new(AtomicBool::new(false));
             let stop = Arc::clone(&withdrawn);
             // No heartbeat from here. It would tell the guardian that the
             // supervisor is well while that is stuck and the floor is reached.
-            let answer = Pending::spawn(allowance, "disk ledger answer deadline", move || {
+            let answer = helper.run(allowance, "disk ledger answer deadline", move || {
                 ledger::Registry::open(allowance)?.extend(
                     &reservation,
                     counted.as_ref(),
@@ -1406,6 +1422,7 @@ mod unix {
     /// Done on the supervisor's own thread, that silenced the heartbeat and
     /// the guardian killed a job that had already succeeded (bd-xwrmh).
     fn persist_finished_receipt(
+        helper: &Helper,
         path: &Path,
         receipts: &[(String, Option<Value>)],
         allowance: Duration,
@@ -1415,10 +1432,11 @@ mod unix {
     ) -> Result<()> {
         let path = path.to_owned();
         let receipts = receipts.to_vec();
-        Pending::spawn(allowance, "disk receipt deadline reached", move || {
-            persist_receipt_with_directory_sync(&path, &receipts, sync_directory)
-        })?
-        .wait(heartbeat, signals)
+        helper
+            .run(allowance, "disk receipt deadline reached", move || {
+                persist_receipt_with_directory_sync(&path, &receipts, sync_directory)
+            })?
+            .wait(heartbeat, signals)
     }
 
     /// Store a finished workload's receipt, then copy it to stderr for the
@@ -1430,6 +1448,7 @@ mod unix {
     /// that succeeded is reported unconfirmed (bd-moc3c). Without an owned
     /// receipt the copy is the only record, so C waits for it.
     fn finish_receipt(
+        helper: &Helper,
         receipt: Option<&Path>,
         receipts: &[(String, Option<Value>)],
         timing: &Timing,
@@ -1440,6 +1459,7 @@ mod unix {
         let bytes = diagnostic_receipt(receipts)?;
         if let Some(path) = receipt {
             persist_finished_receipt(
+                helper,
                 path,
                 receipts,
                 timing.receipt,
@@ -1566,18 +1586,23 @@ mod unix {
             receipt_owned = claim_receipt(invocation)?;
             scan::validate_warm_policy(invocation.warm.as_ref(), invocation.budget)?;
             scan::validate_cargo_cache_plan(invocation.cargo.as_ref(), invocation.cargo_required)?;
+            // Work of one kind never overlaps, so no more threads are needed.
+            let sampler = Helper::new("rch-disk-sample")?;
+            let walker = Helper::new("rch-disk-walk")?;
+            let asker = Helper::new("rch-disk-ledger")?;
             let initial_invocation = invocation.clone();
             let initial_heartbeat = heartbeat.clone();
             let looked_up = Arc::new(AtomicU64::new(0));
             let counter = Arc::clone(&looked_up);
-            let (scanner, owner) = Pending::spawn(
-                timing.scan,
-                rch_common::BuildDiskBudget::PROBE_DEADLINE,
-                move || initialize(initial_invocation, initial_heartbeat, &counter),
-            )?
-            .wait_while_allowed(heartbeat, signals, || {
-                timing.first_scan_allowance(looked_up.load(Ordering::Relaxed))
-            })?;
+            let (scanner, owner) = walker
+                .run(
+                    timing.scan,
+                    rch_common::BuildDiskBudget::PROBE_DEADLINE,
+                    move || initialize(initial_invocation, initial_heartbeat, &counter),
+                )?
+                .wait_while_allowed(heartbeat, signals, || {
+                    timing.first_scan_allowance(looked_up.load(Ordering::Relaxed))
+                })?;
             initial_peak = Some(scanner.baseline_output_bytes());
             accounting = Some(scan::Accounting::new(
                 invocation.budget,
@@ -1600,30 +1625,44 @@ mod unix {
             let (cpu_slots, source_upload) = (invocation.cpu_slots, invocation.source_upload);
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
-            let (admission, written, admitted) = Pending::spawn(
-                timing.admission,
-                rch_common::BuildDiskBudget::PROBE_DEADLINE,
-                move || {
-                    // Reads the worker's own slot limit from a disk that may
-                    // stall, so not on the supervisor's thread.
-                    reservation.cpu = match cpu_slots {
-                        Some(slots) => Some(ledger::CpuReservation::for_worker(slots)?),
-                        None if source_upload => Some(ledger::CpuReservation::for_source_upload()?),
-                        None => None,
-                    };
-                    let admission = ledger::Registry::open(timing.reservation_lock)?.admit(
-                        &reservation,
-                        || admitted_scanner.sample(),
-                        || admission_heartbeat.progress(b'H'),
-                    )?;
-                    let written = ledger::Written::new(&reservation, &admission);
-                    Ok((admission, written, reservation))
-                },
-            )?
-            .wait(heartbeat, signals)?;
+            let (admission, written, admitted) = asker
+                .run(
+                    timing.admission,
+                    rch_common::BuildDiskBudget::PROBE_DEADLINE,
+                    move || {
+                        // Reads the worker's own slot limit from a disk that
+                        // may stall, so not on the supervisor's thread.
+                        reservation.cpu = match cpu_slots {
+                            Some(slots) => Some(ledger::CpuReservation::for_worker(slots)?),
+                            None if source_upload => {
+                                Some(ledger::CpuReservation::for_source_upload()?)
+                            }
+                            None => None,
+                        };
+                        let admission = ledger::Registry::open(timing.reservation_lock)?.admit(
+                            &reservation,
+                            || admitted_scanner.sample(),
+                            || admission_heartbeat.progress(b'H'),
+                        )?;
+                        let written = ledger::Written::new(&reservation, &admission);
+                        Ok((admission, written, reservation))
+                    },
+                )?
+                .wait(heartbeat, signals)?;
             let accounting = accounting.as_mut().expect("initialized accounting");
             accounting.admit(admission.free, admission.floors, admission.sampled_at);
             let written = written.and_then(|written| Some((written, written_publisher(timing)?)));
+            if !invocation.source_upload {
+                accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
+                accounting.largest_process = ledger::LargestProcess::watch(owner.group);
+            }
+            let mut command = Command::new(&invocation.command[0]);
+            command
+                .args(&invocation.command[1..])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .envs(rch_common::MANAGED_CARGO_ENV);
             signals.check()?;
             // Mark potentially started BEFORE spawn. A partial exec handoff or
             // interruption must never become permission to replay a workload.
@@ -1633,23 +1672,21 @@ mod unix {
             // any command can start.
             heartbeat.deliver(b'S', timing.heartbeat)?;
             let execution_started = Instant::now();
-            let mut child = Command::new(&invocation.command[0])
-                .args(&invocation.command[1..])
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .envs(rch_common::MANAGED_CARGO_ENV)
-                .spawn()?;
+            // This returns only when the command's program has been loaded, and
+            // that may come from a stalled disk.
+            let mut child = sampler
+                .run(
+                    timing.start,
+                    "the command did not start in time",
+                    move || Ok(command.spawn()?),
+                )?
+                .wait(heartbeat, signals)?;
             if invocation.script_descriptor {
                 nix::unistd::close(4).map_err(|error| Failure::unavailable(error.to_string()))?;
             }
-            if !invocation.source_upload {
-                accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
-                accounting.largest_process = ledger::LargestProcess::watch(owner.group);
-            }
             let sample = |accounting: &scan::Accounting| {
                 let scanner = Arc::clone(&scanner);
-                Pending::spawn(
+                sampler.run(
                     timing.free_allowance(accounting, Instant::now()),
                     "free-space telemetry deadline",
                     move || scanner.sample(),
@@ -1658,7 +1695,7 @@ mod unix {
             let scan = |accounting: &mut scan::Accounting| {
                 accounting.begin_output_walk();
                 let scanner = Arc::clone(&scanner);
-                Pending::spawn(
+                walker.run(
                     timing.scan_allowance(accounting),
                     "output scan deadline",
                     move || {
@@ -1670,14 +1707,25 @@ mod unix {
             // The build cannot be replayed, so a slow disk gets the same time
             // here as for a late free-space sample.
             let extend = |accounting: &scan::Accounting, overrun: Failure| {
+                let Some(limit) = invocation.growth_limit else {
+                    return Err(overrun);
+                };
+                let Some(budget) = accounting.larger_budget(limit) else {
+                    return Err(past_limit(overrun, limit));
+                };
+                let counted = (written.as_ref().zip(accounting.counted()))
+                    .and_then(|((written, _), (bytes, free))| written.counted(*bytes, free));
+                let reservation = ledger::Reservation {
+                    budget,
+                    ..admitted.clone()
+                };
                 Extension::request(
-                    invocation.growth_limit,
-                    accounting,
-                    overrun,
-                    &admitted,
-                    written.as_ref().map(|(written, _)| written),
-                    &scanner,
+                    &asker,
                     timing.late_free,
+                    reservation,
+                    counted,
+                    &scanner,
+                    overrun,
                 )
             };
             let mut extension: Option<Extension> = None;
@@ -1790,6 +1838,7 @@ mod unix {
             }
             let receipts = vec![(format!("{}_DISK_USAGE:", invocation.prefix()), Some(usage))];
             finish_receipt(
+                &sampler,
                 receipt_owned.then(|| invocation.receipt.as_deref().expect("owned receipt")),
                 &receipts,
                 &timing,
@@ -1899,15 +1948,17 @@ mod unix {
             let extension = Extension {
                 budget: 12,
                 overrun: Failure::new("growth", 0, 9, "outgrew"),
-                answer: Pending::spawn(
-                    Duration::from_millis(50),
-                    "disk ledger answer deadline",
-                    move || {
-                        let _ = held.recv();
-                        Ok(false)
-                    },
-                )
-                .unwrap(),
+                answer: Helper::new("test")
+                    .unwrap()
+                    .run(
+                        Duration::from_millis(50),
+                        "disk ledger answer deadline",
+                        move || {
+                            let _ = held.recv();
+                            Ok(false)
+                        },
+                    )
+                    .unwrap(),
                 withdrawn: Arc::new(AtomicBool::new(false)),
             };
             let refused = loop {
@@ -1946,15 +1997,15 @@ mod unix {
             let scan = |entries: u64| {
                 let looked_up = Arc::new(AtomicU64::new(0));
                 let counter = Arc::clone(&looked_up);
-                Pending::spawn(timing.scan, "too slow", move || {
+                let helper = Helper::new("test").unwrap();
+                let slow = helper.run(timing.scan, "too slow", move || {
                     for _ in 0..20 {
                         thread::sleep(Duration::from_millis(50));
                         counter.fetch_add(entries, Ordering::Relaxed);
                     }
                     Ok(())
-                })
-                .unwrap()
-                .wait_while_allowed(&heartbeat, &signals, || {
+                });
+                slow.unwrap().wait_while_allowed(&heartbeat, &signals, || {
                     timing.first_scan_allowance(looked_up.load(Ordering::Relaxed))
                 })
             };
@@ -2443,6 +2494,7 @@ mod unix {
             // The directory sync finishes only after the guardian's end of the
             // pipe has received progress sent while that sync was blocked.
             persist_finished_receipt(
+                &Helper::new("test").unwrap(),
                 &receipt,
                 &receipts,
                 Duration::from_secs(10),
@@ -2481,6 +2533,7 @@ mod unix {
             };
             let (release, released) = mpsc::sync_channel::<()>(1);
             let failure = persist_finished_receipt(
+                &Helper::new("test").unwrap(),
                 &fixture.join("receipt"),
                 &[(
                     "RCH_TEST_DISK_USAGE:".into(),
@@ -2524,6 +2577,7 @@ mod unix {
                 let receipt = fixture.path().join(format!("receipt-{owned}"));
                 let mut copied = None;
                 finish_receipt(
+                    &Helper::new("test").unwrap(),
                     owned.then_some(receipt.as_path()),
                     &receipts,
                     &timing,

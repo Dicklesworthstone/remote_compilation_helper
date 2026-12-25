@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
+pub(crate) use sizes::on_network;
 use std::path::Path;
 
 /// Native cache discovery and observation, before logging or Tokio.
@@ -733,6 +735,335 @@ mod discovery {
     }
 }
 
+/// What each folder on stdin occupies, for the size limit of the periodic
+/// sweep: `<mtime> <KiB> <path>`, the numbers `date -r` and `du -sk` give.
+///
+/// `du` asks for one entry after another, and on a network share every answer
+/// is a round trip. One Mac's share held 1.1 million entries at about 950 a
+/// second, so none of its sweeps ended within their 600 s (bd-fh4ww). Several
+/// readers share the work here, also within one large folder, and a folder not
+/// measured in full by the deadline gets no row, so the sweep leaves it alone.
+#[cfg(unix)]
+mod sizes {
+    use anyhow::{Context as _, Result, ensure};
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::{BufRead, Write};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// They mostly wait for the server. A local disk gets one reader: more
+    /// would take it from the builds.
+    const NETWORK_READERS: usize = 16;
+    /// Cargo keeps most of a target's files in one folder.
+    const BATCH: usize = 256;
+
+    enum Step {
+        List(PathBuf),
+        Stat(Arc<Path>, Vec<OsString>),
+    }
+
+    struct Folder {
+        path: String,
+        modified: i64,
+        blocks: u64,
+        links: HashSet<(u64, u64)>,
+        /// Steps still to do. At zero the folder is measured in full.
+        open: usize,
+    }
+
+    #[derive(Default)]
+    struct Work {
+        folders: Vec<Folder>,
+        /// Taken from the end, so one folder is finished before the next.
+        steps: Vec<(usize, Step)>,
+        running: usize,
+        stopped: bool,
+    }
+
+    #[derive(Default)]
+    struct Lane {
+        work: Mutex<Work>,
+        changed: Condvar,
+    }
+
+    impl Lane {
+        fn work(&self) -> MutexGuard<'_, Work> {
+            self.work.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    #[derive(Default)]
+    struct Found {
+        blocks: u64,
+        linked: Vec<((u64, u64), u64)>,
+        next: Vec<Step>,
+    }
+
+    /// What cannot be read is not counted, as with `du 2>/dev/null`. It makes
+    /// the total smaller, and for a smaller total the sweep removes less.
+    fn perform(step: Step) -> Found {
+        let mut found = Found::default();
+        match step {
+            Step::List(directory) => {
+                let directory: Arc<Path> = directory.into();
+                let mut names: Vec<_> = fs::read_dir(&directory)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect();
+                while !names.is_empty() {
+                    let batch = names.split_off(names.len().saturating_sub(BATCH));
+                    found.next.push(Step::Stat(Arc::clone(&directory), batch));
+                }
+            }
+            Step::Stat(directory, names) => {
+                for name in names {
+                    let path = directory.join(name);
+                    let Ok(metadata) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if !metadata.is_dir() && metadata.nlink() > 1 {
+                        let file = (metadata.dev(), metadata.ino());
+                        found.linked.push((file, metadata.blocks()));
+                        continue;
+                    }
+                    found.blocks += metadata.blocks();
+                    if metadata.is_dir() {
+                        found.next.push(Step::List(path));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn read(lane: &Lane) {
+        let mut work = lane.work();
+        loop {
+            work = lane
+                .changed
+                .wait_while(work, |work| {
+                    !work.stopped && work.steps.is_empty() && work.running > 0
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            if work.stopped {
+                return;
+            }
+            let Some((index, step)) = work.steps.pop() else {
+                return;
+            };
+            work.running += 1;
+            drop(work);
+            let found = perform(step);
+            work = lane.work();
+            work.running -= 1;
+            let folder = &mut work.folders[index];
+            folder.open = folder.open + found.next.len() - 1;
+            folder.blocks += found.blocks;
+            for (file, blocks) in found.linked {
+                if folder.links.insert(file) {
+                    folder.blocks += blocks;
+                }
+            }
+            let next = found.next.into_iter().map(|step| (index, step));
+            work.steps.extend(next);
+            lane.changed.notify_all();
+        }
+    }
+
+    /// Oldest first, the order in which the size limit removes them.
+    fn start(mut folders: Vec<Folder>, readers: usize) -> Arc<Lane> {
+        folders.sort_by_key(|folder| Reverse(folder.modified));
+        let steps = folders
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| (index, Step::List(PathBuf::from(&folder.path))))
+            .collect();
+        let lane = Arc::new(Lane {
+            work: Mutex::new(Work {
+                folders,
+                steps,
+                ..Work::default()
+            }),
+            changed: Condvar::new(),
+        });
+        for _ in 0..readers {
+            let lane = Arc::clone(&lane);
+            std::thread::spawn(move || read(&lane));
+        }
+        lane
+    }
+
+    /// Write a row for each folder measured in full by `deadline`. A reader
+    /// that hangs on the share is not waited for: it ends with the process.
+    fn finish(lane: &Lane, deadline: Instant, output: &mut impl Write) -> Result<usize> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut work = lane
+            .changed
+            .wait_timeout_while(lane.work(), left, |work| {
+                !work.steps.is_empty() || work.running > 0
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        work.stopped = true;
+        lane.changed.notify_all();
+        let mut unfinished = 0;
+        for folder in &work.folders {
+            if folder.open > 0 {
+                unfinished += 1;
+                continue;
+            }
+            let kib = folder.blocks.div_ceil(2);
+            writeln!(output, "{} {kib} {}", folder.modified, folder.path)?;
+        }
+        Ok(unfinished)
+    }
+
+    /// Whether the path is known to lie on a share, so another host holds it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_network(path: &Path) -> bool {
+        rustix::fs::statfs(path).is_ok_and(|fs| fs.f_type == rustix::fs::NFS_SUPER_MAGIC)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn on_network(path: &Path) -> bool {
+        const MNT_LOCAL: u32 = 0x1000;
+        rustix::fs::statfs(path).is_ok_and(|fs| fs.f_flags & MNT_LOCAL == 0)
+    }
+
+    fn folder(path: String) -> Option<Folder> {
+        // Any cache can be gone since the sweep found it.
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        metadata.is_dir().then(|| Folder {
+            path,
+            modified: metadata.mtime(),
+            blocks: metadata.blocks(),
+            links: HashSet::new(),
+            open: 1,
+        })
+    }
+
+    /// Returns how many folders were not measured in full.
+    pub(super) fn run(
+        limit: Duration,
+        paths: impl BufRead,
+        output: &mut impl Write,
+    ) -> Result<usize> {
+        let deadline = Instant::now() + limit;
+        let (mut local, mut network) = (Vec::new(), Vec::new());
+        for path in paths.lines() {
+            let path = path.context("read the folders to measure")?;
+            ensure!(
+                Path::new(&path).is_absolute(),
+                "folder to measure is not an absolute path"
+            );
+            let lane = if on_network(Path::new(&path)) {
+                &mut network
+            } else {
+                &mut local
+            };
+            lane.extend(folder(path));
+        }
+        let lanes = [start(local, 1), start(network, NETWORK_READERS)];
+        let mut unfinished = 0;
+        for lane in &lanes {
+            unfinished += finish(lane, deadline, output)?;
+        }
+        output.flush()?;
+        Ok(unfinished)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        const LONG: Duration = Duration::from_secs(300);
+
+        #[test]
+        fn sizes_equal_du_with_one_reader_and_with_many() {
+            let fixture = tempfile::tempdir().unwrap();
+            let outside = fixture.path().join("outside");
+            fs::write(&outside, vec![1_u8; 900_000]).unwrap();
+            let target = fixture.path().join("a target");
+            let deps = target.join("debug/deps");
+            fs::create_dir_all(&deps).unwrap();
+            for index in 0..BATCH * 2 + 3 {
+                fs::write(deps.join(format!("{index}.o")), vec![1_u8; index * 40]).unwrap();
+            }
+            // Counted once, as an executable in debug/ and debug/deps/ is.
+            fs::write(deps.join("program"), vec![1_u8; 300_000]).unwrap();
+            fs::hard_link(deps.join("program"), target.join("debug/program")).unwrap();
+            // Its own size only, never what it points to.
+            std::os::unix::fs::symlink(&outside, target.join("link")).unwrap();
+
+            let path = target.to_str().unwrap().to_owned();
+            let modified = fs::metadata(&target).unwrap().mtime();
+            let du = || -> u64 {
+                let du = Command::new("du").arg("-sk").arg(&target).output().unwrap();
+                let du = String::from_utf8(du.stdout).unwrap();
+                du.split_whitespace().next().unwrap().parse().unwrap()
+            };
+            // Some file systems settle a new file's blocks only when they
+            // write it out, which can happen at any moment here.
+            let check = |measure: &dyn Fn(&mut Vec<u8>) -> usize| {
+                let (before, mut output) = (du(), Vec::new());
+                assert_eq!(measure(&mut output), 0);
+                let after = du();
+                let output = String::from_utf8(output).unwrap();
+                let kib: u64 = output
+                    .strip_prefix(&format!("{modified} "))
+                    .and_then(|row| row.strip_suffix(&format!(" {path}\n")))
+                    .and_then(|kib| kib.parse().ok())
+                    .unwrap_or_else(|| panic!("{output}"));
+                let du = before.min(after)..=before.max(after);
+                assert!(du.contains(&kib), "{kib} is not in {du:?}");
+            };
+            for readers in [1, NETWORK_READERS] {
+                check(&|output| {
+                    let lane = start(vec![folder(path.clone()).unwrap()], readers);
+                    finish(&lane, Instant::now() + LONG, output).unwrap()
+                });
+            }
+            let gone = fixture.path().join("gone");
+            let list = format!("{}\n{path}\n", gone.display());
+            check(&|output| run(LONG, list.as_bytes(), output).unwrap());
+            assert!(run(LONG, "relative\n".as_bytes(), &mut Vec::new()).is_err());
+        }
+
+        #[test]
+        fn a_folder_not_measured_in_time_gets_no_row_and_the_oldest_is_first() {
+            let entry = |path: &str, modified, open| Folder {
+                path: path.to_owned(),
+                modified,
+                blocks: 7,
+                links: HashSet::new(),
+                open,
+            };
+            // Nobody reads this lane, like one whose share stopped answering.
+            let folders = vec![entry("/old", 10, 1), entry("/new", 30, 1)];
+            let lane = start(folders, 0);
+            {
+                let mut work = lane.work();
+                let (next, _) = work.steps.last().unwrap();
+                let next = *next;
+                assert_eq!(work.folders[next].path, "/old");
+                work.folders[next].open = 0;
+            }
+            let mut output = Vec::new();
+            let unfinished = finish(&lane, Instant::now(), &mut output).unwrap();
+            assert_eq!(unfinished, 1);
+            assert_eq!(String::from_utf8(output).unwrap(), "10 4 /old\n");
+        }
+    }
+}
+
 /// The former MSYS find/stat pipeline paid Windows POSIX-emulation costs for
 /// every file and sent every size through awk. DirEntry metadata uses native
 /// directory-enumeration facts on Windows; each candidate is walked only once.
@@ -1238,6 +1569,21 @@ mod inventory {
             && operation == "discover"
         {
             super::discovery::run(args, std::io::stdin().lock(), output)?;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if let [operation, seconds] = arguments
+            && operation == "sizes"
+        {
+            let seconds: u32 = seconds
+                .to_str()
+                .and_then(|seconds| seconds.parse().ok())
+                .context("sizes needs its limit in seconds")?;
+            let limit = Duration::from_secs(seconds.into());
+            let unfinished = super::sizes::run(limit, std::io::stdin().lock(), output)?;
+            if unfinished > 0 {
+                eprintln!("RCH_REAP_UNMEASURED folders={unfinished}");
+            }
             return Ok(());
         }
         run_with_budget(arguments, output, &mut Budget::default())

@@ -11,7 +11,7 @@ use anyhow::Context;
 use rch_common::WorkerCapabilities;
 use rch_telemetry::collect::disk::DiskTelemetry;
 use rch_telemetry::protocol::ReceivedTelemetry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,12 +194,63 @@ impl PressureAssessment {
     }
 }
 
+/// The disk a build writes to, on a worker whose staging root has free space of
+/// its own ([`rch_common::types::SeparateStagingDisk`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BuildDisk {
+    Projects,
+    Staging,
+}
+
+impl BuildDisk {
+    /// An isolated build has the staging root as its whole namespace. Every
+    /// other build uses the mirrored project roots.
+    pub(crate) fn of(
+        topology: &rch_common::SourceTopology,
+        worker: &rch_common::WorkerConfig,
+    ) -> Self {
+        let staging = worker
+            .remote_base
+            .as_deref()
+            .and_then(|root| rch_common::types::validate_worker_remote_base(root, None).ok());
+        if staging
+            .is_some_and(|root| root == topology.canonical_root && root == topology.alias_root)
+        {
+            Self::Staging
+        } else {
+            Self::Projects
+        }
+    }
+
+    /// Whether builds on these disks take room from each other. They do unless
+    /// both disks are known and differ.
+    pub(crate) fn may_share(one: Option<Self>, other: Option<Self>) -> bool {
+        one.zip(other).is_none_or(|(one, other)| one == other)
+    }
+}
+
+/// The two halves of a report from a worker with two build disks.
+#[derive(Debug, Clone, Copy)]
+struct SeparateDisks {
+    staging_gib: u64,
+    /// Which of the ledger's rows belongs to the staging disk.
+    staging_row: Option<usize>,
+}
+
 /// A live capability probe's capacity sample. This is never serialized or
 /// refreshed by CPU telemetry, pressure reevaluation, or daemon restoration.
 #[derive(Debug, Clone)]
 pub struct DiskCapacityObservation {
     worker_id: String,
+    /// On `disk` if that is set, otherwise the least of all build disks.
     free_gib: u64,
+    projects_gib: u64,
+    /// Present until the sample is reduced to one of the two disks.
+    separate: Option<SeparateDisks>,
+    /// The one disk that `free_gib` and `ledger` describe, if they do not
+    /// describe the whole worker.
+    disk: Option<BuildDisk>,
     observed_at: Instant,
     generation: u64,
     current_generation: Arc<AtomicU64>,
@@ -212,9 +263,15 @@ pub struct DiskCapacityObservation {
     /// Only admission charges it; footprint learning and pressure use the
     /// measured `free_gib`.
     withheld_gib: u64,
+    /// The one disk of the refused build, if it was judged on one.
+    withheld_on: Option<BuildDisk>,
     /// Advisory per-filesystem limits from the same probe and endpoint.
     /// Includes this daemon's running jobs as well as other dispatchers'.
     ledger: Vec<rch_common::types::BuildDiskReservation>,
+    /// The shared Cargo cache's own filesystem, until this sample is reduced to
+    /// a build that does not use it. It must hold a build's whole budget too,
+    /// but it is no build disk: it counts neither as free space nor for cleanup.
+    cargo_cache: Option<rch_common::types::BuildDiskReservation>,
     /// CPU slots from the same report, for every dispatcher's live builds.
     cpu: Option<rch_common::types::BuildCpuReservation>,
     /// Slots of this daemon's builds that ran there when the probe started.
@@ -249,18 +306,31 @@ impl DiskCapacityObservation {
         // without an explicit complete build-root sample cannot prove this
         // build budget, even if their generic disk report looks healthy.
         let (free, _) = capabilities.measured_build_disk_gb()?;
+        // Worker df probes divide KiB by 1024²: these legacy *_gb fields
+        // carry GiB. Round down rather than granting fractional headroom.
+        let whole = |gib: f64| gib.floor() as u64;
         Some(Self {
             worker_id,
-            // Worker df probes divide KiB by 1024²: these legacy *_gb fields
-            // carry GiB. Round down rather than granting fractional headroom.
-            free_gib: free.floor() as u64,
+            free_gib: whole(free),
+            projects_gib: whole(capabilities.build_disk_free_gb.unwrap_or(free)),
+            separate: (capabilities.separate_staging_disk_v1)
+                .zip(capabilities.staging_disk.as_ref())
+                .and_then(|(separate, staging)| {
+                    Some(SeparateDisks {
+                        staging_gib: whole(staging.measured_gb()?.0),
+                        staging_row: separate.reservation_row,
+                    })
+                }),
+            disk: None,
             observed_at,
             generation,
             current_generation,
             transport_generation,
             current_transport_generation,
             withheld_gib: 0,
+            withheld_on: None,
             ledger: capabilities.build_disk_reservations_v1.clone(),
+            cargo_cache: capabilities.cargo_cache_disk_v1,
             cpu: capabilities
                 .build_cpu_reservation_v1
                 .filter(|cpu| cpu.capacity_slots > 0),
@@ -315,24 +385,88 @@ impl DiskCapacityObservation {
         Some(u32::try_from(others).unwrap_or(u32::MAX))
     }
 
-    /// The admission view of this sample while its worker holds space for
-    /// builds this daemon does not own (see `WorkerState::admission_disk_capacity`).
-    pub(crate) fn withholding(mut self, withheld_gib: u64) -> Self {
+    /// This sample for a build that writes to `disk`. It stays whole if that is
+    /// not known, or if the worker did not report its disks apart: such a build
+    /// needs its room on the smaller one, beside everybody's reservations.
+    pub(crate) fn on(mut self, disk: Option<BuildDisk>) -> Self {
+        // An isolated build keeps its Cargo cache under the staging root.
+        if disk == Some(BuildDisk::Staging) {
+            self.cargo_cache = None;
+        }
+        let Some((separate, disk)) = self.separate.zip(disk) else {
+            return self;
+        };
+        self.separate = None;
+        self.disk = Some(disk);
+        self.free_gib = match disk {
+            BuildDisk::Projects => self.projects_gib,
+            BuildDisk::Staging => separate.staging_gib,
+        };
+        if !BuildDisk::may_share(self.withheld_on, self.disk) {
+            self.withheld_gib = 0;
+        }
+        let mut row = 0;
+        self.ledger.retain(|_| {
+            let on_staging = separate.staging_row == Some(row);
+            row += 1;
+            on_staging == (disk == BuildDisk::Staging)
+        });
+        self
+    }
+
+    /// This sample for a build of `command`. Only one that uses the shared Cargo
+    /// cache needs room on the cache's filesystem; an unknown one counts there.
+    pub(crate) fn for_command(self, command: Option<&str>) -> Self {
+        if command.is_none_or(rch_common::uses_cargo_cache) {
+            self
+        } else {
+            self.without_cargo_cache()
+        }
+    }
+
+    /// This sample for a build that does not use the shared Cargo cache.
+    pub(crate) fn without_cargo_cache(mut self) -> Self {
+        self.cargo_cache = None;
+        self
+    }
+
+    /// The one disk this sample was reduced to.
+    pub(crate) fn disk(&self) -> Option<BuildDisk> {
+        self.disk
+    }
+
+    /// The disk with less free space, if the worker reports two apart. The
+    /// worker-wide figure of [`PressureAssessment::capacity_free_gb`] is its.
+    pub(crate) fn smaller_disk(&self) -> Option<BuildDisk> {
+        let staging_gib = self.separate?.staging_gib;
+        Some(if staging_gib < self.projects_gib {
+            BuildDisk::Staging
+        } else {
+            BuildDisk::Projects
+        })
+    }
+
+    /// The admission view of this sample while its worker holds space on `disk`
+    /// for builds this daemon does not own (see
+    /// `WorkerState::admission_disk_capacity`).
+    pub(crate) fn withholding(mut self, withheld_gib: u64, disk: Option<BuildDisk>) -> Self {
         self.withheld_gib = withheld_gib;
+        self.withheld_on = disk;
         self
     }
 
     /// Whether the worker's ledger, which lists every dispatcher's live builds,
-    /// leaves room for one more of this size. The worker's own disk admission
-    /// does the same sums. `None` if this report cannot tell: its probe did not
-    /// start after `instant`, it is no longer current, or it has neither a CPU
-    /// count nor a reservation. An idle ledger without a CPU count looks like a
-    /// worker that reports none.
+    /// leaves room on `disk` for one more of this size. The worker's own disk
+    /// admission does the same sums. `None` if this report cannot tell: its
+    /// probe did not start after `instant`, it is no longer current, or it has
+    /// neither a CPU count nor a reservation. An idle ledger without a CPU count
+    /// looks like a worker that reports none.
     pub(crate) fn ledger_has_room_since(
         &self,
         instant: Instant,
         growth_gib: u32,
         floor_gib: u64,
+        disk: Option<BuildDisk>,
     ) -> Option<bool> {
         if self.cpu.is_none() && self.ledger.is_empty() {
             return None;
@@ -340,12 +474,15 @@ impl DiskCapacityObservation {
         let build = DiskHeadroomAdmission {
             requested_gib: growth_gib,
             floor_gib,
-            capacity: Some(self.clone()),
+            capacity: Some(self.clone().on(disk)),
             warm_policy: None,
         };
         match build.check_after_completion(&self.worker_id, 0, 0, Some(instant)) {
             Ok(()) => Some(true),
-            Err(DiskHeadroomRejection::Insufficient { .. }) => Some(false),
+            Err(
+                DiskHeadroomRejection::Insufficient { .. }
+                | DiskHeadroomRejection::CargoCacheFull { .. },
+            ) => Some(false),
             Err(DiskHeadroomRejection::Unknown | DiskHeadroomRejection::Stale) => None,
         }
     }
@@ -368,6 +505,22 @@ impl DiskCapacityObservation {
     /// unexpired probe. Footprint learning must not start from stale space.
     pub(crate) fn current_free_gib(&self, worker_id: &str) -> Option<u64> {
         self.is_current(worker_id).then_some(self.free_gib)
+    }
+
+    /// Free GiB now, to compare with what a build's admission sample gave for
+    /// `measured_on`. Nothing for a share: other hosts write there too, so less
+    /// free space says nothing about one build's growth.
+    pub(crate) fn current_free_gib_like(
+        &self,
+        worker_id: &str,
+        measured_on: Option<BuildDisk>,
+    ) -> Option<u64> {
+        let whole = self.current_free_gib(worker_id)?;
+        match measured_on {
+            None => Some(whole),
+            Some(BuildDisk::Projects) => Some(self.projects_gib),
+            Some(BuildDisk::Staging) => None,
+        }
     }
 
     pub(crate) fn observed_at(&self) -> Instant {
@@ -420,7 +573,15 @@ pub struct DiskHeadroomAdmission {
 pub(crate) enum DiskHeadroomRejection {
     Unknown,
     Stale,
-    Insufficient { free_gib: u64, required_gib: u64 },
+    Insufficient {
+        free_gib: u64,
+        required_gib: u64,
+    },
+    /// The build disk has room, but not the shared Cargo cache's filesystem.
+    CargoCacheFull {
+        free_gib: u64,
+        required_gib: u64,
+    },
 }
 
 /// Advisory waiting classification. Only `Available` can fund admission;
@@ -447,6 +608,22 @@ impl DiskHeadroomAvailability {
         matches!(self, Self::Reserved(_))
             || (existing_waiter && matches!(self, Self::AwaitingProbe(_)))
     }
+
+    /// This verdict for one disk, or that for another if a build gets room
+    /// there sooner.
+    pub(crate) fn or_sooner(self, other: Self) -> Self {
+        let distance = |verdict: Self| match verdict {
+            Self::Available => 0,
+            Self::AwaitingProbe(_) => 1,
+            Self::Reserved(_) => 2,
+            Self::Unavailable(_) => 3,
+        };
+        if distance(other) < distance(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 impl DiskHeadroomRejection {
@@ -454,7 +631,7 @@ impl DiskHeadroomRejection {
         match self {
             Self::Unknown => "disk_headroom_unknown",
             Self::Stale => "disk_headroom_stale",
-            Self::Insufficient { .. } => "disk_headroom_insufficient",
+            Self::Insufficient { .. } | Self::CargoCacheFull { .. } => "disk_headroom_insufficient",
         }
     }
 }
@@ -465,6 +642,7 @@ impl std::fmt::Display for DiskHeadroomRejection {
             Self::Unknown => f.write_str("build disk headroom requires a valid live capacity sample and durable budget accounting"),
             Self::Stale => f.write_str("build disk headroom capacity sample expired, was superseded, or requires a probe after budget release"),
             Self::Insufficient { free_gib, required_gib } => write!(f, "build disk headroom requires {required_gib} GiB including active reservations and the reserve floor; worker reported {free_gib} GiB free"),
+            Self::CargoCacheFull { free_gib, required_gib } => write!(f, "build disk headroom requires {required_gib} GiB including active reservations and the reserve floor also on the filesystem of the worker's shared Cargo cache (its $TMPDIR); worker reported {free_gib} GiB free there"),
         }
     }
 }
@@ -491,16 +669,28 @@ impl DiskHeadroomAdmission {
             .is_some_and(|sample| {
                 u64::from(self.requested_gib)
                     .checked_add(self.floor_gib)
-                    .is_some_and(|required| required <= sample.admission_free_gib())
+                    .is_some_and(|required| {
+                        let gib = rch_common::BuildDiskBudget::GIB;
+                        required <= sample.admission_free_gib()
+                            && (sample.cargo_cache.as_ref())
+                                .is_none_or(|row| required <= row.free_bytes / gib)
+                    })
             })
+    }
+
+    /// The one disk this request is judged on, if not on the whole worker.
+    pub(crate) fn disk(&self) -> Option<BuildDisk> {
+        self.capacity.as_ref()?.disk()
     }
 
     /// Whether this request's sample is charged with room the worker holds
     /// for other dispatchers.
     pub(crate) fn charges_held_reservations(&self) -> bool {
-        self.capacity
-            .as_ref()
-            .is_some_and(|sample| sample.withheld_gib > 0 || !sample.ledger.is_empty())
+        self.capacity.as_ref().is_some_and(|sample| {
+            sample.withheld_gib > 0
+                || !sample.ledger.is_empty()
+                || (sample.cargo_cache.as_ref()).is_some_and(|row| row.reserved_bytes > 0)
+        })
     }
 
     /// This request against the measured sample alone. Room held for other
@@ -512,6 +702,10 @@ impl DiskHeadroomAdmission {
             sample.free_gib = sample.admission_free_gib();
             sample.withheld_gib = 0;
             sample.ledger.clear();
+            if let Some(row) = &mut sample.cargo_cache {
+                row.reserved_bytes = 0;
+                row.floor_bytes = 0;
+            }
         }
         alone
     }
@@ -521,8 +715,10 @@ impl DiskHeadroomAdmission {
     pub(crate) fn without_reservations_of(&self, own_gib: u64) -> Self {
         let own_bytes = own_gib.saturating_mul(rch_common::BuildDiskBudget::GIB);
         let mut others = self.clone();
-        for row in others.capacity.iter_mut().flat_map(|s| &mut s.ledger) {
-            row.reserved_bytes = row.reserved_bytes.saturating_sub(own_bytes);
+        if let Some(sample) = &mut others.capacity {
+            for row in sample.ledger.iter_mut().chain(&mut sample.cargo_cache) {
+                row.reserved_bytes = row.reserved_bytes.saturating_sub(own_bytes);
+            }
         }
         others
     }
@@ -587,17 +783,32 @@ impl DiskHeadroomAdmission {
         // executing owners and the inferred hold above. Enforce both limits
         // independently, adding only unpublished local growth to the ledger.
         // Compare bytes before rounding so fractional budgets can fit exactly.
-        for row in &capacity.ledger {
+        let shortage = |row: &rch_common::types::BuildDiskReservation| {
             let floor = u128::from(row.floor_bytes).max(u128::from(self.floor_gib) * gib);
             let required = u128::from(row.reserved_bytes)
                 + (u128::from(pending_gib) + u128::from(self.requested_gib)) * gib
                 + floor;
-            if required > u128::from(row.free_bytes) {
-                return Err(DiskHeadroomRejection::Insufficient {
-                    free_gib: row.free_bytes / rch_common::BuildDiskBudget::GIB,
-                    required_gib: u64::try_from(required.div_ceil(gib)).unwrap_or(u64::MAX),
-                });
-            }
+            (required > u128::from(row.free_bytes)).then(|| {
+                (
+                    row.free_bytes / rch_common::BuildDiskBudget::GIB,
+                    u64::try_from(required.div_ceil(gib)).unwrap_or(u64::MAX),
+                )
+            })
+        };
+        if let Some((free_gib, required_gib)) = capacity.ledger.iter().find_map(shortage) {
+            return Err(DiskHeadroomRejection::Insufficient {
+                free_gib,
+                required_gib,
+            });
+        }
+        // The worker's admission charges a build its whole budget here as well.
+        // `pending_gib` can include builds that do not use the cache, until the
+        // next report lists them.
+        if let Some((free_gib, required_gib)) = capacity.cargo_cache.as_ref().and_then(shortage) {
+            return Err(DiskHeadroomRejection::CargoCacheFull {
+                free_gib,
+                required_gib,
+            });
         }
         Ok(())
     }
@@ -1071,9 +1282,8 @@ impl DiskPressureMonitor {
         let worker_id = endpoint.config.id.to_string();
         if let Some(history) = &self.history
             && let Some(sample) = worker.disk_capacity_observation().await
-            && let Some(free_gib) = sample.current_free_gib(&worker_id)
         {
-            history.observe_build_disk(&worker_id, free_gib, sample.observed_at());
+            history.observe_build_sample(&worker_id, &sample);
         }
         let capabilities = worker.capabilities().await;
         let telemetry = self.telemetry.latest_for_endpoint(&endpoint);
@@ -1241,15 +1451,20 @@ fn build_io_evidence(
 ) -> (Option<f64>, Option<f64>) {
     let is_pct = |pct: &f64| (0.0..=100.0).contains(pct);
     let stall = disk.io_psi_full_avg60.filter(is_pct);
-    // The worker looks at its default staging folder. Another one that this
-    // daemon has configured can lie on a drive the worker did not look at.
-    let covers_staging = capabilities
+    // The worker looks at its default project roots and staging folder. Others
+    // that this daemon has configured can lie on a drive it did not look at.
+    let default_roots = rch_common::SourceTopology::from_policy(&Default::default());
+    let covers_builds = capabilities
         .staging_disk
         .as_ref()
-        .is_none_or(|staging| staging.root == rch_common::types::default_remote_base());
+        .is_none_or(|staging| staging.root == rch_common::types::default_remote_base())
+        && capabilities
+            .projects_root_topology
+            .as_ref()
+            .is_none_or(|roots| *roots == default_roots);
     let Some(drives) = disk
         .drive_utilization
-        .filter(|drives| covers_staging && is_pct(&drives.build_pct) && is_pct(&drives.other_pct))
+        .filter(|drives| covers_builds && is_pct(&drives.build_pct) && is_pct(&drives.other_pct))
     else {
         return (Some(disk.max_io_utilization_pct), stall);
     };
@@ -1873,7 +2088,7 @@ mod tests {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
 
         let mut sample =
-            DiskCapacityObservation::fixture("worker", 42.0, Duration::ZERO).withholding(12);
+            DiskCapacityObservation::fixture("worker", 42.0, Duration::ZERO).withholding(12, None);
         sample.ledger = vec![
             BuildDiskReservation {
                 free_bytes: 42 * GIB,
@@ -1925,6 +2140,27 @@ mod tests {
         assert!(request(&sample).check("worker", 0).is_ok());
         // A legacy probe must still charge the inferred hold in full.
         assert!(request(&sample).check("worker", 1).is_err());
+    }
+
+    #[test]
+    fn the_sooner_of_two_disks_decides_whether_a_worker_can_take_a_build() {
+        use DiskHeadroomAvailability::{Available, AwaitingProbe, Reserved, Unavailable};
+        let full = DiskHeadroomRejection::Insufficient {
+            free_gib: 1,
+            required_gib: 11,
+        };
+        let from_soonest = [
+            Available,
+            AwaitingProbe(DiskHeadroomRejection::Stale),
+            Reserved(full),
+            Unavailable(full),
+        ];
+        for (at, sooner) in from_soonest.into_iter().enumerate() {
+            for later in &from_soonest[at..] {
+                assert_eq!(sooner.or_sooner(*later), sooner);
+                assert_eq!(later.or_sooner(sooner), sooner);
+            }
+        }
     }
 
     /// bd-xpan4.1: a running build with 20 GiB has written 15 of them, so
@@ -3627,6 +3863,19 @@ mod tests {
                 root: root.into(),
                 free_gb: caps.disk_free_gb,
                 total_gb: caps.disk_total_gb,
+            });
+            let worker = judge(&caps, Some((9.0, 100.0)), Some(52.97));
+            assert_eq!(worker.reason_code, reason, "{root}");
+        }
+        // The same goes for project roots.
+        for (root, reason) in [
+            ("/data/projects", "pressure_healthy"),
+            ("/mnt/fast/code", "io_stall_critical"),
+        ] {
+            let mut caps = roomy.clone();
+            caps.projects_root_topology = Some(rch_common::SourceTopology {
+                canonical_root: root.into(),
+                alias_root: "/dp".into(),
             });
             let worker = judge(&caps, Some((9.0, 100.0)), Some(52.97));
             assert_eq!(worker.reason_code, reason, "{root}");

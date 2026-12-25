@@ -4,8 +4,10 @@
 #![cfg(unix)]
 
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -95,6 +97,16 @@ impl Fixture {
             .arg(plan.to_string())
             .args(["tracked", "/bin/sh", "-c", body]);
         (receipt, OwnedGroup::spawn(command, None))
+    }
+
+    /// A command that says `ready` and then brings a new file of 4 MiB into the
+    /// build folder in one step. The supervisor may look while a file is still
+    /// being written, and then it rightly stops the build with less than that.
+    fn bring_in_four_mebibytes(&self, name: &str) -> String {
+        let outside = self.root.join(name);
+        let mut random = fs::File::open("/dev/urandom").unwrap().take(4 * MIB);
+        std::io::copy(&mut random, &mut fs::File::create(outside).unwrap()).unwrap();
+        format!("printf ready > ready; mv ../{name} {name}; sleep 30")
     }
 
     fn descriptor_script(&self, body: &str, input: Option<&[u8]>) -> (PathBuf, OwnedGroup) {
@@ -313,13 +325,15 @@ fn stale_fixture_left_by_a_killed_run_is_made_readable_again() {
 #[test]
 fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     let fixture = Fixture::new();
-    let probe = || {
+    let probe_with = |tmpdir: &Path| {
         let output = Command::new(WORKER)
             .args(["capabilities", "--staging-root"])
             .arg(fixture.root.join("future-staging"))
             .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
             .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
             .env(REGISTRY_ENV, &fixture.registry)
+            // The shared Cargo cache lies in the worker's own `$TMPDIR`.
+            .env("TMPDIR", tmpdir)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -334,7 +348,16 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
         );
         let cpu = caps.build_cpu_reservation_v1.expect("CPU report");
         assert!(cpu.capacity_slots > 0);
-        (caps.build_disk_reservations_v1, cpu.reserved_slots)
+        (
+            caps.build_disk_reservations_v1,
+            cpu.reserved_slots,
+            caps.cargo_cache_disk_v1,
+        )
+    };
+    let probe = || {
+        let (rows, cpu_slots, cache) = probe_with(&fixture.root);
+        assert_eq!(cache, None, "it is on the projects disk");
+        (rows, cpu_slots)
     };
     let (_, mut plan, mut command) = fixture.invocation(8 * MIB, 3 * MIB);
     plan["cpu_slots"] = json!(1);
@@ -356,6 +379,10 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     assert_eq!(rows[0].floor_bytes, 3 * MIB);
     assert!(rows[0].free_bytes > 0);
     assert_eq!(fs::read(&ledger).unwrap(), before);
+    // The build doesn't use a cache on another filesystem.
+    let (rows, _, cache) = probe_with(Path::new("/dev"));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(cache.expect("the cache's own row").reserved_bytes, 0);
     fs::write(fixture.target.join("done"), b"done").unwrap();
     let result = owner.finish();
     assert!(result.status.success(), "{result:?}");
@@ -773,11 +800,8 @@ fn unreadable_descendants_do_not_hide_excess_visible_growth() {
     fs::create_dir_all(&unreadable).unwrap();
     let _restore = RestorePermissions(vec![(unreadable.clone(), 0o700)]);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let (path, child) = fixture.shell(
-        MIB,
-        0,
-        "head -c 4194304 /dev/urandom > large-output; printf ready > ready; sleep 30",
-    );
+    let grow = fixture.bring_in_four_mebibytes("large-output");
+    let (path, child) = fixture.shell(MIB, 0, &grow);
     child.ready(&fixture.target.join("ready"));
     let output = child.finish();
     assert!(!output.status.success(), "{output:?}");
@@ -952,11 +976,8 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
     // hides a new writer exceeding it after footprint estimates are corrected.
     let retained = fixture.target.join("retained-output");
     fs::write(&retained, vec![0x5a_u8; 8 * MIB as usize]).unwrap();
-    let (path, child) = fixture.shell(
-        MIB,
-        0,
-        "head -c 4194304 /dev/urandom > large-output; printf ready > ready; sleep 30",
-    );
+    let grow = fixture.bring_in_four_mebibytes("large-output");
+    let (path, child) = fixture.shell(MIB, 0, &grow);
     child.ready(&fixture.target.join("ready"));
     let output = child.finish();
     assert!(!output.status.success(), "{output:?}");
@@ -975,15 +996,17 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
 }
 
 /// A build that writes four times its budget, but in a folder that it was not
-/// given. It then works on there until a file `done` appears.
+/// given. It then works on there until a file `done` appears. It writes in small
+/// steps, because some workers have only 256 MiB of memory disk: all at once
+/// between two samples would be a write rate that soon fills that.
 #[cfg(target_os = "linux")]
 fn writes_elsewhere(fixture: &Fixture, floor: u64) -> (PathBuf, OwnedGroup) {
     let (path, build) = fixture.shell(
         MIB,
         floor,
-        "mkdir -p ../elsewhere && cd ../elsewhere && \
-         head -c 4194304 /dev/urandom >output && echo ready >../ready; \
-         while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
+        "mkdir -p ../elsewhere && cd ../elsewhere || exit 1; n=0; \
+         while [ $n -lt 64 ]; do head -c 65536 /dev/urandom; sleep 0.01; n=$((n+1)); done >output; \
+         echo ready >../ready; while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
     );
     build.ready(&fixture.root.join("ready"));
     (path, build)
@@ -1367,6 +1390,44 @@ fn execution_deadline_keeps_an_incomplete_usage_receipt() {
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.lines().any(|line| line == "RCH_NATIVE_TEST"), "{text}");
     assert_eq!(receipt(&path, USAGE)["complete"], false);
+}
+
+/// bd-qs0yy: the kernel can hold up whoever creates a thread. The supervisor
+/// did that for every sample and walk, and 3 s of silence end a build. So all
+/// threads that watch a build must be there before it starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_build_is_watched_by_the_threads_it_started_with() {
+    // In memory, because a walk that a disk holds up gets more threads.
+    let fixture = Fixture::within(Path::new("/dev/shm"));
+    let (path, child) = fixture.shell(
+        8 * MIB,
+        0,
+        "echo $PPID > supervisor; while [ ! -e finish ]; do sleep 0.05; done",
+    );
+    let supervisor = fixture.target.join("supervisor");
+    child.ready(&supervisor);
+    let supervisor = fs::read_to_string(supervisor).unwrap();
+    let tasks = PathBuf::from(format!("/proc/{}/task", supervisor.trim()));
+    let threads = || -> BTreeSet<_> {
+        let tasks = fs::read_dir(&tasks).unwrap();
+        tasks.map(|task| task.unwrap().file_name()).collect()
+    };
+    let first = threads();
+    // Without a pause, because a sample takes less than a millisecond, and for
+    // longer than the time between two walks.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let now = threads();
+        assert!(
+            now.is_subset(&first),
+            "new threads: {first:?}, then {now:?}"
+        );
+    }
+    fs::write(fixture.target.join("finish"), b"").unwrap();
+    let output = child.finish();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(receipt(&path, USAGE)["complete"], true);
 }
 
 /// Command lines of the processes in `group` that have `path` open.

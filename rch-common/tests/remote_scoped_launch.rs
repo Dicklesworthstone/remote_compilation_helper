@@ -2585,7 +2585,9 @@ rch_fixture_fault() {
     else
         [ "${__sl_admitted:-0}" = 1 ] || return 1
         rch_fixture_ready="$__sl_control/result"
-        [ "$rch_fixture_mode" != missing ] || rch_fixture_ready="$RCH_RESULT_TEST_ROOT/started"
+        case "$rch_fixture_mode" in
+            missing|slow|stuck) rch_fixture_ready="$RCH_RESULT_TEST_ROOT/started";;
+        esac
         rch_fixture_attempt=0
         while [ ! -f "$rch_fixture_ready" ]; do
             rch_fixture_attempt=$((rch_fixture_attempt + 1))
@@ -2639,7 +2641,21 @@ rch_scope_launch_process() {
                 rch_fixture_process "$__sl_child" &&
                     [ "$rch_launch_group" = "$__sl_child" ] &&
                     [ "$rch_launch_birth" = "$__sl_child_start" ] || exit 98
-                kill -KILL -"$__sl_child" || exit 98
+                case "$RCH_RESULT_TEST_MODE" in
+                    exited-slow|exited-stuck)
+                        # A killed compiler that waits for its disk stays in
+                        # the group after its leader. No test can hold a killed
+                        # process, so spare the payload. The leader goes last:
+                        # its watchdog would stop the payload as well.
+                        rch_fixture_member=$(cat "$RCH_RESULT_TEST_ROOT/member") || exit 98
+                        for rch_fixture_pid in $(ps -e -o pid= -o pgid= |
+                            awk -v group="$__sl_child" -v member="$rch_fixture_member" \
+                                '$2 == group && $1 != group && $1 != member { print $1 }'); do
+                            kill -KILL "$rch_fixture_pid" 2>/dev/null
+                        done
+                        kill -KILL "$__sl_child" || exit 98;;
+                    *) kill -KILL -"$__sl_child" || exit 98;;
+                esac
                 rch_fixture_attempt=0
                 while :; do
                     rch_fixture_process "$__sl_child"
@@ -2666,8 +2682,13 @@ exec 3>&2
 rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" "$RCH_RESULT_TEST_LIMIT" \
     RCH_RESULT_TEST_DEADLINE 4242 /bin/sh -c '
         printf "PAYLOAD_START\n"
+        printf "%s\n" "$$" > "$RCH_RESULT_TEST_ROOT/member"
         : > "$RCH_RESULT_TEST_ROOT/started"
-        case "${RCH_RESULT_TEST_MODE#exited-}" in missing|clock-stuck) sleep 30;; esac
+        case "${RCH_RESULT_TEST_MODE#exited-}" in
+            missing|clock-stuck) sleep 30;;
+            slow) exec sleep 5 > /dev/null 2>&1;;
+            stuck) exec sleep 60 > /dev/null 2>&1;;
+        esac
         printf "PAYLOAD_DONE\n"
         exit "$RCH_RESULT_TEST_STATUS"
     '
@@ -2692,7 +2713,11 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" "$RCH_RESULT_TEST_LIM
         let output = Command::new("/usr/bin/timeout")
             .args([
                 "--signal=KILL",
-                "15s",
+                if matches!(mode, "exited-slow" | "exited-stuck") {
+                    "45s"
+                } else {
+                    "15s"
+                },
                 shell,
                 "-c",
                 &script,
@@ -2793,6 +2818,44 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" "$RCH_RESULT_TEST_LIM
                 }
             }
         }
+    }
+
+    /// When rch stops a build (disk budget, time limit), the leader dies with
+    /// its group, and a compiler that waits for the disk can need seconds
+    /// longer. The build then ended as "completion unconfirmed" instead of
+    /// with its reason, and its worker was suspended.
+    #[test]
+    fn a_stopped_build_waits_for_a_member_that_exits_late() {
+        for shell in ["/bin/sh", "/bin/bash"] {
+            let (_, output) = run(shell, "exited-slow", 0);
+            assert_eq!(output.status.code(), Some(137), "{output:?}");
+            assert_eq!(output.stdout, b"PAYLOAD_START\n");
+            assert!(
+                !String::from_utf8_lossy(&output.stderr)
+                    .contains("RCH_SCOPED_COMPLETION_UNCONFIRMED"),
+                "{output:?}"
+            );
+        }
+    }
+
+    /// The wait has an end, and it never signals a group without its leader.
+    #[test]
+    fn a_member_that_never_exits_leaves_the_completion_unconfirmed() {
+        let started = std::time::Instant::now();
+        let (directory, output) = run("/bin/sh", "exited-stuck", 0);
+        assert!(started.elapsed().as_secs() < 45, "{output:?}");
+        let member = std::fs::read_to_string(directory.path().join("member")).unwrap();
+        let member = member.trim();
+        let command = std::fs::read(format!("/proc/{member}/cmdline")).unwrap_or_default();
+        assert_eq!(command, b"sleep\x0060\0", "the member was signalled");
+        assert!(Command::new("kill").arg(member).status().unwrap().success());
+        assert_eq!(output.status.code(), Some(255), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("RCH_SCOPED_COMPLETION_UNCONFIRMED"));
+        assert!(
+            error.contains("reason=exited,admitted=1,cleanup=43"),
+            "{output:?}"
+        );
     }
 
     #[test]

@@ -4112,7 +4112,9 @@ async fn handle_select_worker_request_inner(
                                 .min_free_bytes
                                 .div_ceil(rch_common::BuildDiskBudget::GIB)
                         }),
-                        capacity: slot_admission.disk_capacity,
+                        capacity: slot_admission
+                            .disk_capacity
+                            .map(|sample| sample.for_command(request.command.as_deref())),
                         warm_policy: disk_budget.and_then(|budget| budget.warm_policy),
                     };
 
@@ -6836,6 +6838,7 @@ async fn handle_release_worker_from(
                 crate::workers::RefusedDiskPlacement {
                     growth_gib: state.disk_headroom_gib,
                     floor_gib: state.disk_floor_gib,
+                    disk: state.disk_measured,
                     placed_at: state.started_at_mono,
                 },
             )
@@ -7031,8 +7034,7 @@ async fn handle_release_worker_from(
                 let withheld_gib = ctx.history.unseen_disk_reservation_gib(
                     release_worker_id.as_str(),
                     free_gib,
-                    u64::from(refused.growth_gib),
-                    refused.floor_gib,
+                    &refused,
                 );
                 if worker
                     .hold_foreign_disk_reservations(endpoint, withheld_gib, refused)
@@ -13692,6 +13694,90 @@ mod tests {
                     response.reason,
                     SelectionReason::NoAdmissibleWorkers("critical_pressure=1".into())
                 );
+            }
+        }
+    }
+
+    /// bd-b7wsp: one build whose end nobody confirmed bypasses its worker for a
+    /// minute or two, and that refused every build waiting for the worker. A
+    /// bypass that has lasted longer still does, and so does any bypass for a
+    /// build that can run locally instead.
+    #[tokio::test]
+    async fn a_waiting_build_outlasts_a_short_bypass() {
+        for (began_secs_ago, remote_only) in [(60, true), (60, false), (1_200, true)] {
+            let waits = remote_only && began_secs_ago == 60;
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            set_test_build_disk(&pool, "only", 100.0).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(tokio::sync::Mutex::new(
+                rch_common::bypass_record::BypassRecordStore::with_path(
+                    directory.path().join("bypass"),
+                ),
+            ));
+            pool.attach_bypass_store(Arc::clone(&store));
+            assert!(worker.reserve_slots(4).await);
+            let ctx = make_test_context(pool.clone());
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "patient",
+                "estimated_cores": 2,
+                "preferred_workers": ["only"],
+            }))
+            .unwrap();
+            let bypass = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while ctx.history.queue_depth() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the request must queue");
+                let began = chrono::Utc::now().timestamp_millis() - began_secs_ago * 1000;
+                crate::bypass_recovery_service::record_process_observation_failure(
+                    &store,
+                    &worker,
+                    &worker.endpoint_snapshot().await,
+                    "build:1",
+                    u64::try_from(began).unwrap(),
+                )
+                .await
+                .unwrap();
+                worker.release_slots(4).await;
+                if waits {
+                    // Longer than one poll of the wait loop.
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                    assert_eq!(ctx.history.queue_depth(), 1, "a short bypass");
+                    worker.recover_to_canary().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                    assert_eq!(ctx.history.queue_depth(), 1, "before the canary");
+                    assert_eq!(worker.used_slots(), 0, "not while it lasts");
+                    // Recovery holds the store from here to the worker's return.
+                    let mut store = store.lock().await;
+                    store.remove("only").unwrap();
+                    worker.promote_from_canary().await.unwrap();
+                }
+            };
+            let waiting = handle_select_worker_request_with_convergence(
+                &ctx,
+                request,
+                false,
+                true,
+                Some(30),
+                remote_only,
+                None,
+                false,
+                None,
+            );
+            let (response, ()) = tokio::join!(waiting, bypass);
+            let response = response.unwrap();
+            assert_eq!(ctx.history.queue_depth(), 0);
+            if waits {
+                let selected = response.worker.expect("placed after the bypass");
+                assert_eq!(selected.id.as_str(), "only");
+            } else {
+                assert!(response.worker.is_none());
+                assert_eq!(response.reason, SelectionReason::AllWorkersUnreachable);
             }
         }
     }
@@ -28491,6 +28577,7 @@ mod tests {
             let refused = RefusedDiskPlacement {
                 growth_gib: 20,
                 floor_gib: 10,
+                disk: None,
                 placed_at,
             };
             assert!(

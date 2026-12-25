@@ -5582,7 +5582,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         self.cargo_disk_scope_captured = true;
         self.cargo_disk_cache = None;
         self.cargo_disk_cache_base = None;
-        if command.contains("cargo") {
+        if rch_common::uses_cargo_cache(command) {
             // Cargo isolation historically also wraps non-Cargo commands whose
             // arguments contain "cargo" (for example cargo_bridge.c). Preserve
             // those commands while still guarding its bounded cache setup.
@@ -18670,11 +18670,24 @@ Number of files transferred: 42
         }
     }
 
+    /// A command that brings 2 MiB into the build folder in one step. The guard
+    /// may look while a file is still being written, and then it rightly stops
+    /// the build with less than the whole file.
+    #[cfg(target_os = "linux")]
+    fn move_two_mebibytes_to(place: &str) -> (tempfile::TempDir, String) {
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("output");
+        std::fs::write(&file, vec![0_u8; 2 << 20]).unwrap();
+        let command = format!("mv '{}' {place}", file.display());
+        (outside, command)
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn disk_budget_real_shell_workspace_growth_is_typed_and_artifacts_remain() {
         let _guard = test_guard!();
         let directory = tempfile::tempdir().unwrap().keep();
+        let (_outside, grow) = move_two_mebibytes_to("workspace-output");
         let pipeline = disk_budget_test_pipeline(&directory, Some(7), 15).with_disk_budget(Some(
             rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
@@ -18686,10 +18699,7 @@ Number of files transferred: 42
         ));
         let output = run_external_timeout_fixture(
             &directory,
-            &pipeline.build_remote_command(
-                "head -c 2097152 /dev/zero > workspace-output; exec sleep 20",
-                None,
-            ),
+            &pipeline.build_remote_command(&format!("{grow}; exec sleep 20"), None),
         )
         .await;
         let result = CommandResult {
@@ -18739,12 +18749,10 @@ Number of files transferred: 42
                 warm_policy: None,
             }));
         let registry = PrivateDiskRegistry::new();
+        let (_outside, grow) = move_two_mebibytes_to("../parent-output");
         let output = run_external_timeout_fixture_within(
             &source,
-            &pipeline.build_remote_command(
-                "head -c 2097152 /dev/zero > ../parent-output; exec sleep 60",
-                None,
-            ),
+            &pipeline.build_remote_command(&format!("{grow}; exec sleep 60"), None),
             Some(registry.path()),
             std::time::Duration::from_secs(25),
         )

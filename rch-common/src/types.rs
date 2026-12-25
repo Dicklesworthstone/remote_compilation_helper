@@ -1771,6 +1771,18 @@ pub struct BuildDiskReservation {
     pub written_bytes: u64,
 }
 
+/// Says that a worker's staging root and its project roots draw on different
+/// free space. A build then needs room only where it writes: isolated builds
+/// under the staging root, builds of mirrored projects under the project roots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SeparateStagingDisk {
+    /// The staging filesystem's place in `build_disk_reservations_v1`. Absent
+    /// while no live build has a reservation there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_row: Option<usize>,
+}
+
 /// CPU slots in the same worker ledger snapshot as [`BuildDiskReservation`].
 /// Every dispatcher's live builds count, without saying whose they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,6 +2024,18 @@ pub struct WorkerCapabilities {
     /// measurements; they may live on different filesystems.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_disk: Option<StagingDiskProbe>,
+    /// Present only if the staging root shares no free space with a project
+    /// root. Older workers omit it, and so does one that cannot tell: every
+    /// build is then judged by the smaller of the two filesystems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separate_staging_disk_v1: Option<SeparateStagingDisk>,
+    /// The filesystem of the shared Cargo cache, if the project and staging
+    /// roots are all on others. A build that uses the cache needs its whole
+    /// budget there too ([`crate::gc_roots::uses_cargo_cache`]); no other build
+    /// does. Also reported without live builds: a full one refuses the next.
+    /// Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_cache_disk_v1: Option<BuildDiskReservation>,
     /// Free space in GB on `/tmp`, retained independently of the tightest
     /// mount. Its absolute safety floor can be violated even when a build
     /// filesystem has a lower free-space ratio. Older workers omit it.
@@ -2159,6 +2183,7 @@ impl WorkerCapabilities {
     pub fn bind_staging_disk(&mut self, requested: Option<&str>) {
         let Some(root) = requested else {
             self.staging_disk = None;
+            self.separate_staging_disk_v1 = None;
             self.disk_mounts_v1.staging = None;
             return;
         };
@@ -2170,6 +2195,7 @@ impl WorkerCapabilities {
         {
             return;
         }
+        self.separate_staging_disk_v1 = None;
         self.disk_mounts_v1.staging = None;
         self.probe_warnings.push(format!(
             "staging disk probe did not acknowledge configured root {root}"
@@ -2203,8 +2229,9 @@ impl WorkerCapabilities {
     }
 
     /// Complete build-storage capacity, without the legacy `/tmp` fallback.
-    /// Reservations remain worker-wide, so the minimum free bytes across
-    /// usable build roots conservatively funds work on either filesystem.
+    /// The minimum free bytes across usable build roots conservatively funds
+    /// work on either filesystem. Admission of one build uses more: see
+    /// [`SeparateStagingDisk`].
     pub fn measured_build_disk_gb(&self) -> Option<(f64, f64)> {
         let projects = valid_build_disk_gb(self.build_disk_free_gb, self.build_disk_total_gb);
         let Some(staging) = &self.staging_disk else {
@@ -6303,6 +6330,36 @@ retry_max = 2
         wire["build_overlay_pools_v1"] = serde_json::json!(["0123abcd"]);
         let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(current.build_overlay_pools_v1, ["0123abcd"]);
+        assert_eq!(current.separate_staging_disk_v1, None);
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        for (mark, reservation_row) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({ "reservation_row": 0 }), Some(0)),
+        ] {
+            wire["separate_staging_disk_v1"] = mark;
+            let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                current.separate_staging_disk_v1,
+                Some(SeparateStagingDisk { reservation_row })
+            );
+            assert_eq!(current.cargo_cache_disk_v1, None);
+            assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        }
+        // Without a live build the row still tells how much is free.
+        wire["cargo_cache_disk_v1"] = serde_json::json!({
+            "free_bytes": 4294967296u64, "reserved_bytes": 0, "floor_bytes": 0,
+        });
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            current.cargo_cache_disk_v1,
+            Some(BuildDiskReservation {
+                free_bytes: 4 * BuildDiskBudget::GIB,
+                reserved_bytes: 0,
+                floor_bytes: 0,
+                written_bytes: 0,
+            })
+        );
+        assert_eq!(current.measured_build_disk_gb(), Some((42.0, 100.0)));
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }
 
@@ -9753,6 +9810,34 @@ retry_max = 2
             });
             assert_eq!(caps.measured_build_disk_gb(), None);
             assert_eq!(caps.build_disk_gb(), (None, None));
+        }
+    }
+
+    /// The mark describes the staging root that the worker measured. For any
+    /// other root it would let a build pass on a disk that nobody looked at.
+    #[test]
+    fn a_separate_staging_disk_counts_only_for_the_configured_root() {
+        for (configured, kept) in [
+            (Some("/mnt/staging/rch"), true),
+            (Some("/mnt/staging/rch/"), true),
+            (Some("/mnt/moved/rch"), false),
+            (None, false),
+        ] {
+            let mark = Some(SeparateStagingDisk {
+                reservation_row: Some(0),
+            });
+            let mut caps = WorkerCapabilities {
+                staging_disk: Some(StagingDiskProbe {
+                    root: "/mnt/staging/rch".into(),
+                    free_gb: Some(300.0),
+                    total_gb: Some(1000.0),
+                }),
+                separate_staging_disk_v1: mark,
+                ..Default::default()
+            };
+            caps.bind_staging_disk(configured);
+            let expected = mark.filter(|_| kept);
+            assert_eq!(caps.separate_staging_disk_v1, expected, "{configured:?}");
         }
     }
 

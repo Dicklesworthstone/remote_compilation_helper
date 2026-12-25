@@ -576,8 +576,14 @@ impl AdmissionGate {
         let wid = WorkerId::new(worker_id);
         let h_score = match disk_free_gb {
             Some(free_gb) => {
+                // Without a build-disk sample this is the tightest mount.
+                let disk = match pressure.build_disk_free_gb {
+                    Some(_) => (worker.admission_disk_capacity().await)
+                        .and_then(|sample| sample.smaller_disk()),
+                    None => None,
+                };
                 self.headroom
-                    .headroom_score(&wid, project_id, free_gb)
+                    .headroom_score(&wid, project_id, free_gb, disk)
                     .await
             }
             None => 1.0,
@@ -2066,5 +2072,100 @@ mod tests {
         );
 
         let _ = history.finish_active_build(active.id, 0, Some(500), None, None);
+    }
+
+    /// bd-m4cd8: this gate knows the smaller of a worker's two disks, and took
+    /// the reservations of all builds there from it. Builds on a large staging
+    /// share then kept every other build away from the worker.
+    #[tokio::test]
+    async fn only_builds_on_the_smaller_disk_take_headroom_from_it() {
+        use crate::disk_pressure::BuildDisk::{self, Projects, Staging};
+        use crate::disk_pressure::DiskHeadroomAdmission;
+        use crate::history::ActiveBuildAdmission;
+        use rch_common::types::{SeparateStagingDisk, StagingDiskProbe};
+
+        const SHARE: &str = "/mnt/share/rch";
+        let _guard = test_guard!();
+        let admitted = async |(projects_gib, share_gib): (f64, f64),
+                              told_apart: bool,
+                              builds_on: Option<BuildDisk>| {
+            let worker = WorkerState::new(WorkerConfig {
+                id: WorkerId::new("mini"),
+                remote_base: Some(SHARE.into()),
+                ..WorkerConfig::default()
+            });
+            let capabilities = rch_common::WorkerCapabilities {
+                build_disk_free_gb: Some(projects_gib),
+                build_disk_total_gb: Some(2000.0),
+                staging_disk: Some(StagingDiskProbe {
+                    root: SHARE.into(),
+                    free_gb: Some(share_gib),
+                    total_gb: Some(5000.0),
+                }),
+                separate_staging_disk_v1: told_apart.then_some(SeparateStagingDisk {
+                    reservation_row: None,
+                }),
+                ..Default::default()
+            };
+            let (free_gib, _) = capabilities.measured_build_disk_gb().unwrap();
+            assert_eq!(free_gib, 60.0);
+            worker.set_capabilities(capabilities).await;
+            let mut pressure = make_assessment(PressureState::Healthy, Some(60.0));
+            pressure.build_disk_free_gb = Some(free_gib);
+            worker.set_pressure_assessment(pressure).await;
+
+            let history = Arc::new(BuildHistory::new(10));
+            let gate = make_gate(history.clone());
+            assert!(gate.evaluate(&worker, "mini", "next").await.is_admitted());
+            for requested_gib in [30, 25] {
+                let root = builds_on.map(|disk| match disk {
+                    Projects => "/data/projects",
+                    Staging => SHARE,
+                });
+                let build = history
+                    .try_start_active_build_in_lanes(
+                        format!("project-{requested_gib}"),
+                        "mini".into(),
+                        "cargo test".into(),
+                        0,
+                        Some(format!("wrapper-{requested_gib}")),
+                        1,
+                        BuildLocation::Remote,
+                        None,
+                        DiskHeadroomAdmission {
+                            requested_gib,
+                            floor_gib: 0,
+                            capacity: worker.admission_disk_capacity().await,
+                            warm_policy: None,
+                        },
+                        Some(worker.endpoint_snapshot().await),
+                        root.map(|root| rch_common::SourceTopology {
+                            canonical_root: root.into(),
+                            alias_root: root.into(),
+                        }),
+                        1,
+                    )
+                    .unwrap();
+                assert!(matches!(build, ActiveBuildAdmission::Admitted(_)));
+            }
+            match gate.evaluate(&worker, "mini", "next").await {
+                AdmissionVerdict::Admit { .. } => true,
+                AdmissionVerdict::Reject { reason_code, .. } => {
+                    assert_eq!(reason_code, "admission_insufficient_headroom");
+                    false
+                }
+            }
+        };
+
+        // 55 of the smaller disk's 60 GiB are taken, or nothing.
+        let (small_projects, small_share) = ((60.0, 450.0), (450.0, 60.0));
+        assert!(admitted(small_projects, true, Some(Staging)).await);
+        assert!(!admitted(small_projects, true, Some(Projects)).await);
+        assert!(admitted(small_share, true, Some(Projects)).await);
+        assert!(!admitted(small_share, true, Some(Staging)).await);
+        // Unknown whereabouts, and a worker that does not tell its disks apart.
+        assert!(!admitted(small_projects, true, None).await);
+        assert!(!admitted(small_projects, false, Some(Staging)).await);
+        assert!(!admitted(small_share, false, Some(Projects)).await);
     }
 }
