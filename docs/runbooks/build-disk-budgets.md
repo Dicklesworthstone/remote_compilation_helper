@@ -158,8 +158,14 @@ retry.
 A running build that writes more than its budget is not stopped at once. The
 worker asks its own ledger for a larger budget, half as much again each time,
 while the build goes on. The ledger agrees only if the free space covers the
-new budget, everything that other running builds may still write, and the
-protected floor.
+new budget, half of what the other running builds may still write, and the
+protected floor. A new build is stricter: it starts only if the free space
+covers everything that the running ones may still write.
+
+Half is nearly always enough. Of 1,028 builds on 24 and 25 December 2026, one in
+ten wrote more than half of its budget. If the disk fills up after all, a build
+whose larger budget uses space that others have reserved stops before them, 4 GiB
+above the point where every build on the disk is stopped.
 
 An answer can take up to 30 seconds. Until it comes, only the protected floor
 stops the build. A build that has ended needs no answer: it keeps its result if
@@ -168,8 +174,8 @@ it stayed within the limit.
 The daemon sets the limit for this: four times its whole cold estimate.
 `max_build_growth_gib` caps it, so with that setting a build never gets more
 than the operator allows. The build is stopped with `RCH-E330` and reason
-`growth` when it reaches the limit or when the ledger refuses. The message says
-which of the two it was.
+`growth` when it reaches the limit, when the ledger refuses, or when it has to
+stop before the others. The message says which of these it was.
 
 The receipt of a build that got more shows `granted_growth_bytes` next to
 `max_growth_bytes`, the budget it started with. The daemon learns its growth, so

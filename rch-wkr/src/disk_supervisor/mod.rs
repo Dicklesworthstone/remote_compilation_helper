@@ -1110,7 +1110,8 @@ mod unix {
         budget: u64,
         /// What stops the build if the ledger refuses.
         overrun: Failure,
-        answer: Pending<()>,
+        /// Whether the raise uses room that other builds have reserved.
+        answer: Pending<bool>,
         withdrawn: Arc<AtomicBool>,
     }
 
@@ -1163,10 +1164,11 @@ mod unix {
             })
         }
 
-        /// The granted budget, or nothing while the ledger has not answered.
-        fn ready(&self) -> Result<Option<u64>> {
+        /// The granted budget and whether it uses room that other builds have
+        /// reserved, or nothing while the ledger has not answered.
+        fn ready(&self) -> Result<Option<(u64, bool)>> {
             match self.answer.ready() {
-                Ok(answer) => Ok(answer.map(|()| self.budget)),
+                Ok(answer) => Ok(answer.map(|borrows| (self.budget, borrows))),
                 Err(refusal) => {
                     let mut overrun = self.overrun.clone();
                     overrun
@@ -1726,9 +1728,9 @@ mod unix {
                     }
                 }
                 if let Some(pending) = &extension
-                    && let Some(budget) = pending.ready()?
+                    && let Some((budget, borrows)) = pending.ready()?
                 {
-                    accounting.raise_budget(budget);
+                    accounting.raise_budget(budget, borrows);
                     extension = None;
                 }
                 // Each newer free-space sample decides this again, too: a
@@ -1901,7 +1903,7 @@ mod unix {
                     "disk ledger answer deadline",
                     move || {
                         let _ = held.recv();
-                        Ok(())
+                        Ok(false)
                     },
                 )
                 .unwrap(),
@@ -1910,7 +1912,7 @@ mod unix {
             let refused = loop {
                 match extension.ready() {
                     Ok(None) => thread::sleep(Duration::from_millis(5)),
-                    Ok(Some(budget)) => panic!("nobody granted {budget}"),
+                    Ok(Some((budget, _))) => panic!("nobody granted {budget}"),
                     Err(refused) => break refused,
                 }
             };

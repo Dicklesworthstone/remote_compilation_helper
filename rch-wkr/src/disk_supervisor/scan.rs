@@ -34,11 +34,11 @@ const WALK_ALONE_FOR: Duration = Duration::from_secs(1);
 /// worker's network share, and sixteen were no faster than eight (bd-5hrwy).
 const WALK_HELPERS: usize = 7;
 const LOOK_UP_AT_ONCE: usize = 128;
-/// How much earlier than the others a build stops that has outgrown its budget
-/// with what it wrote elsewhere.
-const ELSEWHERE_DISTANCE: u64 = 4 * 1024 * 1024 * 1024;
-/// How often those folders are looked for and counted. A slow count rests
-/// longer, like a slow output walk.
+/// How much earlier than the others a build stops that uses more room than it
+/// has reserved ([`Accounting::make_way`]).
+const MAKE_WAY_DISTANCE: u64 = 4 * 1024 * 1024 * 1024;
+/// How often folders that a build made elsewhere are looked for and counted. A
+/// slow count rests longer, like a slow output walk.
 const ELSEWHERE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_ELSEWHERE_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_ELSEWHERE_FOLDERS: usize = 16;
@@ -1409,6 +1409,8 @@ pub(super) struct Accounting {
     previous: Option<(Instant, BTreeMap<u64, u64>)>,
     /// How far above its floor a filesystem had to be at the last sample.
     margin: u64,
+    /// The budget uses room that other builds have reserved (bd-xpan4.12).
+    borrows: bool,
     pub(super) elsewhere: Elsewhere,
     /// Free space last observed before the running output walk began.
     walk_start_free: Option<BTreeMap<u64, u64>>,
@@ -1465,6 +1467,7 @@ impl Accounting {
                 .collect(),
             previous: None,
             margin: 0,
+            borrows: false,
             elsewhere: Elsewhere::default(),
             walk_start_free: None,
             proven_walk: None,
@@ -1591,21 +1594,25 @@ impl Accounting {
         Ok(())
     }
 
-    /// A build that has outgrown its budget with what it wrote elsewhere lives
-    /// on room that the ledger promised to others. When that runs out it has to
-    /// stop before they do. The space it has taken may come back too late for
-    /// them, so it stops [`ELSEWHERE_DISTANCE`] earlier.
+    /// A build lives on room that the ledger promised to others if it has
+    /// outgrown its budget with what it wrote elsewhere, or got a larger budget
+    /// out of their share. When that runs out it has to stop before they do. The
+    /// space it has taken may come back too late for them, so it stops
+    /// [`MAKE_WAY_DISTANCE`] earlier.
+    ///
+    /// A raised build stops for its `growth`, as if the ledger had refused. That
+    /// lets the daemon start the command with more the next time.
     pub(super) fn make_way(&self) -> Result<()> {
+        let distance = self.margin.saturating_add(MAKE_WAY_DISTANCE);
+        let short = |device: &u64| {
+            let free = self.free[device];
+            (free <= self.floors[device].saturating_add(distance)).then_some(free)
+        };
         let elsewhere = self.elsewhere.last();
-        if elsewhere.bytes == 0 || self.peak_growth.saturating_add(elsewhere.bytes) <= self.budget {
-            return Ok(());
-        }
-        let distance = self.margin.saturating_add(ELSEWHERE_DISTANCE);
-        let short = (elsewhere.devices.iter())
-            .map(|device| (self.free[device], self.floors[device]))
-            .find(|(free, floor)| *free <= floor.saturating_add(distance));
-        short.map_or(Ok(()), |(free, _)| {
-            Err(Failure::new(
+        let outgrown =
+            elsewhere.bytes > 0 && self.peak_growth.saturating_add(elsewhere.bytes) > self.budget;
+        if outgrown && let Some(free) = elsewhere.devices.iter().find_map(short) {
+            return Err(Failure::new(
                 "free_floor",
                 free,
                 self.peak_growth,
@@ -1614,8 +1621,22 @@ impl Accounting {
                     elsewhere.bytes >> 20,
                     elsewhere.folder.display()
                 ),
-            ))
-        })
+            ));
+        }
+        if self.borrows
+            && let Some(free) = self.free.keys().find_map(short)
+        {
+            return Err(Failure::new(
+                "growth",
+                free,
+                self.peak_growth,
+                format!(
+                    "this build outgrew its budget and was raised to {} bytes with space that other builds have reserved; the disk is filling up, so it stops before them",
+                    self.budget
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// How much longer the last free-space sample keeps every protected floor
@@ -1768,9 +1789,11 @@ impl Accounting {
         (wanted > self.peak_growth.saturating_add(growth_buffer(wanted))).then_some(wanted)
     }
 
-    /// Only after the worker's ledger has granted it.
-    pub(super) fn raise_budget(&mut self, budget: u64) {
+    /// Only after the worker's ledger has granted it. `borrows` says whether
+    /// that took room that other builds have reserved.
+    pub(super) fn raise_budget(&mut self, budget: u64, borrows: bool) {
         self.budget = budget;
+        self.borrows = borrows;
     }
 
     /// The build has ended past its budget. It writes nothing more, so it needs
@@ -2557,7 +2580,7 @@ mod tests {
         // Half as much again, or a quarter more than a build has that is
         // already past that.
         assert_eq!(accounting.larger_budget(32 * GIB), Some(12 * GIB));
-        accounting.raise_budget(12 * GIB);
+        accounting.raise_budget(12 * GIB, false);
         assert!(!accounting.walk_cover().is_zero());
         walk(&mut accounting, 11 * GIB).unwrap();
         let usage = accounting.usage(true, Some(0));
@@ -2759,6 +2782,38 @@ mod tests {
         watch(&mut accounting, 3600, 11 * GIB).expect("nothing is left elsewhere");
         let usage = accounting.usage(true, Some(0));
         assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 12 * MIB);
+    }
+
+    /// bd-xpan4.12: the space was promised to others, who may still need it.
+    #[test]
+    fn a_build_raised_out_of_others_reservations_stops_before_them() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let mut accounting = Accounting::new(8 * MIB, 10 * GIB, &value, None, false).unwrap();
+        let (start, mut at) = (Instant::now(), 0);
+        let free = |free| BTreeMap::from([(device, free)]);
+        accounting.admit(free(40 * GIB), free(10 * GIB), start);
+        let mut watch = |accounting: &mut Accounting, left| {
+            at += 3600;
+            accounting
+                .observe_free(free(left), start + Duration::from_secs(at))
+                .expect("above the distance that every build keeps");
+            accounting.make_way()
+        };
+
+        watch(&mut accounting, 11 * GIB).expect("it has its own budget");
+        accounting.raise_budget(12 * MIB, false);
+        watch(&mut accounting, 11 * GIB).expect("nobody else had reserved that");
+        accounting.raise_budget(18 * MIB, true);
+        watch(&mut accounting, 15 * GIB).expect("there is room");
+        let failure = watch(&mut accounting, 14 * GIB).unwrap_err();
+        // The daemon learns from this reason that the command needs more.
+        assert_eq!((failure.reason, failure.free), ("growth", 14 * GIB));
+        assert!(failure.detail.contains("raised to 18874368 bytes"));
+        // The next raise fits beside everybody again.
+        accounting.raise_budget(27 * MIB, false);
+        watch(&mut accounting, 11 * GIB).unwrap();
     }
 
     #[test]

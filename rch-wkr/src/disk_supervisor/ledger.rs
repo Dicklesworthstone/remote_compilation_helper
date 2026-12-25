@@ -806,9 +806,14 @@ impl Registry {
 
     /// Raise a running build's budget to `reservation.budget` in its own
     /// entry, if every device has room for it beside the floor and what the
-    /// other live builds may still write (bd-vc7ab). `counted` is what this
-    /// build itself has just found to be its output. After an error the build
-    /// has no claim to more than it had.
+    /// other live builds may still write (bd-vc7ab), or at least half of that.
+    /// Few builds write half of their budget, and one that is refused here is
+    /// lost (bd-xpan4.12). `counted` is what this build itself has just found
+    /// to be its output. After an error the build has no claim to more than it
+    /// had.
+    ///
+    /// Returns whether the raise uses room that others have reserved. Such a
+    /// build has to stop before them if the space runs out.
     ///
     /// `proceed` is asked while waiting for the lock and before writing.
     pub(super) fn extend(
@@ -817,7 +822,7 @@ impl Registry {
         counted: Option<&Written>,
         mut sample: impl FnMut() -> Result<Sample>,
         mut proceed: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.extend_with(
             reservation,
             counted,
@@ -834,15 +839,12 @@ impl Registry {
         sample: &mut impl FnMut() -> Result<Sample>,
         proceed: &mut P,
         mut census: impl FnMut(&mut P) -> Result<Snapshot>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let lock = self.locked(proceed)?;
         let (mut records, previous) = self.read()?;
+        let build = Hold::from(reservation);
         let mut owned = false;
-        for entry in records.iter_mut().filter(|entry| {
-            entry.boot == reservation.boot
-                && entry.group == u64::from(reservation.group)
-                && entry.leader_start == reservation.leader_start
-        }) {
+        for entry in records.iter_mut().filter(|entry| build.is(entry)) {
             entry.budget = reservation.budget;
             entry.validate()?;
             if let Some(counted) = counted {
@@ -857,36 +859,46 @@ impl Registry {
         }
         let (mut free, _) = sample()?;
         verify_devices(&free, &reservation.devices)?;
-        let mut short = short_device(&records, &free);
-        if short.is_some() {
+        let mut borrows = false;
+        if short_device(&records, &free, None).is_some() {
             // Dead entries hold nothing back. The next admission removes them.
             // Others wait for this lock, so look for them only if it matters.
             let mut live = records.clone();
             retain_live(&mut live, &reservation.boot, &census(proceed)?);
             (free, _) = sample()?;
             verify_devices(&free, &reservation.devices)?;
-            short = short_device(&live, &free);
-        }
-        if let Some(available) = short {
-            return Err(Failure::new(
-                "admission",
-                available,
-                0,
-                "free space cannot cover a larger budget beside active builds and the floor",
-            ));
+            borrows = short_device(&live, &free, None).is_some();
+            if let Some(available) = short_device(&live, &free, Some(&build)) {
+                return Err(Failure::new(
+                    "admission",
+                    available,
+                    0,
+                    "free space cannot cover a larger budget beside active builds and the floor",
+                ));
+            }
         }
         proceed()?;
-        self.publish(records, previous.as_ref(), &lock)
+        self.publish(records, previous.as_ref(), &lock)?;
+        Ok(borrows)
     }
 }
 
 /// Free space on a device that cannot cover its floor and what the builds in
-/// `records` may still write there.
-fn short_device(records: &[Entry], free: &Samples) -> Option<u64> {
+/// `records` may still write there. With `raised`, only half of what the
+/// builds other than that one may still write.
+fn short_device(records: &[Entry], free: &Samples, raised: Option<&Hold>) -> Option<u64> {
     free.iter()
         .find(|&(&device, &available)| {
             let (floor, reserved, _) = reserved_on_device(records, device, available);
-            u128::from(available) < u128::from(floor) + reserved
+            let held = raised.map_or(reserved, |build| {
+                let own: Vec<_> = (records.iter())
+                    .filter(|entry| build.is(entry))
+                    .cloned()
+                    .collect();
+                let (_, own, _) = reserved_on_device(&own, device, available);
+                own + reserved.saturating_sub(own).div_ceil(2)
+            });
+            u128::from(available) < u128::from(floor) + held
         })
         .map(|(_, &available)| available)
 }
@@ -2352,7 +2364,7 @@ mod tests {
         budget: u64,
         free: u64,
         live: &[u32],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut reservation = request(budget, 10 * GIB, &[1]);
         reservation.group = group;
         registry.extend_with(
@@ -2431,10 +2443,11 @@ mod tests {
         assert_eq!(groups(), [(800, 20 * GIB)]);
     }
 
-    /// bd-vc7ab: a build that outgrew its budget may take what nobody else
-    /// has a claim to, down to the last byte and no further.
+    /// bd-vc7ab, bd-xpan4.12: a build that outgrew its budget may take what
+    /// nobody else has a claim to and half of what others may still write,
+    /// down to the last byte and no further.
     #[test]
-    fn a_running_build_gets_a_larger_budget_only_from_space_nobody_else_holds() {
+    fn a_running_build_gets_a_larger_budget_beside_half_of_what_others_may_write() {
         let fixture = Fixture::new();
         let mut other = build(600, 20 * GIB);
         other.extra.insert("newer".into(), true.into());
@@ -2443,20 +2456,33 @@ mod tests {
             extend_on_device_1(&fixture.registry, 500, budget, free, live)
         };
         // The floor needs 10 GiB and the other build may still write 20.
-        let refused = extend(12 * GIB, 42 * GIB - 1, &[500, 600]).unwrap_err();
+        let refused = extend(12 * GIB, 32 * GIB - 1, &[500, 600]).unwrap_err();
         assert_eq!(refused.reason, "admission");
         assert_eq!(fixture.bytes(), before);
-        extend(12 * GIB, 42 * GIB, &[500, 600]).unwrap();
+        assert!(extend(12 * GIB, 32 * GIB, &[500, 600]).unwrap());
+        assert!(extend(12 * GIB, 42 * GIB - 1, &[500, 600]).unwrap());
+        assert!(!extend(12 * GIB, 42 * GIB, &[500, 600]).unwrap());
         let (entries, _) = fixture.registry.read().unwrap();
         let budgets: Vec<_> = (entries.iter())
             .map(|entry| (entry.group, entry.budget, entry.extra.len()))
             .collect();
         assert_eq!(budgets, [(500, 12 * GIB, 0), (600, 20 * GIB, 1)]);
 
+        // The other has written 8 of its 20 GiB, so half of 12 is held back.
+        let other = fixture.registry.read().unwrap().0.remove(1);
+        let count = written(&other, 50 * GIB, 8 * GIB);
+        fixture.registry.publish_written(&count).unwrap();
+        assert!(extend(12 * GIB, 28 * GIB - 1, &[500, 600]).is_err());
+        assert!(extend(12 * GIB, 28 * GIB, &[500, 600]).unwrap());
+
         // A build that has ended holds nothing back.
-        extend(30 * GIB, 40 * GIB, &[500]).unwrap();
+        assert!(!extend(30 * GIB, 40 * GIB, &[500]).unwrap());
         // The next admission is charged the larger budget.
         assert!(admit_on_device_1(&fixture, GIB, 41 * GIB - 1, &[500]).is_err());
+        // A new build never gets what another one has reserved.
+        fixture.write_entries(vec![build(500, 12 * GIB), build(700, 20 * GIB)]);
+        assert!(admit_on_device_1(&fixture, GIB, 43 * GIB - 1, &[500, 700]).is_err());
+        admit_on_device_1(&fixture, GIB, 43 * GIB, &[500, 700]).unwrap();
     }
 
     /// The count of what this build wrote is not charged to it again.
@@ -2637,37 +2663,46 @@ mod tests {
         assert_eq!(fixture.registry.read().unwrap().0.len(), 1);
     }
 
+    /// Of two raises at the same moment, one is charged for the other. It is
+    /// refused, or it is the one that has to stop first (bd-xpan4.12).
     #[test]
-    fn two_builds_never_get_the_same_free_space() {
+    fn two_raises_at_once_are_charged_for_each_other() {
         use std::sync::{Arc, Barrier};
 
-        let fixture = Fixture::new();
-        fixture.write_entries(vec![build(500, 8 * GIB), build(600, 8 * GIB)]);
-        let ready = Arc::new(Barrier::new(2));
-        let builds: Vec<_> = [500, 600]
-            .into_iter()
-            .map(|group| {
-                let root = fixture.registry.root.clone();
-                let lock_timeout = fixture.registry.lock_timeout;
-                let ready = Arc::clone(&ready);
-                std::thread::spawn(move || {
-                    let registry = Registry::at(root, lock_timeout).unwrap();
-                    ready.wait();
-                    // Room for the floor, both budgets and one larger one.
-                    extend_on_device_1(&registry, group, 12 * GIB, 30 * GIB, &[500, 600])
+        // Beside the floor of 10 GiB, the first needs 12 GiB and half of 8, the
+        // second 12 GiB and half of 12. With 30 GiB free the first leaves the
+        // other its whole budget.
+        for (free, expected, budgets) in [
+            (28 * GIB - 1, [Ok(true), Err("admission")], 20 * GIB),
+            (30 * GIB, [Ok(false), Ok(true)], 24 * GIB),
+        ] {
+            let fixture = Fixture::new();
+            fixture.write_entries(vec![build(500, 8 * GIB), build(600, 8 * GIB)]);
+            let ready = Arc::new(Barrier::new(2));
+            let builds: Vec<_> = [500, 600]
+                .into_iter()
+                .map(|group| {
+                    let root = fixture.registry.root.clone();
+                    let lock_timeout = fixture.registry.lock_timeout;
+                    let ready = Arc::clone(&ready);
+                    std::thread::spawn(move || {
+                        let registry = Registry::at(root, lock_timeout).unwrap();
+                        ready.wait();
+                        extend_on_device_1(&registry, group, 12 * GIB, free, &[500, 600])
+                    })
                 })
-            })
-            .collect();
-        let granted = (builds.into_iter())
-            .map(|build| build.join().unwrap())
-            .filter(Result::is_ok)
-            .count();
-        assert_eq!(granted, 1);
-        let (entries, _) = fixture.registry.read().unwrap();
-        assert_eq!(
-            entries.iter().map(|entry| entry.budget).sum::<u64>(),
-            20 * GIB
-        );
+                .collect();
+            let mut raised: Vec<_> = (builds.into_iter())
+                .map(|build| build.join().unwrap().map_err(|failure| failure.reason))
+                .collect();
+            raised.sort_unstable();
+            assert_eq!(raised, expected, "{free} bytes free");
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(
+                entries.iter().map(|entry| entry.budget).sum::<u64>(),
+                budgets
+            );
+        }
     }
 
     /// bd-xpan4.1: free space is already smaller by what a build wrote.
