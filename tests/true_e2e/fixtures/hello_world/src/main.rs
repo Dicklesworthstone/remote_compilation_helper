@@ -9,7 +9,19 @@ use std::process::ExitCode;
 
 fn main() -> std::io::Result<ExitCode> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--rch-probe") {
+    let mode = args.next();
+    if mode.as_deref() == Some("--rch-publication-probe") {
+        let nonce = args.next().unwrap_or_default();
+        let case = args.next().unwrap_or_default();
+        if nonce.len() != 32 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(ExitCode::from(2));
+        }
+        eprintln!("rch-publication-start {nonce}");
+        publication_probe(std::path::Path::new("."), &nonce, &case)?;
+        eprintln!("rch-publication-return {nonce} 17");
+        return Ok(ExitCode::from(17));
+    }
+    if mode.as_deref() == Some("--rch-probe") {
         let nonce = args.next().unwrap_or_default();
         let Some(code) = args.next().and_then(|value| value.parse::<u8>().ok()) else {
             return Ok(ExitCode::from(2));
@@ -38,4 +50,45 @@ fn main() -> std::io::Result<ExitCode> {
     println!("Hello from rch test fixture!");
     println!("2 + 2 = {}", add(2, 2));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Fresh jobs must receive a prepared empty directory, even when the
+/// payload will leave it empty. The incremental control consumes a seed.
+fn publication_probe(root: &std::path::Path, nonce: &str, case: &str) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::Error;
+    let reports = root.join("reports");
+    let primary = reports.join("test.json");
+    let nested = reports.join("nested/test.json");
+    if case == "incremental" {
+        if fs::read(&primary)? != br#"{"value":"first"}"#
+            || fs::read(&nested)? != br#"{"value":"retained"}"#
+        {
+            return Err(Error::other("incremental job did not receive the seed"));
+        }
+        return Ok(());
+    }
+    if fs::read_dir(&reports)?.next().transpose()?.is_some() {
+        return Err(Error::other("fresh result directory was not empty"));
+    }
+    eprintln!("rch-publication-empty {nonce}");
+    match case {
+        "both" => {
+            fs::create_dir(reports.join("nested"))?;
+            fs::File::create_new(primary)?.write_all(br#"{"value":"first"}"#)?;
+            fs::File::create_new(nested)?.write_all(br#"{"value":"retained"}"#)?;
+        }
+        "one" => fs::File::create_new(primary)?.write_all(br#"{"value":"next"}"#)?,
+        "empty" => {}
+        "partial" => {
+            fs::File::create_new(primary)?.write_all(br#"{"value":"next"}"#)?;
+            let missing = root.join("unavailable");
+            if fs::read_dir(&missing)?.next().transpose()?.is_some() {
+                return Err(Error::other("second directory was not empty"));
+            }
+            fs::rename(missing, root.join(format!("held-{nonce}")))?;
+        }
+        _ => return Err(Error::other("unknown publication case")),
+    }
+    Ok(())
 }

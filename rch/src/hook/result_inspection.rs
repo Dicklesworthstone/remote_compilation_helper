@@ -1258,6 +1258,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn result_inspection_all_publication_subsets_against_independent_current_trees() {
+        let names = ["reports/test", "reports/sub/log", "other/test"];
+        let payloads = [b"primary".as_slice(), b"log", b"secondary"];
+        let changed = b"later job";
+        let mut current_members = [0; 3];
+        let mut stale_exists = 0;
+        let mut stale_matches = 0;
+        let mut queries = 0;
+        for mask in 0..8 {
+            let mut job = owned_job();
+            let mut sibling = job.recipe.phases[0].clone();
+            sibling.name = "result:other".into();
+            sibling.result_dir = Some("other".into());
+            job.recipe.phases.push(sibling);
+            job.persist().unwrap();
+            let output = job.recipe.phases[0].local.clone();
+            let lease = job.writer.path.clone();
+            let wrapper = job.writer.wrapper_id();
+            let published = |index: usize| mask & (1 << index) != 0;
+            for (index, scope) in ["reports", "other"].iter().enumerate() {
+                let stage = job.stage(index);
+                fs::create_dir_all(stage.join(scope)).unwrap();
+                for (i, name) in names.iter().enumerate() {
+                    if published(i) && Path::new(name).starts_with(scope) {
+                        let file = stage.join(name);
+                        fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        fs::write(file, payloads[i]).unwrap();
+                    }
+                }
+                job.publish(&format!("result:{scope}")).await.unwrap();
+            }
+            finish(&mut job, false);
+            drop(job);
+
+            for tree in 0..27 {
+                // Each trit independently selects missing, identical or
+                // different bytes. Preserve each prior fixture by name.
+                let states = [tree % 3, tree / 3 % 3, tree / 9];
+                for (i, name) in names.iter().enumerate() {
+                    let file = output.join(name);
+                    if file.try_exists().unwrap() {
+                        let saved = output.join(format!("prior-{tree}-{i}"));
+                        fs::rename(&file, saved).unwrap();
+                    }
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    match states[i] {
+                        0 => {}
+                        1 => fs::write(file, payloads[i]).unwrap(),
+                        _ => fs::write(file, changed).unwrap(),
+                    }
+                }
+                for (i, name) in names.iter().enumerate() {
+                    let observed = query(&lease, name);
+                    let here = fs::read(output.join(name)).ok();
+                    let digest = blake3::hash(payloads[i]).to_hex().to_string();
+                    assert_eq!(observed["wrapper_id"], wrapper);
+                    assert_eq!(observed["payload_exit_code"], 17);
+                    assert_eq!(observed["relative_path"], *name);
+                    queries += 1;
+                    if published(i) {
+                        current_members[states[i]] += 1;
+                        assert_eq!(observed["historical"], "published", "{observed}");
+                        assert_eq!(observed["blake3"], digest);
+                        assert_eq!(
+                            observed["current"],
+                            ["missing", "unchanged", "changed"][states[i]]
+                        );
+                        let current = here.map(|bytes| blake3::hash(&bytes).to_hex().to_string());
+                        assert_eq!(observed["current_blake3"], json!(current));
+                    } else {
+                        // Negative controls for substitutes that inspect the
+                        // destination or even compare the expected bytes.
+                        stale_exists += usize::from(here.is_some());
+                        stale_matches += usize::from(here.as_deref() == Some(payloads[i]));
+                        assert_eq!(observed["historical"], "absent", "{observed}");
+                        assert_eq!(observed["current"], "unchecked");
+                        assert!(observed["blake3"].is_null());
+                        assert!(observed["current_blake3"].is_null());
+                    }
+                }
+            }
+        }
+        assert_eq!(queries, 648);
+        assert_eq!(current_members, [108, 108, 108]);
+        assert_eq!((stale_exists, stale_matches), (216, 108));
+    }
+
+    #[tokio::test]
     async fn result_inspection_reads_real_publication_and_keeps_each_attempt_separate() {
         let mut job = owned_job();
         let lease = job.writer.path.clone();

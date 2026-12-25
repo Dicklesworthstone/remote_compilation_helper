@@ -858,6 +858,278 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Separate from the nonempty delivery pilot. The only oracle for historical
+/// membership is which bytes the selected fixture case writes or receives.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires an explicit dedicated Linux RCH_WORKER and dispatcher"]
+fn strict_remote_report_attribution() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::Value;
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Command};
+
+    let names = ["reports/test.json", "reports/nested/test.json"];
+    let first = br#"{"value":"first"}"#.as_slice();
+    let retained = br#"{"value":"retained"}"#.as_slice();
+    let next = br#"{"value":"next"}"#.as_slice();
+    let digest = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+    for (case, separate) in [
+        ("one", false),
+        ("both", false),
+        ("empty", false),
+        ("partial", false),
+        ("one", true),
+        ("incremental", false),
+    ] {
+        let (worker, project) = live_probe_project()?;
+        let root = project.path();
+        ensure!(!root.join(".git").try_exists()?);
+        for args in [
+            &["init", "--initial-branch=main"][..],
+            &["add", "--", "Cargo.toml", "src"],
+            &["ls-files", "--error-unmatch", "--", "src/main.rs"],
+        ] {
+            let git = Command::new("git")
+                .env_clear()
+                .env("HOME", root)
+                .env("PATH", std::env::var_os("PATH").context("missing PATH")?)
+                .current_dir(root)
+                .args(args)
+                .output()?;
+            ensure!(git.status.success(), "fixture index {args:?}: {git:?}");
+        }
+        let private = tempfile::Builder::new()
+            .prefix("rch-report-observer-")
+            .disable_cleanup(true)
+            .tempdir()?;
+        let observer = private.path();
+        fs::set_permissions(observer, fs::Permissions::from_mode(0o700))?;
+        let empty_state = observer.join("empty");
+        fs::create_dir(&empty_state)?;
+        eprintln!(
+            "case={case} separate={separate} evidence={}",
+            observer.display()
+        );
+        let execute = |label: &str, action: &str| -> anyhow::Result<Value> {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+            cmd.current_dir(root)
+                .args(["--format=json", "exec", "--job", "--worker", &worker])
+                .args(["--result-dir", "reports"]);
+            for name in names {
+                cmd.args(["--result-digest", name]);
+            }
+            if action != "incremental" {
+                cmd.arg("--fresh-result-dirs");
+            }
+            if action == "partial" {
+                cmd.args(["--result-dir", "unavailable"]);
+            }
+            if separate {
+                let destination = observer.join(label);
+                fs::create_dir(&destination)?;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
+                cmd.arg("--result-dest").arg(destination);
+            }
+            let log = observer.join(format!("{label}.log"));
+            let errors = fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&log)?;
+            let start = Instant::now();
+            let output = cmd
+                .args([
+                    "--",
+                    "cargo",
+                    "run",
+                    "--quiet",
+                    "--offline",
+                    "-j",
+                    "1",
+                    "--",
+                ])
+                .args(["--rch-publication-probe", &nonce, action])
+                .stderr(errors)
+                .output()?;
+            let elapsed = start.elapsed();
+            fs::File::create_new(observer.join(format!("{label}.json")))?
+                .write_all(&output.stdout)?;
+            let trace = fs::read_to_string(log)?;
+            let count = |marker: &str| trace.lines().filter(|line| *line == marker).count();
+            ensure!(
+                count(&format!("rch-publication-start {nonce}")) == 1,
+                "{trace}"
+            );
+            ensure!(
+                count(&format!("rch-publication-return {nonce} 17")) == 1,
+                "{trace}"
+            );
+            ensure!(
+                count(&format!("rch-publication-empty {nonce}"))
+                    == usize::from(action != "incremental"),
+                "{trace}"
+            );
+            let receipt: Value = serde_json::from_slice(&output.stdout)?;
+            let admission = &receipt["admission"];
+            let build = admission["remote_build_id"]
+                .as_str()
+                .context("missing build ID")?;
+            let failed = action == "partial";
+            let code = if failed { 102 } else { 17 };
+            ensure!(
+                build.parse::<u64>()? > 0
+                    && receipt["location"] == "remote"
+                    && receipt["worker_id"] == worker
+                    && admission["worker_id"] == worker
+                    && admission["strict_remote"] == true
+                    && receipt["remote_attempts"] == 1
+                    && receipt["remote_exit_code"] == code
+                    && output.status.code() == Some(code)
+                    && receipt["result_dirs"][0]["status"] == "ok",
+                "{receipt}"
+            );
+            if failed {
+                ensure!(
+                    receipt["outcome"] == "collection_error" && receipt["payload_exit_code"] == 17
+                );
+                ensure!(receipt["result_dirs"][1]["status"] == "collection_failed");
+            } else {
+                ensure!(
+                    receipt["outcome"] == "completed" && admission["terminal_acknowledged"] == true
+                );
+            }
+            eprintln!(
+                "case={case} action={action} nonce={nonce} starts=1 elapsed_us={} receipt={receipt}",
+                elapsed.as_micros()
+            );
+            Ok(receipt)
+        };
+        let a = execute("a", "both")?;
+        let destination = |label| {
+            if separate {
+                observer.join(label)
+            } else {
+                root.to_owned()
+            }
+        };
+        let a_dir = destination("a");
+        ensure!(fs::read(a_dir.join(names[0]))? == first);
+        ensure!(fs::read(a_dir.join(names[1]))? == retained);
+        let b = execute("b", case)?;
+        let b_dir = destination("b");
+        ensure!(a["admission"]["local_wrapper_id"] != b["admission"]["local_wrapper_id"]);
+        ensure!(a["admission"]["remote_build_id"] != b["admission"]["remote_build_id"]);
+        ensure!(fs::read(a_dir.join(names[1]))? == retained);
+        if separate {
+            ensure!(!b_dir.join(names[1]).try_exists()?);
+        }
+        let seed = [Some(first), Some(retained)];
+        let second = match case {
+            "both" | "incremental" => seed,
+            "empty" => [None, None],
+            _ => [Some(next), None],
+        };
+        ensure!(fs::read(b_dir.join(names[0]))? == second[0].unwrap_or(first));
+        let inspect = |job: &Value, path: &str, empty: bool| -> anyhow::Result<Value> {
+            let id = job["admission"]["local_wrapper_id"]
+                .as_str()
+                .context("missing wrapper")?;
+            let mut previous = None;
+            for format in ["json", "toon"] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+                if empty {
+                    cmd.env("RCH_STATE_HOME", &empty_state);
+                }
+                let started = Instant::now();
+                let output = cmd
+                    .current_dir(root)
+                    .args([
+                        "--format",
+                        format,
+                        "jobs",
+                        "show",
+                        id,
+                        "--verify-result",
+                        path,
+                    ])
+                    .output()?;
+                let elapsed = started.elapsed();
+                let text = std::str::from_utf8(&output.stdout)?;
+                let mut doc: Value = if format == "toon" {
+                    serde_json::from_str(&toon_rust::toon_to_json(text)?)?
+                } else {
+                    serde_json::from_str(text)?
+                };
+                rch_common::testing::normalize_toon_integral_floats(&mut doc);
+                let report = &doc["data"];
+                ensure!(
+                    report["wrapper_id"] == id && report["relative_path"] == path,
+                    "{doc}"
+                );
+                let matches = report["reason"] == "match";
+                ensure!(doc["success"] == matches);
+                ensure!(output.status.code() == Some(i32::from(!matches)));
+                ensure!(previous.as_ref().is_none_or(|prior| prior == report));
+                previous = Some(report.clone());
+                eprintln!(
+                    "case={case} format={format} query_us={} report={report}",
+                    elapsed.as_micros()
+                );
+            }
+            previous.context("missing result inspection")
+        };
+        for (job, expected, dir) in [(&a, seed, &a_dir), (&b, second, &b_dir)] {
+            let admission = &job["admission"];
+            let evidence = &job["result_digests"];
+            ensure!(evidence["version"] == 1);
+            for (name, bytes) in names.into_iter().zip(expected) {
+                let report = inspect(job, name, false)?;
+                if admission["terminal_acknowledged"] == false {
+                    ensure!(job["outcome"] == "collection_error");
+                    ensure!(
+                        evidence["reason"] == "unacknowledged" && report["historical"] == "pending"
+                    );
+                    continue;
+                }
+                ensure!(evidence["status"] == "available");
+                ensure!(report["remote_build_id"] == admission["remote_build_id"]);
+                ensure!(report["worker_id"] == worker && report["payload_exit_code"] == 17);
+                let files = evidence["files"]
+                    .as_array()
+                    .context("missing selected files")?;
+                ensure!(files.len() == names.len());
+                let row = files
+                    .iter()
+                    .find(|row| row["relative_path"] == name)
+                    .context("missing path")?;
+                ensure!(row["historical"] == report["historical"]);
+                if let Some(bytes) = bytes {
+                    let hash = digest(bytes);
+                    ensure!(report["historical"] == "published" && report["blake3"] == hash);
+                    ensure!(row["blake3"] == hash);
+                    let current = if fs::read(dir.join(name))? == bytes {
+                        "unchanged"
+                    } else {
+                        "changed"
+                    };
+                    ensure!(report["current"] == current);
+                } else {
+                    ensure!(report["historical"] == "absent" && report["blake3"].is_null());
+                }
+            }
+        }
+        ensure!(inspect(&a, "reports2/test.json", false)?["reason"] == "undeclared_path");
+        ensure!(inspect(&a, names[1], true)?["reason"] == "history_missing");
+        let path = a_dir.join(names[1]);
+        fs::rename(&path, a_dir.join("retained-copy"))?;
+        ensure!(inspect(&a, names[1], false)?["current"] == "missing");
+        fs::File::create_new(path)?.write_all(b"later edit")?;
+        let edited = inspect(&a, names[1], false)?;
+        ensure!(edited["current"] == "changed" && edited["blake3"] == digest(retained));
+    }
+    Ok(())
+}
+
 /// Two jobs that look alike run at the same time, and the receipt of the first
 /// is lost. What the caller still has must lead to that job and not to the
 /// other one, and neither program may start twice (bd-eh0nw.25).
