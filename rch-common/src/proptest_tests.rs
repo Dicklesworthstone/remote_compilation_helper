@@ -712,6 +712,14 @@ mod tests {
                             separate_staging_disk_v1: cpu.map(|(row, _)| SeparateStagingDisk {
                                 reservation_row: (row % 2 == 0).then_some(row as usize),
                             }),
+                            cargo_cache_disk_v1: cpu.map(|(floor, reserved_bytes)| {
+                                BuildDiskReservation {
+                                    free_bytes: u64::from(floor) + 1,
+                                    reserved_bytes,
+                                    floor_bytes: floor.into(),
+                                    written_bytes: 0,
+                                }
+                            }),
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
                             disk_mounts_v1: Default::default(),
@@ -832,6 +840,7 @@ mod tests {
                 prop_assert_eq!(decoded.build_disk_reservations_v1, caps.build_disk_reservations_v1);
                 prop_assert_eq!(decoded.build_cpu_reservation_v1, caps.build_cpu_reservation_v1);
                 prop_assert_eq!(decoded.build_overlay_pools_v1, caps.build_overlay_pools_v1);
+                prop_assert_eq!(decoded.cargo_cache_disk_v1, caps.cargo_cache_disk_v1);
             }
 
             /// WorkerConfig JSON roundtrip.

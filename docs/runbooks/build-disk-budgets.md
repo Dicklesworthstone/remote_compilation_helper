@@ -468,6 +468,16 @@ Btrfs subvolumes and APFS volumes look like separate devices but share one pool
 of free space. The pressure levels still follow whichever disk is tighter, so a
 nearly full projects disk takes the whole worker out of the pool.
 
+A build that uses Cargo also needs its whole budget on the filesystem of the
+worker's shared Cargo cache: its `$TMPDIR`, else `/data/tmp`, else `/tmp`. If
+that is none of the filesystems above, the worker reports it as
+`cargo_cache_disk_v1`, with the same numbers as a row and also while no build
+runs there. The daemon then turns such a build away before its source is sent,
+instead of having the worker refuse it afterwards. Commands without `cargo` in
+them do not use the cache and are not held to it, nor are isolated builds on a
+worker with a `remote_base`, which keep their cache there. A full cache drive
+does not count toward the pressure levels.
+
 The same snapshot reports CPU slots as `build_cpu_reservation_v1`: the capacity
 the worker admits builds against and the slots its live builds hold, for every
 dispatcher. The daemon subtracts its own builds that ran there when the probe
@@ -844,7 +854,8 @@ rch status --remediation
 is unavailable. `disk_headroom_stale` requires a current daemon probe, including
 the probe-after-connection-change and probe-after-completion rules.
 `disk_headroom_insufficient` reports the free
-and required GiB, including active reservations and the floor. Inspect space on
+and required GiB, including active reservations and the floor. Its text says so
+if the space is missing on the drive of the worker's Cargo cache. Inspect space on
 the actual remote build and target filesystems, and allow confirmed completion
 and a fresh probe to update capacity before diagnosing a retained reservation
 as a leak. Use the [worker recovery runbook](worker-recovery.md) for uncertain

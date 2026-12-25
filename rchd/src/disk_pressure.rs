@@ -268,6 +268,10 @@ pub struct DiskCapacityObservation {
     /// Advisory per-filesystem limits from the same probe and endpoint.
     /// Includes this daemon's running jobs as well as other dispatchers'.
     ledger: Vec<rch_common::types::BuildDiskReservation>,
+    /// The shared Cargo cache's own filesystem, until this sample is reduced to
+    /// a build that does not use it. It must hold a build's whole budget too,
+    /// but it is no build disk: it counts neither as free space nor for cleanup.
+    cargo_cache: Option<rch_common::types::BuildDiskReservation>,
     /// CPU slots from the same report, for every dispatcher's live builds.
     cpu: Option<rch_common::types::BuildCpuReservation>,
     /// Slots of this daemon's builds that ran there when the probe started.
@@ -326,6 +330,7 @@ impl DiskCapacityObservation {
             withheld_gib: 0,
             withheld_on: None,
             ledger: capabilities.build_disk_reservations_v1.clone(),
+            cargo_cache: capabilities.cargo_cache_disk_v1,
             cpu: capabilities
                 .build_cpu_reservation_v1
                 .filter(|cpu| cpu.capacity_slots > 0),
@@ -384,6 +389,10 @@ impl DiskCapacityObservation {
     /// not known, or if the worker did not report its disks apart: such a build
     /// needs its room on the smaller one, beside everybody's reservations.
     pub(crate) fn on(mut self, disk: Option<BuildDisk>) -> Self {
+        // An isolated build keeps its Cargo cache under the staging root.
+        if disk == Some(BuildDisk::Staging) {
+            self.cargo_cache = None;
+        }
         let Some((separate, disk)) = self.separate.zip(disk) else {
             return self;
         };
@@ -402,6 +411,22 @@ impl DiskCapacityObservation {
             row += 1;
             on_staging == (disk == BuildDisk::Staging)
         });
+        self
+    }
+
+    /// This sample for a build of `command`. Only one that uses the shared Cargo
+    /// cache needs room on the cache's filesystem; an unknown one counts there.
+    pub(crate) fn for_command(self, command: Option<&str>) -> Self {
+        if command.is_none_or(rch_common::uses_cargo_cache) {
+            self
+        } else {
+            self.without_cargo_cache()
+        }
+    }
+
+    /// This sample for a build that does not use the shared Cargo cache.
+    pub(crate) fn without_cargo_cache(mut self) -> Self {
+        self.cargo_cache = None;
         self
     }
 
@@ -454,7 +479,10 @@ impl DiskCapacityObservation {
         };
         match build.check_after_completion(&self.worker_id, 0, 0, Some(instant)) {
             Ok(()) => Some(true),
-            Err(DiskHeadroomRejection::Insufficient { .. }) => Some(false),
+            Err(
+                DiskHeadroomRejection::Insufficient { .. }
+                | DiskHeadroomRejection::CargoCacheFull { .. },
+            ) => Some(false),
             Err(DiskHeadroomRejection::Unknown | DiskHeadroomRejection::Stale) => None,
         }
     }
@@ -545,7 +573,15 @@ pub struct DiskHeadroomAdmission {
 pub(crate) enum DiskHeadroomRejection {
     Unknown,
     Stale,
-    Insufficient { free_gib: u64, required_gib: u64 },
+    Insufficient {
+        free_gib: u64,
+        required_gib: u64,
+    },
+    /// The build disk has room, but not the shared Cargo cache's filesystem.
+    CargoCacheFull {
+        free_gib: u64,
+        required_gib: u64,
+    },
 }
 
 /// Advisory waiting classification. Only `Available` can fund admission;
@@ -595,7 +631,7 @@ impl DiskHeadroomRejection {
         match self {
             Self::Unknown => "disk_headroom_unknown",
             Self::Stale => "disk_headroom_stale",
-            Self::Insufficient { .. } => "disk_headroom_insufficient",
+            Self::Insufficient { .. } | Self::CargoCacheFull { .. } => "disk_headroom_insufficient",
         }
     }
 }
@@ -606,6 +642,7 @@ impl std::fmt::Display for DiskHeadroomRejection {
             Self::Unknown => f.write_str("build disk headroom requires a valid live capacity sample and durable budget accounting"),
             Self::Stale => f.write_str("build disk headroom capacity sample expired, was superseded, or requires a probe after budget release"),
             Self::Insufficient { free_gib, required_gib } => write!(f, "build disk headroom requires {required_gib} GiB including active reservations and the reserve floor; worker reported {free_gib} GiB free"),
+            Self::CargoCacheFull { free_gib, required_gib } => write!(f, "build disk headroom requires {required_gib} GiB including active reservations and the reserve floor also on the filesystem of the worker's shared Cargo cache (its $TMPDIR); worker reported {free_gib} GiB free there"),
         }
     }
 }
@@ -632,7 +669,12 @@ impl DiskHeadroomAdmission {
             .is_some_and(|sample| {
                 u64::from(self.requested_gib)
                     .checked_add(self.floor_gib)
-                    .is_some_and(|required| required <= sample.admission_free_gib())
+                    .is_some_and(|required| {
+                        let gib = rch_common::BuildDiskBudget::GIB;
+                        required <= sample.admission_free_gib()
+                            && (sample.cargo_cache.as_ref())
+                                .is_none_or(|row| required <= row.free_bytes / gib)
+                    })
             })
     }
 
@@ -644,9 +686,11 @@ impl DiskHeadroomAdmission {
     /// Whether this request's sample is charged with room the worker holds
     /// for other dispatchers.
     pub(crate) fn charges_held_reservations(&self) -> bool {
-        self.capacity
-            .as_ref()
-            .is_some_and(|sample| sample.withheld_gib > 0 || !sample.ledger.is_empty())
+        self.capacity.as_ref().is_some_and(|sample| {
+            sample.withheld_gib > 0
+                || !sample.ledger.is_empty()
+                || (sample.cargo_cache.as_ref()).is_some_and(|row| row.reserved_bytes > 0)
+        })
     }
 
     /// This request against the measured sample alone. Room held for other
@@ -658,6 +702,10 @@ impl DiskHeadroomAdmission {
             sample.free_gib = sample.admission_free_gib();
             sample.withheld_gib = 0;
             sample.ledger.clear();
+            if let Some(row) = &mut sample.cargo_cache {
+                row.reserved_bytes = 0;
+                row.floor_bytes = 0;
+            }
         }
         alone
     }
@@ -722,17 +770,32 @@ impl DiskHeadroomAdmission {
         // executing owners and the inferred hold above. Enforce both limits
         // independently, adding only unpublished local growth to the ledger.
         // Compare bytes before rounding so fractional budgets can fit exactly.
-        for row in &capacity.ledger {
+        let shortage = |row: &rch_common::types::BuildDiskReservation| {
             let floor = u128::from(row.floor_bytes).max(u128::from(self.floor_gib) * gib);
             let required = u128::from(row.reserved_bytes)
                 + (u128::from(pending_gib) + u128::from(self.requested_gib)) * gib
                 + floor;
-            if required > u128::from(row.free_bytes) {
-                return Err(DiskHeadroomRejection::Insufficient {
-                    free_gib: row.free_bytes / rch_common::BuildDiskBudget::GIB,
-                    required_gib: u64::try_from(required.div_ceil(gib)).unwrap_or(u64::MAX),
-                });
-            }
+            (required > u128::from(row.free_bytes)).then(|| {
+                (
+                    row.free_bytes / rch_common::BuildDiskBudget::GIB,
+                    u64::try_from(required.div_ceil(gib)).unwrap_or(u64::MAX),
+                )
+            })
+        };
+        if let Some((free_gib, required_gib)) = capacity.ledger.iter().find_map(shortage) {
+            return Err(DiskHeadroomRejection::Insufficient {
+                free_gib,
+                required_gib,
+            });
+        }
+        // The worker's admission charges a build its whole budget here as well.
+        // `pending_gib` can include builds that do not use the cache, until the
+        // next report lists them.
+        if let Some((free_gib, required_gib)) = capacity.cargo_cache.as_ref().and_then(shortage) {
+            return Err(DiskHeadroomRejection::CargoCacheFull {
+                free_gib,
+                required_gib,
+            });
         }
         Ok(())
     }

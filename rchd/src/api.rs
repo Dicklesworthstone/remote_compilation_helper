@@ -4093,7 +4093,9 @@ async fn handle_select_worker_request_inner(
                                 .min_free_bytes
                                 .div_ceil(rch_common::BuildDiskBudget::GIB)
                         }),
-                        capacity: slot_admission.disk_capacity,
+                        capacity: slot_admission
+                            .disk_capacity
+                            .map(|sample| sample.for_command(request.command.as_deref())),
                         warm_policy: disk_budget.and_then(|budget| budget.warm_policy),
                     };
 

@@ -2212,6 +2212,7 @@ impl BuildHistory {
         };
         match failure {
             DiskHeadroomRejection::Insufficient { .. }
+            | DiskHeadroomRejection::CargoCacheFull { .. }
                 if (disk.charges_held_reservations()
                     || builds_on_disk(&active, worker_id, disk.disk())
                         .next()
@@ -9582,6 +9583,70 @@ mod tests {
                 .check_disk_headroom("worker", &request(Instant::now(), 1, 30))
                 .is_ok()
         );
+    }
+
+    /// bd-q7cdr: a Cargo build needs its whole budget on the cache's own drive
+    /// too. It may wait for room that other builds hold there, but not for a
+    /// drive that is full of something else.
+    #[test]
+    fn a_cargo_build_waits_only_for_room_that_builds_hold_on_the_cache_drive() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let history = BuildHistory::new(10);
+        let judge = |command: Option<&str>, free: u64, held: u64| {
+            let sample = DiskCapacityObservation::from_capabilities(
+                "worker".into(),
+                &rch_common::WorkerCapabilities {
+                    build_disk_free_gb: Some(400.0),
+                    build_disk_total_gb: Some(1000.0),
+                    cargo_cache_disk_v1: Some(rch_common::types::BuildDiskReservation {
+                        free_bytes: free * GIB,
+                        reserved_bytes: held * GIB,
+                        floor_bytes: 0,
+                        written_bytes: 0,
+                    }),
+                    ..Default::default()
+                },
+                1,
+                Arc::new(AtomicU64::new(1)),
+                1,
+                Arc::new(AtomicU64::new(1)),
+                Instant::now(),
+            );
+            history.disk_headroom_availability(
+                "worker",
+                &DiskHeadroomAdmission {
+                    requested_gib: 20,
+                    floor_gib: 10,
+                    warm_policy: None,
+                    capacity: sample.map(|sample| sample.for_command(command)),
+                },
+            )
+        };
+        let short = |free_gib, required_gib| DiskHeadroomRejection::CargoCacheFull {
+            free_gib,
+            required_gib,
+        };
+        for command in [Some("cargo test"), None] {
+            for (free, held, expected) in [
+                (30, 0, DiskHeadroomAvailability::Available),
+                (29, 0, DiskHeadroomAvailability::Unavailable(short(29, 30))),
+                (60, 30, DiskHeadroomAvailability::Available),
+                (60, 31, DiskHeadroomAvailability::Reserved(short(60, 61))),
+                (29, 5, DiskHeadroomAvailability::Unavailable(short(29, 35))),
+            ] {
+                assert_eq!(
+                    judge(command, free, held),
+                    expected,
+                    "{command:?}, {free} GiB free, {held} held"
+                );
+            }
+        }
+        for (free, held) in [(0, 0), (60, 60)] {
+            assert_eq!(
+                judge(Some("bun test"), free, held),
+                DiskHeadroomAvailability::Available
+            );
+        }
     }
 
     /// A worker whose staging root is on a share: the free GiB of its projects

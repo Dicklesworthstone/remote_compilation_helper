@@ -937,6 +937,8 @@ pub(crate) struct BuildReservations {
     pub overlay_pools: Vec<String>,
     /// Set if the staging root has free space of its own.
     pub separate_staging: Option<SeparateStagingDisk>,
+    /// The shared Cargo cache's filesystem, if builds put nothing else there.
+    pub cargo_cache: Option<BuildDiskReservation>,
 }
 
 /// Where builds put their files on this worker.
@@ -944,6 +946,9 @@ pub(crate) struct BuildReservations {
 pub(crate) struct BuildRoots {
     pub projects: Vec<PathBuf>,
     pub staging: Option<PathBuf>,
+    /// The folder of the shared Cargo cache. Isolated builds with a configured
+    /// staging root keep theirs under that root instead.
+    pub cargo_cache: Option<PathBuf>,
 }
 
 impl BuildRoots {
@@ -990,17 +995,30 @@ fn probe_at(
             }
         })
     };
-    let idle = || BuildReservations {
-        cpu: cpu(&[]),
-        separate_staging: separate.map(|_| SeparateStagingDisk::default()),
-        ..Default::default()
+    let shared: Vec<_> = (roots.projects.iter())
+        .chain(roots.staging.as_ref().filter(|_| separate.is_none()))
+        .cloned()
+        .collect();
+    let cargo_cache = |entries: &[Entry]| {
+        (roots.cargo_cache.as_ref())
+            .map(|cache| cargo_cache_row(cache, &shared, entries))
+            .transpose()
+            .map(Option::flatten)
+    };
+    let idle = || {
+        Ok(BuildReservations {
+            cpu: cpu(&[]),
+            separate_staging: separate.map(|_| SeparateStagingDisk::default()),
+            cargo_cache: cargo_cache(&[])?,
+            ..Default::default()
+        })
     };
     let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
-        return Ok(idle());
+        return idle();
     };
     let (mut entries, previous) = registry.read()?;
     if entries.is_empty() {
-        return Ok(idle());
+        return idle();
     }
     let mut heartbeat = || {
         if Instant::now() >= deadline {
@@ -1021,12 +1039,9 @@ fn probe_at(
             reservation_row: (!disk.is_empty()).then_some(0),
         });
     }
-    let shared: Vec<_> = (roots.projects.iter())
-        .chain(roots.staging.as_ref().filter(|_| separate.is_none()))
-        .cloned()
-        .collect();
     let free = super::scan::filesystem_sample(&shared)?;
     disk.extend(reservation_rows(&entries, free));
+    let cargo_cache = cargo_cache(&entries)?;
     // Admission atomically replaces the ledger. Discard an observation that
     // raced a writer rather than combining two different snapshots.
     registry.check_ledger(previous.as_ref())?;
@@ -1035,6 +1050,7 @@ fn probe_at(
         cpu: cpu(&entries),
         disk,
         separate_staging,
+        cargo_cache,
         overlay_pools: (entries.into_iter())
             .filter_map(|entry| entry.overlay_pool)
             .collect::<BTreeSet<_>>()
@@ -1043,18 +1059,37 @@ fn probe_at(
     })
 }
 
+/// The filesystem of `cache`, unless it is one that every build is judged on
+/// already. Admission charges each build that uses the cache its whole budget
+/// there too, so this is reported even while nothing is reserved on it.
+fn cargo_cache_row(
+    cache: &PathBuf,
+    shared: &[PathBuf],
+    entries: &[Entry],
+) -> Result<Option<BuildDiskReservation>> {
+    let builds = super::scan::filesystem_sample(shared)?;
+    let own = super::scan::filesystem_sample(std::slice::from_ref(cache))?;
+    Ok(own
+        .into_iter()
+        .find(|(device, _)| !builds.contains_key(device))
+        .map(|(device, free)| reservation_row(entries, device, free)))
+}
+
 fn reservation_rows(entries: &[Entry], free: Samples) -> Vec<BuildDiskReservation> {
     free.into_iter()
-        .filter_map(|(device, free_bytes)| {
-            let (floor_bytes, reserved, written) = reserved_on_device(entries, device, free_bytes);
-            (reserved + written > 0).then(|| BuildDiskReservation {
-                free_bytes,
-                reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
-                floor_bytes,
-                written_bytes: u64::try_from(written).unwrap_or(u64::MAX),
-            })
-        })
+        .map(|(device, free_bytes)| reservation_row(entries, device, free_bytes))
+        .filter(|row| row.reserved_bytes > 0 || row.written_bytes > 0)
         .collect()
+}
+
+fn reservation_row(entries: &[Entry], device: u64, free_bytes: u64) -> BuildDiskReservation {
+    let (floor_bytes, reserved, written) = reserved_on_device(entries, device, free_bytes);
+    BuildDiskReservation {
+        free_bytes,
+        reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
+        floor_bytes,
+        written_bytes: u64::try_from(written).unwrap_or(u64::MAX),
+    }
 }
 
 fn verify_devices(samples: &Samples, devices: &BTreeSet<u64>) -> Result<()> {
@@ -1829,6 +1864,7 @@ mod tests {
         let both = BuildRoots {
             projects: vec![folder("projects")],
             staging: Some(folder("staging")),
+            cargo_cache: None,
         };
         let probe = |roots: &BuildRoots, shares: &[&str]| {
             let on_share = |path: &Path| shares.iter().any(|share| path.ends_with(share));
@@ -1868,12 +1904,12 @@ mod tests {
         }
         for roots in [
             BuildRoots {
-                staging: None,
                 projects: both.projects.clone(),
+                ..Default::default()
             },
             BuildRoots {
                 staging: both.staging.clone(),
-                projects: Vec::new(),
+                ..Default::default()
             },
         ] {
             let report = probe(&roots, &["staging"]);
@@ -1888,6 +1924,63 @@ mod tests {
             (elsewhere.disk.len(), elsewhere.separate_staging),
             (0, row(None))
         );
+    }
+
+    /// bd-q7cdr: trj keeps the Cargo cache on a drive of its own. Admission
+    /// charges it, but the report covered only the projects and staging roots,
+    /// so builds were refused after their upload.
+    #[test]
+    fn a_cargo_cache_on_its_own_filesystem_is_reported_even_without_builds() {
+        let fixture = Fixture::new();
+        let device_of = |path: &Path| {
+            let samples = super::super::scan::filesystem_sample(&[path.to_owned()]).unwrap();
+            *samples.keys().next().unwrap()
+        };
+        // A filesystem of its own on Linux and macOS.
+        let elsewhere = Path::new("/dev");
+        let (projects, cache) = (device_of(&fixture.root), device_of(elsewhere));
+        assert_ne!(projects, cache);
+        let probe = |cache: &Path, staging: Option<&Path>, on_share: bool| {
+            probe_at(
+                fixture.registry.root.clone(),
+                &BuildRoots {
+                    projects: vec![fixture.root.clone()],
+                    staging: staging.map(Path::to_owned),
+                    cargo_cache: Some(cache.to_owned()),
+                },
+                |path| on_share && path == elsewhere,
+                Some(6),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+        };
+        let reserved =
+            |report: &BuildReservations| report.cargo_cache.map(|row| row.reserved_bytes);
+        assert_eq!(reserved(&probe(elsewhere, None, false)), Some(0));
+        assert_eq!(reserved(&probe(&fixture.root, None, false)), None);
+
+        let mut live = Entry::from(&request(3 * GIB, 2 * GIB, &[projects]));
+        live.boot = boot_identity().unwrap();
+        live.group = rustix::process::getpgrp().as_raw_nonzero().get() as u64;
+        for (devices, on_projects, on_cache) in [
+            (vec![projects], 1, 0),
+            (vec![projects, cache], 1, 3 * GIB),
+            (vec![cache], 0, 3 * GIB),
+        ] {
+            live.devices = devices;
+            fixture.write_entries(vec![live.clone()]);
+            let report = probe(elsewhere, None, false);
+            // Every build is judged by `disk`, so the cache stays out of it.
+            assert_eq!(report.disk.len(), on_projects, "{:?}", live.devices);
+            assert_eq!(reserved(&report), Some(on_cache), "{:?}", live.devices);
+            // With the projects, or on a staging disk that all builds count on.
+            assert_eq!(reserved(&probe(&fixture.root, None, false)), None);
+            assert_eq!(reserved(&probe(elsewhere, Some(elsewhere), false)), None);
+            // On a share only isolated builds are judged by its row.
+            let share = probe(elsewhere, Some(elsewhere), true);
+            assert!(share.separate_staging.is_some());
+            assert_eq!(reserved(&share), Some(on_cache), "{:?}", live.devices);
+        }
     }
 
     #[test]

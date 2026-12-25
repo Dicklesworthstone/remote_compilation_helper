@@ -2037,6 +2037,13 @@ pub struct WorkerCapabilities {
     /// build is then judged by the smaller of the two filesystems.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separate_staging_disk_v1: Option<SeparateStagingDisk>,
+    /// The filesystem of the shared Cargo cache, if the project and staging
+    /// roots are all on others. A build that uses the cache needs its whole
+    /// budget there too ([`crate::gc_roots::uses_cargo_cache`]); no other build
+    /// does. Also reported without live builds: a full one refuses the next.
+    /// Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_cache_disk_v1: Option<BuildDiskReservation>,
     /// Free space in GB on `/tmp`, retained independently of the tightest
     /// mount. Its absolute safety floor can be violated even when a build
     /// filesystem has a lower free-space ratio. Older workers omit it.
@@ -6343,8 +6350,25 @@ retry_max = 2
                 current.separate_staging_disk_v1,
                 Some(SeparateStagingDisk { reservation_row })
             );
+            assert_eq!(current.cargo_cache_disk_v1, None);
             assert_eq!(serde_json::to_value(&current).unwrap(), wire);
         }
+        // Without a live build the row still tells how much is free.
+        wire["cargo_cache_disk_v1"] = serde_json::json!({
+            "free_bytes": 4294967296u64, "reserved_bytes": 0, "floor_bytes": 0,
+        });
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            current.cargo_cache_disk_v1,
+            Some(BuildDiskReservation {
+                free_bytes: 4 * BuildDiskBudget::GIB,
+                reserved_bytes: 0,
+                floor_bytes: 0,
+                written_bytes: 0,
+            })
+        );
+        assert_eq!(current.measured_build_disk_gb(), Some((42.0, 100.0)));
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }
 
     #[test]

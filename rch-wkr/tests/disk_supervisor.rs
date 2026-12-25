@@ -315,13 +315,15 @@ fn stale_fixture_left_by_a_killed_run_is_made_readable_again() {
 #[test]
 fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     let fixture = Fixture::new();
-    let probe = || {
+    let probe_with = |tmpdir: &Path| {
         let output = Command::new(WORKER)
             .args(["capabilities", "--staging-root"])
             .arg(fixture.root.join("future-staging"))
             .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
             .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
             .env(REGISTRY_ENV, &fixture.registry)
+            // The shared Cargo cache lies in the worker's own `$TMPDIR`.
+            .env("TMPDIR", tmpdir)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -336,7 +338,16 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
         );
         let cpu = caps.build_cpu_reservation_v1.expect("CPU report");
         assert!(cpu.capacity_slots > 0);
-        (caps.build_disk_reservations_v1, cpu.reserved_slots)
+        (
+            caps.build_disk_reservations_v1,
+            cpu.reserved_slots,
+            caps.cargo_cache_disk_v1,
+        )
+    };
+    let probe = || {
+        let (rows, cpu_slots, cache) = probe_with(&fixture.root);
+        assert_eq!(cache, None, "it is on the projects disk");
+        (rows, cpu_slots)
     };
     let (_, mut plan, mut command) = fixture.invocation(8 * MIB, 3 * MIB);
     plan["cpu_slots"] = json!(1);
@@ -358,6 +369,10 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     assert_eq!(rows[0].floor_bytes, 3 * MIB);
     assert!(rows[0].free_bytes > 0);
     assert_eq!(fs::read(&ledger).unwrap(), before);
+    // The build doesn't use a cache on another filesystem.
+    let (rows, _, cache) = probe_with(Path::new("/dev"));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(cache.expect("the cache's own row").reserved_bytes, 0);
     fs::write(fixture.target.join("done"), b"done").unwrap();
     let result = owner.finish();
     assert!(result.status.success(), "{result:?}");

@@ -1859,11 +1859,15 @@ async fn probe_capabilities(
                 .collect(),
             staging: staging_root
                 .and_then(|root| staging_probe_directory(std::path::Path::new(root))),
+            cargo_cache: Some(rch_common::cargo_home_base(
+                std::env::var_os("TMPDIR").as_deref(),
+            )),
         };
         match disk_supervisor::probe_build_reservations(&roots) {
             Ok(held) => {
                 capabilities.build_disk_reservations_v1 = held.disk;
                 capabilities.separate_staging_disk_v1 = held.separate_staging;
+                capabilities.cargo_cache_disk_v1 = held.cargo_cache;
                 capabilities.build_cpu_reservation_v1 = held.cpu;
                 capabilities.build_overlay_pools_v1 = held.overlay_pools;
             }

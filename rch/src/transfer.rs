@@ -5578,7 +5578,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         self.cargo_disk_scope_captured = true;
         self.cargo_disk_cache = None;
         self.cargo_disk_cache_base = None;
-        if command.contains("cargo") {
+        if rch_common::uses_cargo_cache(command) {
             // Cargo isolation historically also wraps non-Cargo commands whose
             // arguments contain "cargo" (for example cargo_bridge.c). Preserve
             // those commands while still guarding its bounded cache setup.

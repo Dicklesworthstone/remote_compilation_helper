@@ -18,8 +18,8 @@ use crate::admission::{
     rustup_component_capability_mismatch, toolchain_from_command_text,
 };
 use crate::disk_pressure::{
-    BuildDisk, DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection,
-    PressureState,
+    BuildDisk, DiskCapacityObservation, DiskHeadroomAdmission, DiskHeadroomAvailability,
+    DiskHeadroomRejection, PressureState,
 };
 #[cfg(test)]
 use crate::metrics::selection_reason_label;
@@ -918,7 +918,11 @@ impl WorkerSelector {
             min_free_bytes: self.disk_floor_gib().saturating_mul(gib),
             warm_policy: None,
         };
-        let on = |disk| self.budget_disk_availability(worker, worker_id, budget, Some(disk));
+        let on = |disk| {
+            self.budget_disk_availability(worker, worker_id, budget, move |sample| {
+                sample.on(Some(disk)).without_cargo_cache()
+            })
+        };
         let projects = on(BuildDisk::Projects).await;
         projects.or_sooner(on(BuildDisk::Staging).await)
     }
@@ -1030,16 +1034,20 @@ impl WorkerSelector {
             .source_topology_for_worker(request, &endpoint.config)
             .ok()
             .map(|topology| BuildDisk::of(&topology, &endpoint.config));
-        self.budget_disk_availability(worker, worker_id, budget, disk)
-            .await
+        self.budget_disk_availability(worker, worker_id, budget, |sample| {
+            sample.on(disk).for_command(request.command.as_deref())
+        })
+        .await
     }
 
+    /// Whether `budget` fits on the worker, by its disk sample as `reduce`
+    /// leaves it for this build.
     async fn budget_disk_availability(
         &self,
         worker: &WorkerState,
         worker_id: &str,
         budget: rch_common::BuildDiskBudget,
-        disk: Option<BuildDisk>,
+        reduce: impl FnOnce(DiskCapacityObservation) -> DiskCapacityObservation + Send,
     ) -> DiskHeadroomAvailability {
         let Some(history) = &self.build_history else {
             return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
@@ -1056,10 +1064,7 @@ impl WorkerSelector {
                 floor_gib: budget
                     .min_free_bytes
                     .div_ceil(rch_common::BuildDiskBudget::GIB),
-                capacity: worker
-                    .admission_disk_capacity()
-                    .await
-                    .map(|sample| sample.on(disk)),
+                capacity: worker.admission_disk_capacity().await.map(reduce),
                 warm_policy: budget.warm_policy,
             },
         )
@@ -10753,6 +10758,77 @@ printf 'cargo 1.99.0\n'
                 available,
                 "{projects_gb} and {staging_gb} GiB: {smallest:?}"
             );
+        }
+    }
+
+    /// bd-q7cdr: trj keeps its Cargo cache on a drive of its own. When that was
+    /// full, builds were still sent there and refused after the upload.
+    #[tokio::test]
+    async fn a_full_cargo_cache_drive_turns_away_only_builds_that_use_it() {
+        for remote_base in [None, Some("/mnt/staging/rch")] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            selector.set_build_history(Arc::new(crate::history::BuildHistory::new(10)));
+            request.estimated_cores = 1;
+            request.disk_headroom_gib = 64;
+            request.preferred_workers = vec![WorkerId::new("active-project")];
+            let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            worker.config.write().await.remote_base = remote_base.map(Into::into);
+            // Without the field, the cache is on a filesystem reported already,
+            // or the worker is older.
+            for (cache_gib, cache_fits) in [(Some(4), false), (Some(450), true), (None, true)] {
+                let mut caps = worker.capabilities().await;
+                caps.build_disk_free_gb = Some(450.0);
+                caps.build_disk_total_gb = Some(1000.0);
+                caps.staging_disk = remote_base.map(|root| rch_common::types::StagingDiskProbe {
+                    root: root.into(),
+                    free_gb: Some(450.0),
+                    total_gb: Some(1000.0),
+                });
+                caps.cargo_cache_disk_v1 =
+                    cache_gib.map(|free: u64| rch_common::types::BuildDiskReservation {
+                        free_bytes: free * rch_common::BuildDiskBudget::GIB,
+                        reserved_bytes: 0,
+                        floor_bytes: 0,
+                        written_bytes: 0,
+                    });
+                worker.set_capabilities(caps).await;
+                for (command, uses_cache) in [
+                    (Some("cargo test"), true),
+                    (Some("bun test"), false),
+                    (None, true),
+                ] {
+                    for isolated in [false, true] {
+                        let (canonical, alias) = if isolated {
+                            ("/data/tmp/rch", "/data/tmp/rch")
+                        } else {
+                            ("/data/projects", "/dp")
+                        };
+                        request.command = command.map(Into::into);
+                        request.isolated_source = isolated;
+                        request.source_topology = Some(rch_common::SourceTopology {
+                            canonical_root: canonical.into(),
+                            alias_root: alias.into(),
+                        });
+                        // An isolated build under a staging root of the
+                        // worker's own keeps its Cargo cache there as well.
+                        let elsewhere = isolated && remote_base.is_some();
+                        let selected = selector.select(&pool, &request).await;
+                        assert_eq!(
+                            selected.worker.is_some(),
+                            cache_fits || !uses_cache || elsewhere,
+                            "{remote_base:?}, {cache_gib:?} GiB, {command:?}, isolated: {isolated}, {:?}",
+                            selected.reason
+                        );
+                    }
+                }
+                // It still counts as a worker with room: other builds fit.
+                assert_eq!(
+                    selector
+                        .smallest_build_disk(&worker, "active-project")
+                        .await,
+                    DiskHeadroomAvailability::Available
+                );
+            }
         }
     }
 
