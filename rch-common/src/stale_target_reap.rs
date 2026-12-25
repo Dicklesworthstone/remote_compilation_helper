@@ -1991,10 +1991,46 @@ enum PressureLine {
 const PRESSURE_CLASSES: &str = "\".rch-target-*-job-*\" \".rch-target-*-pid-*\" \
     \".rch-target-*-pool-*\" \".rch-target\" \"rch_target_*\"";
 
+/// Shell command that removes the tree at `root`, a word the shell already
+/// expands to one path. Its status is that of the last `rm`.
+///
+/// Go leaves its module cache read-only (0555 directories), so a non-root
+/// worker user cannot unlink inside it and `rm -rf` fails. Every retry failed
+/// the same way and the lease never settled (hz3, lumera_ai .rch-go,
+/// 2026-10-15). Tests leave 0600 and 0000 ones, which the owner cannot even
+/// enter (GH #185). On failure, give the owner full permission on the tree's
+/// real directories only (find never follows a symlink, and a symlinked root is
+/// never traversed), then retry. find enters a directory right after its tests,
+/// so one that cannot be entered needs its chmod at once; a batch would run too
+/// late. The thousands of a Go cache can be entered and share a chmod. `--`
+/// stands before the mode: after it, macOS takes it for a file.
+///
+/// On an NFS share, macOS asks the server who may remove a file, but decides
+/// itself for a pipe or socket, by the folder's mode and its own uid. The server
+/// keeps the files under another uid, so `rm` got "Permission denied" for good
+/// (bd-p1pes). Such a folder must be open to everyone, without a sticky bit.
+/// Where the pipe is our own, nothing more is opened.
+///
+/// `find -xdev` keeps this repair on the tree's own filesystem (bd-lpmnt).
+#[must_use]
+pub fn tree_removal_fragment(root: &str) -> String {
+    format!(
+        "rm -rf -- {root} 2>/dev/null || \
+         {{ [ -L {root} ] || {{ find {root} -xdev -type d \
+         \\( ! -perm -u=rx -exec chmod -- u+rwx {{}} ';' \
+         -o ! -perm -u=w -exec chmod -- u+w {{}} + \\); \
+         find {root} -xdev \\( -type p -o -type s \\) ! -user \"$(id -u)\" \
+         -exec sh -c 'for f do chmod 777 \"${{f%/*}}\"; done' sh {{}} +; }}; \
+         rm -rf -- {root}; }}"
+    )
+}
+
 /// The daemon runs this after its normal source-cache age pass. Reuse its
 /// scratch list and source-claim helpers. Only direct project target stores
 /// on the staging filesystem qualify, never source snapshots or Cargo homes.
 /// Skip the process census entirely if the age pass already made enough room.
+/// `rm_failures` of its errors are folders that `rm` could not remove. They say
+/// nothing about the registry or the disk, so they do not stop this pass.
 #[must_use]
 pub fn admission_pool_eviction_pass() -> String {
     let (snapshot, cleanup) = gc_liveness_guard_fragments();
@@ -2004,7 +2040,7 @@ pub fn admission_pool_eviction_pass() -> String {
     );
     format!(
         r#"
-if [ "$remove_errors" -eq 0 ] && [ "$pressure_trigger_kb" -gt 0 ] &&
+if [ "$remove_errors" -eq "$rm_failures" ] && [ "$pressure_trigger_kb" -gt 0 ] &&
    rch_cleanup_measure_disk && [ "$available_kb" -lt "$pressure_trigger_kb" ]; then
   __rt=$base; __tmpbase=$base
   {DISCOVERY_PATH_RECORDS}

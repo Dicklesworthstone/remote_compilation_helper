@@ -12284,36 +12284,11 @@ rch_unmount_tree() {
 "#;
         let mounted_in = rch_common::stale_target_reap::MOUNT_GUARD_SHELL;
         let root = escape(Cow::from(root));
-        // Go leaves its module cache read-only (0555 directories), so a
-        // non-root worker user cannot unlink inside it and `rm -rf` fails.
-        // Every retry failed the same way and the lease never settled (hz3,
-        // lumera_ai .rch-go, 2026-10-15). Tests leave 0600 and 0000 ones, which
-        // the owner cannot even enter (GH #185). On failure, give the owner
-        // full permission on the tree's real directories only (find never
-        // follows a symlink, and a symlinked root is never traversed), then
-        // retry. find enters a directory right after its tests, so one that
-        // cannot be entered needs its chmod at once; a batch would run too
-        // late. The thousands of a Go cache can be entered and share a chmod.
-        // `--` stands before the mode: after it, macOS takes it for a file.
-        //
-        // On an NFS share, macOS asks the server who may remove a file, but
-        // decides itself for a pipe or socket, by the folder's mode and its own
-        // uid. The server keeps the files under another uid, so `rm` got
-        // "Permission denied" for good (bd-p1pes). Such a folder must be open to
-        // everyone, without a sticky bit. Where the pipe is our own, nothing
-        // more is opened.
-        //
-        // `-xdev` keeps both out of another disk mounted here since the check.
+        let remove = rch_common::stale_target_reap::tree_removal_fragment(&root);
         format!(
             "{mounted_in}{UNMOUNT_TREE}\
-             if [ -e {root} ] || [ -L {root} ] || rch_mounted_in {root}; then rch_unmount_tree {root} && \
-             {{ rm -rf -- {root} 2>/dev/null || \
-             {{ [ -L {root} ] || {{ find {root} -xdev -type d \
-             \\( ! -perm -u=rx -exec chmod -- u+rwx {{}} ';' \
-             -o ! -perm -u=w -exec chmod -- u+w {{}} + \\); \
-             find {root} -xdev \\( -type p -o -type s \\) ! -user \"$(id -u)\" \
-             -exec sh -c 'for f do chmod 777 \"${{f%/*}}\"; done' sh {{}} +; }}; \
-             rm -rf -- {root}; }}; }}; fi"
+             if [ -e {root} ] || [ -L {root} ] || rch_mounted_in {root}; then \
+             rch_unmount_tree {root} && {{ {remove}; }}; fi"
         )
     }
 
