@@ -12294,6 +12294,7 @@ rch_unmount_tree() {
         // retry. find enters a directory right after its tests, so one that
         // cannot be entered needs its chmod at once; a batch would run too
         // late. The thousands of a Go cache can be entered and share a chmod.
+        // `--` stands before the mode: after it, macOS takes it for a file.
         //
         // On an NFS share, macOS asks the server who may remove a file, but
         // decides itself for a pipe or socket, by the folder's mode and its own
@@ -12308,8 +12309,8 @@ rch_unmount_tree() {
              if [ -e {root} ] || [ -L {root} ] || rch_mounted_in {root}; then rch_unmount_tree {root} && \
              {{ rm -rf -- {root} 2>/dev/null || \
              {{ [ -L {root} ] || {{ find {root} -xdev -type d \
-             \\( ! -perm -u=rx -exec chmod u+rwx -- {{}} ';' \
-             -o ! -perm -u=w -exec chmod u+w -- {{}} + \\); \
+             \\( ! -perm -u=rx -exec chmod -- u+rwx {{}} ';' \
+             -o ! -perm -u=w -exec chmod -- u+w {{}} + \\); \
              find {root} -xdev \\( -type p -o -type s \\) ! -user \"$(id -u)\" \
              -exec sh -c 'for f do chmod 777 \"${{f%/*}}\"; done' sh {{}} +; }}; \
              rm -rf -- {root}; }}; }}; fi"
