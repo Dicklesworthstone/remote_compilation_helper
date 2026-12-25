@@ -7,7 +7,7 @@ use std::cell::Cell;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -97,6 +97,16 @@ impl Fixture {
             .arg(plan.to_string())
             .args(["tracked", "/bin/sh", "-c", body]);
         (receipt, OwnedGroup::spawn(command, None))
+    }
+
+    /// A command that says `ready` and then brings a new file of 4 MiB into the
+    /// build folder in one step. The supervisor may look while a file is still
+    /// being written, and then it rightly stops the build with less than that.
+    fn bring_in_four_mebibytes(&self, name: &str) -> String {
+        let outside = self.root.join(name);
+        let mut random = fs::File::open("/dev/urandom").unwrap().take(4 * MIB);
+        std::io::copy(&mut random, &mut fs::File::create(outside).unwrap()).unwrap();
+        format!("printf ready > ready; mv ../{name} {name}; sleep 30")
     }
 
     fn descriptor_script(&self, body: &str, input: Option<&[u8]>) -> (PathBuf, OwnedGroup) {
@@ -790,11 +800,8 @@ fn unreadable_descendants_do_not_hide_excess_visible_growth() {
     fs::create_dir_all(&unreadable).unwrap();
     let _restore = RestorePermissions(vec![(unreadable.clone(), 0o700)]);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let (path, child) = fixture.shell(
-        MIB,
-        0,
-        "head -c 4194304 /dev/urandom > large-output; printf ready > ready; sleep 30",
-    );
+    let grow = fixture.bring_in_four_mebibytes("large-output");
+    let (path, child) = fixture.shell(MIB, 0, &grow);
     child.ready(&fixture.target.join("ready"));
     let output = child.finish();
     assert!(!output.status.success(), "{output:?}");
@@ -969,11 +976,8 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
     // hides a new writer exceeding it after footprint estimates are corrected.
     let retained = fixture.target.join("retained-output");
     fs::write(&retained, vec![0x5a_u8; 8 * MIB as usize]).unwrap();
-    let (path, child) = fixture.shell(
-        MIB,
-        0,
-        "head -c 4194304 /dev/urandom > large-output; printf ready > ready; sleep 30",
-    );
+    let grow = fixture.bring_in_four_mebibytes("large-output");
+    let (path, child) = fixture.shell(MIB, 0, &grow);
     child.ready(&fixture.target.join("ready"));
     let output = child.finish();
     assert!(!output.status.success(), "{output:?}");

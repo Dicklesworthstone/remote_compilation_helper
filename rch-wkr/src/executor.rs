@@ -1043,11 +1043,16 @@ mod tests {
         }
         .with_growth_cap(1 << 20);
         assert_eq!(capped.max_growth_bytes, 1 << 20);
+        // The file comes in one step. The guard may look while a file is still
+        // being written, and then it rightly stops the build before the end.
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("finished");
+        std::fs::write(&file, vec![0_u8; 2 << 20]).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             execute_with_disk_budget(
                 directory.path().to_str().unwrap(),
-                "head -c 2097152 /dev/zero > outside-target; sleep 20",
+                &format!("mv '{}' outside-target; sleep 20", file.display()),
                 Some(capped),
             ),
         )
