@@ -4,6 +4,10 @@
 //! process group keeps its entire reservation, even if its original leader
 //! disappeared or its numeric PID was reused. Only a complete census or a
 //! different verified boot can retire a record; age never grants authority.
+//!
+//! No record outlives its boot, so nothing here waits for the disk. A crash
+//! may leave the ledger unreadable; if it was last written before this boot,
+//! it holds no live record and counts as empty.
 
 use super::{Failure, Result};
 use rch_common::types::{BuildCpuReservation, BuildDiskBudget, BuildDiskReservation};
@@ -19,7 +23,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESERVATIONS: usize = 4096;
@@ -382,6 +386,19 @@ fn private_directory(info: &Stat) -> Result<()> {
     Ok(())
 }
 
+/// Without a readable clock the answer is no, which keeps the file refused.
+fn written_before_this_boot(file: &File) -> bool {
+    let Some(booted) = crate::control_clock::continuous_ns()
+        .ok()
+        .and_then(|uptime| SystemTime::now().checked_sub(Duration::from_nanos(uptime)))
+    else {
+        return false;
+    };
+    file.metadata()
+        .and_then(|info| info.modified())
+        .is_ok_and(|written| written < booted)
+}
+
 struct Lock {
     descriptor: OwnedFd,
     identity: Stat,
@@ -569,8 +586,11 @@ impl Registry {
             ));
         }
         self.check_ledger(Some(&before))?;
-        let ledger: Ledger = serde_json::from_slice(&bytes)
-            .map_err(|_| Failure::unavailable("invalid worker disk ledger"))?;
+        let ledger: Ledger = match serde_json::from_slice(&bytes) {
+            Ok(ledger) => ledger,
+            Err(_) if written_before_this_boot(&file) => return Ok((Vec::new(), Some(before))),
+            Err(_) => return Err(Failure::unavailable("invalid worker disk ledger")),
+        };
         if ledger.version != 1 {
             return Err(Failure::unavailable("unrecognized worker disk ledger"));
         }
@@ -643,8 +663,9 @@ impl Registry {
         }
         let (name, mut file) = temporary
             .ok_or_else(|| Failure::unavailable("cannot reserve worker disk ledger staging"))?;
+        // Not synced: on a disk that stalls, that takes many seconds, under the
+        // lock that every other build on this worker waits for.
         file.write_all(&bytes)?;
-        file.sync_all()?;
         let staged = rustix::fs::fstat(&file).map_err(io::Error::from)?;
         private_regular(&staged)?;
         self.check_lock(lock)?;
@@ -663,7 +684,6 @@ impl Registry {
         )
         .map_err(io::Error::from)?;
         let published = rustix::fs::fstat(&file).map_err(io::Error::from)?;
-        rustix::fs::fsync(&self.descriptor).map_err(io::Error::from)?;
         self.check_lock(lock)?;
         self.check_ledger(Some(&published))?;
         Ok(())
@@ -3243,6 +3263,52 @@ mod tests {
             assert_eq!(failure.reason, "monitor_unavailable");
             assert_eq!(fixture.bytes(), bytes);
         }
+    }
+
+    /// The ledger is not synced, so a crash may leave it empty or full of
+    /// zeros. That must not stop every build after the reboot.
+    #[test]
+    fn a_ledger_that_a_crash_left_unreadable_counts_as_empty_after_the_reboot() {
+        let admit = |fixture: &Fixture| {
+            fixture.registry.admit_with(
+                &request(GIB, 0, &[1]),
+                &mut || Ok((Samples::from([(1, 2 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600])),
+            )
+        };
+        let written_long_ago = |fixture: &Fixture| {
+            File::options()
+                .write(true)
+                .open(fixture.registry.root.join("ledger.json"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(86_400))
+                .unwrap();
+        };
+        for torn in [Vec::new(), vec![0; 300], b"{\"version\":1,\"entr".to_vec()] {
+            let fixture = Fixture::new();
+            fixture.write_bytes(&torn);
+            // Nothing in this boot leaves it like that, so it is refused.
+            assert_eq!(admit(&fixture).err().unwrap().reason, "monitor_unavailable");
+            assert_eq!(fixture.bytes(), torn);
+            written_long_ago(&fixture);
+            admit(&fixture).unwrap();
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].group, 500);
+        }
+
+        // A readable ledger keeps its live entries, however old it is, and a
+        // version this program does not know stays refused.
+        let fixture = Fixture::new();
+        let mut other = request(2 * GIB, 0, &[1]);
+        other.group = 600;
+        fixture.write_entries(vec![Entry::from(&other)]);
+        written_long_ago(&fixture);
+        assert_eq!(admit(&fixture).err().unwrap().reason, "admission");
+        fixture.write_bytes(br#"{"version":2,"entries":[]}"#);
+        written_long_ago(&fixture);
+        assert_eq!(admit(&fixture).err().unwrap().reason, "monitor_unavailable");
     }
 
     #[test]

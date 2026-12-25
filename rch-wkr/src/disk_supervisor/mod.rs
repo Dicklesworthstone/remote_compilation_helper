@@ -203,7 +203,9 @@ mod unix {
                 late_scan: duration(300),
                 heartbeat: duration(3),
                 reservation_lock: duration(2),
-                admission: duration(5),
+                // The upload before this can have taken many minutes, so on a
+                // stalled disk a short wait costs less than starting over.
+                admission: duration(30),
                 finalization: duration(2),
                 receipt: duration(300),
                 bootstrap: duration(40),
