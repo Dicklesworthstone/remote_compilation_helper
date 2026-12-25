@@ -479,6 +479,16 @@ impl ActiveBuildState {
                 && self.disk_warm_policy.is_none())
     }
 
+    /// Whether this build's disk budget is the warm allowance that its warm
+    /// policy proves, and not the cold budget.
+    fn has_warm_disk_budget(&self) -> bool {
+        self.disk_warm_policy.is_some_and(|policy| {
+            policy.valid_for_budget(
+                u64::from(self.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB,
+            )
+        })
+    }
+
     /// Monotonic age since build start, preserving any persisted pre-boot age
     /// recovered across a host reboot (bd-0grcc).
     pub fn started_age_at(&self, now: Instant) -> Duration {
@@ -2034,6 +2044,25 @@ impl BuildHistory {
                 matches!(growth, DiskGrowth::Stopped(bytes)
                     if bytes >= u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB)
             });
+        if budget_stopped {
+            // Nothing else in this log says that a worker stopped a build, or
+            // whether the budget it outgrew was a warm one (bd-66vo4).
+            warn!(
+                build_id = state.id,
+                "Worker {} stopped build {} for {}: it grew {:.1} GiB, past its {} disk budget of {} GiB",
+                state.worker_id,
+                state.id,
+                state.project_id,
+                disk_growth.map_or(0, DiskGrowth::bytes) as f64
+                    / rch_common::BuildDiskBudget::GIB as f64,
+                if state.has_warm_disk_budget() {
+                    "warm"
+                } else {
+                    "cold"
+                },
+                state.disk_headroom_gib,
+            );
+        }
         if let Some(growth) = growth {
             let exact_key = footprint_key(&state.project_id, &state.command);
             let family_key = family_footprint_key(&state.project_id, &state.command);
@@ -4582,13 +4611,13 @@ impl BuildHistory {
                 && disk_observation.is_none()
                 && growth <= i64::MAX as u64
                 && disk_peak_output_bytes.is_some_and(|peak| {
-                    let warm = state.disk_warm_policy.is_some_and(|policy| {
-                        policy.valid_for_budget(
-                            u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB,
-                        )
-                    });
                     peak <= i64::MAX as u64
-                        && growth <= if warm { peak.saturating_mul(2) } else { peak }
+                        && growth
+                            <= if state.has_warm_disk_budget() {
+                                peak.saturating_mul(2)
+                            } else {
+                                peak
+                            }
                 });
             if !valid {
                 return Err(std::io::Error::new(
@@ -7845,6 +7874,81 @@ mod tests {
             None,
             "a failed supervisor receipt grants no warm qualification"
         );
+    }
+
+    #[tokio::test]
+    async fn a_budget_stop_is_logged_with_the_kind_of_budget_the_build_outgrew() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let logs = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let _logs = tracing::subscriber::set_default(logs);
+        let history = BuildHistory::new(20);
+        let endpoint = warm_test_endpoint().await;
+        let mut pools = [None; 8];
+        pools[0] = Some(rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: GIB,
+        });
+        let budget = |warm: bool| rch_common::BuildDiskBudget {
+            max_growth_bytes: 4 * GIB,
+            uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
+            min_free_bytes: 10 * GIB,
+            warm_policy: warm.then_some(rch_common::BuildDiskWarmPolicy {
+                cold_growth_bytes: 20 * GIB,
+                pools,
+            }),
+        };
+        // A stop past a warm budget, one past a cold budget, and a stop by the
+        // free-space floor below the budget, which outgrew nothing.
+        let mut ids = Vec::new();
+        for (project, warm, growth) in [
+            ("warm-stop", true, 9),
+            ("cold-stop", false, 4),
+            ("floor-stop", false, 2),
+        ] {
+            let request = warm_test_request(project, "cargo check -p first");
+            let active =
+                warm_test_admit(&history, &endpoint, &request, budget(warm), project, 220.0)
+                    .unwrap();
+            record_test_execution(&history, &active);
+            history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    BuildCompletion {
+                        disk_peak_output_bytes: Some(10 * GIB),
+                        disk_peak_growth_bytes: Some(DiskGrowth::Stopped(growth * GIB)),
+                        ..disk_budget_completion(137)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            ids.push(active.id);
+        }
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            logged.contains(&format!(
+                "Worker issue132-worker stopped build {} for warm-stop: it grew 9.0 GiB, \
+                 past its warm disk budget of 4 GiB",
+                ids[0]
+            )),
+            "{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "stopped build {} for cold-stop: it grew 4.0 GiB, past its cold disk budget of 4 GiB",
+                ids[1]
+            )),
+            "{logged}"
+        );
+        assert!(!logged.contains("for floor-stop"), "{logged}");
     }
 
     #[tokio::test]
