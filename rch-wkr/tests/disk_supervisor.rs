@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::Write as _;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -42,8 +43,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::within(&std::env::temp_dir())
+    }
+
+    fn within(parent: &Path) -> Self {
         heal_stale_fixtures();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(parent).unwrap();
         let root = dir.path().canonicalize().unwrap();
         let target = root.join(TARGET_NAME);
         fs::create_dir(&target).unwrap();
@@ -161,10 +166,13 @@ impl OwnedGroup {
     fn ready(&self, path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !fs::metadata(path).is_ok_and(|info| info.len() > 0) {
-            assert!(
-                !self.exited(),
-                "supervisor exited before payload became ready"
-            );
+            if self.exited() {
+                let _ = rustix::process::kill_process_group(self.pid, Signal::KILL);
+                let stderr = self.child.as_ref().unwrap().stderr.as_ref().unwrap();
+                let stderr = fs::File::from(stderr.as_fd().try_clone_to_owned().unwrap());
+                let why = std::io::read_to_string(stderr);
+                panic!("supervisor exited before payload became ready: {why:?}");
+            }
             assert!(Instant::now() < deadline, "payload did not become ready");
             thread::sleep(Duration::from_millis(10));
         }
@@ -966,6 +974,84 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
     );
 }
 
+/// A build that writes four times its budget, but in a folder that it was not
+/// given. It then works on there until a file `done` appears.
+#[cfg(target_os = "linux")]
+fn writes_elsewhere(fixture: &Fixture, floor: u64) -> (PathBuf, OwnedGroup) {
+    let (path, build) = fixture.shell(
+        MIB,
+        floor,
+        "mkdir -p ../elsewhere && cd ../elsewhere && \
+         head -c 4194304 /dev/urandom >output && echo ready >../ready; \
+         while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
+    );
+    build.ready(&fixture.root.join("ready"));
+    (path, build)
+}
+
+/// Lets such a build work on until its folder must have been counted, and then
+/// end by itself with its own exit code.
+#[cfg(target_os = "linux")]
+fn usage_after_a_count(fixture: &Fixture, path: &Path, build: OwnedGroup) -> Value {
+    thread::sleep(Duration::from_secs(10));
+    assert!(!build.exited(), "{:?}", fs::read_to_string(path));
+    fs::write(fixture.root.join("done"), b"done").unwrap();
+    let output = build.finish();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    receipt(path, USAGE)
+}
+
+/// A disk with at most 2 GiB above the returned floor. It is the memory's own,
+/// because other builds would soon take that from a real one.
+#[cfg(target_os = "linux")]
+fn nearly_full() -> (Fixture, u64) {
+    let fixture = Fixture::within(Path::new("/dev/shm"));
+    let disk = rustix::fs::statvfs(&fixture.root).unwrap();
+    let free = disk.f_bavail * disk.f_frsize;
+    (fixture, free.saturating_sub(2 << 30))
+}
+
+/// bd-0xodr: such a build used to go on until every build on its disk was
+/// stopped, although its own receipt said that it had written nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_outgrows_its_budget_elsewhere_stops_when_the_disk_fills_up() {
+    let (fixture, floor) = nearly_full();
+    let (path, build) = writes_elsewhere(&fixture, floor);
+    let output = build.finish();
+    assert!(!output.status.success(), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["reason"], "free_floor");
+    assert_eq!(failure["started"], true);
+    let folder = fixture.root.join("elsewhere");
+    let detail = failure["detail"].as_str().unwrap();
+    assert!(detail.contains(folder.to_str().unwrap()), "{detail}");
+    assert!(failure["growth_bytes"].as_u64().unwrap() < MIB);
+    let usage = receipt(&path, USAGE);
+    assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 4 * MIB);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_outgrows_its_budget_elsewhere_finishes_while_there_is_room() {
+    let fixture = Fixture::new();
+    let (path, build) = writes_elsewhere(&fixture, 0);
+    let usage = usage_after_a_count(&fixture, &path, build);
+    assert_eq!(usage["complete"], true);
+    assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 4 * MIB);
+    assert!(usage["peak_growth_bytes"].as_u64().unwrap() < MIB);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_in_a_folder_that_was_there_before_it_finishes_on_a_nearly_full_disk() {
+    let (fixture, floor) = nearly_full();
+    fs::create_dir(fixture.root.join("elsewhere")).unwrap();
+    let (path, build) = writes_elsewhere(&fixture, floor);
+    let usage = usage_after_a_count(&fixture, &path, build);
+    assert_eq!(usage["elsewhere_bytes"], Value::Null);
+}
+
 /// A build with a 1 MiB budget that its ledger may raise up to `limit`.
 #[cfg(debug_assertions)]
 fn extendable(fixture: &Fixture, limit: u64, body: &str) -> (PathBuf, OwnedGroup) {
@@ -1129,6 +1215,70 @@ fn a_larger_budget_is_refused_at_the_limit_and_when_another_build_holds_the_spac
     fs::write(fixture.target.join("done"), b"done").unwrap();
     let output = other.finish();
     assert!(output.status.success(), "{output:?}");
+}
+
+/// bd-xpan4.12: few builds write half of what they reserve, so a raise may use
+/// the other half. If the disk then fills up, the raised build stops first.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_build_raised_out_of_what_another_reserved_finishes_or_stops_before_it() {
+    for fills_up in [false, true] {
+        let (fixture, floor) = if fills_up {
+            nearly_full()
+        } else {
+            (Fixture::new(), 0)
+        };
+        let done = "while [ ! -f done ]; do sleep 0.1; done";
+        let (_, other) = fixture.shell(64 * MIB, floor, &format!("echo ready >other; {done}"));
+        other.ready(&fixture.target.join("other"));
+        let (path, mut plan, mut command) = fixture.invocation(MIB, floor);
+        plan["growth_limit_bytes"] = json!(1 << 30);
+        let body = format!(
+            "echo ready >ready; while [ ! -f go ]; do sleep 0.1; done; \
+             head -c 4194304 /dev/urandom >output; {done}; exit 7"
+        );
+        command
+            .arg(plan.to_string())
+            .args(["tracked", "/bin/sh", "-c", &body]);
+        let build = OwnedGroup::spawn(command, None);
+        build.ready(&fixture.target.join("ready"));
+        // The other build now holds one and a half times the room there is.
+        // Its own supervisor does not read its entry again.
+        let disk = rustix::fs::statvfs(&fixture.root).unwrap();
+        let room = disk.f_bavail * disk.f_frsize - floor;
+        let ledger = fixture.registry.join("ledger.json");
+        let mut held: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        held["entries"][0]["budget"] = json!(room / 2 * 3);
+        fs::write(&ledger, held.to_string()).unwrap();
+        fs::write(fixture.target.join("go"), b"go").unwrap();
+
+        if fills_up {
+            let output = build.finish();
+            assert!(!output.status.success(), "{output:?}");
+            let failure = receipt(&path, MARKER);
+            assert_eq!(failure["reason"], "growth", "{failure}");
+            let detail = failure["detail"].as_str().unwrap();
+            assert!(detail.contains("space that other builds have reserved"));
+            assert!(receipt(&path, USAGE)["granted_growth_bytes"].as_u64() > Some(MIB));
+            assert!(!other.exited(), "only the raised build stops");
+            fs::write(fixture.target.join("done"), b"done").unwrap();
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while budgets(&fixture)[1] == MIB {
+                assert!(!build.exited(), "{:?}", fs::read_to_string(&path));
+                assert!(Instant::now() < deadline, "no answer from the ledger");
+                thread::sleep(Duration::from_millis(100));
+            }
+            // Several free-space samples.
+            thread::sleep(Duration::from_secs(3));
+            fs::write(fixture.target.join("done"), b"done").unwrap();
+            let output = build.finish();
+            assert_eq!(output.status.code(), Some(7), "{output:?}");
+            assert!(receipt(&path, USAGE)["granted_growth_bytes"].as_u64() > Some(MIB));
+        }
+        let output = other.finish();
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rch_common::stale_target_reap::is_shared_state_path;
+use rch_common::stale_target_reap::{GcCensusBlocker, is_shared_state_path};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -423,13 +423,48 @@ fn execute_staging_gc_with_registry(
         if entry.action != GcAction::Prune {
             continue;
         }
-        if inspect_or_collect(entry, base, registry, true) == "removed" {
+        let verdict = inspect_or_collect(entry, base, registry, true);
+        if verdict == "removed" {
             outcome.record_removal(entry);
         } else {
+            tracing::warn!("{} is not confirmed as removed: {verdict}", entry.path);
             outcome.failed.push(entry.path.clone());
         }
     }
     outcome
+}
+
+/// Add to an `unavailable` verdict what stopped the check: the processes that
+/// blocked the census, or else the last line of the script's diagnostics.
+fn with_cause(verdict: &str, diagnostics: &[u8]) -> String {
+    let diagnostics = String::from_utf8_lossy(diagnostics);
+    let blockers: Vec<_> = GcCensusBlocker::from_stderr(&diagnostics)
+        .take(3)
+        .map(|blocker| {
+            format!(
+                "pid={} comm={:?} ({})",
+                blocker.pid,
+                blocker.comm.as_deref().unwrap_or("<unavailable>"),
+                blocker.error
+            )
+        })
+        .collect();
+    let cause = if blockers.is_empty() {
+        let last = diagnostics.lines().rfind(|line| !line.trim().is_empty());
+        last.unwrap_or_default()
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(200)
+            .collect()
+    } else {
+        format!("blocked by {}", blockers.join(", "))
+    };
+    if cause.is_empty() {
+        verdict.to_owned()
+    } else {
+        format!("{verdict}: {cause}")
+    }
 }
 
 fn inspect_or_collect(entry: &StagingGcEntry, base: &Path, registry: &str, apply: bool) -> String {
@@ -439,33 +474,31 @@ fn inspect_or_collect(entry: &StagingGcEntry, base: &Path, registry: &str, apply
     {
         return "source-ownership".into();
     }
-    let Some(witness) = &entry.witness else {
-        return "unavailable".into();
-    };
-    let Ok(witness) = serde_json::to_string(witness) else {
-        return "unavailable".into();
+    let Some(Ok(witness)) = entry.witness.as_ref().map(serde_json::to_string) else {
+        return "unavailable, the folder's identity is not known".into();
     };
     let (gates, cleanup) = rch_common::stale_target_reap::gc_liveness_guard_fragments();
     let script = format!(
         r#"set -u
 {worker_locator}
 if ! rch_wkr_locate; then
-    printf 'RCH_STAGING_GC_V1 unavailable\n'
+    printf 'RCH_STAGING_GC_V1 unavailable, no rch-wkr found on this host\n'
     exit 0
 fi
 {source_guard}
+unclaimed='unavailable, the claims of builds could not be checked'
 mode=$3
 if [ "$mode" = apply ]; then
     if __gc_source_begin "$1"; then :; else
         status=$?
-        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; 4) verdict=changed;; *) verdict=unavailable;; esac
+        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; 4) verdict=changed;; *) verdict=$unclaimed;; esac
         printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
         exit 0
     fi
 else
     if __gc_source_inspect "$1"; then :; else
         status=$?
-        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; *) verdict=unavailable;; esac
+        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; *) verdict=$unclaimed;; esac
         printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
         exit 0
     fi
@@ -475,17 +508,18 @@ handles=$(__gc_handles "$__gc_candidate")
 processes=$(__gc_procs "$__gc_candidate")
 if [ "$handles" = held ] || [ "$processes" = held ]; then
     verdict=in-use
-elif [ "$handles" != free ] || [ "$processes" != free ]; then
-    verdict=unavailable
+elif [ "$handles" != free ]; then
+    verdict='unavailable, not all open files could be listed'
+elif [ "$processes" != free ]; then
+    verdict='unavailable, not all processes could be listed'
 elif verdict=$("$RCH_WKR" staging-gc --protocol v1 "$1" "$2" "$3" "$4" "$5" "$__gc_candidate"); then
-    case "$verdict" in ready|removed|changed|recent|unavailable) ;; *) verdict=unavailable;; esac
+    case "$verdict" in ready|removed|changed|recent) ;; *) verdict='unavailable, the folder could not be checked';; esac
 else
-    verdict=unavailable
+    verdict='unavailable, the folder could not be checked'
 fi
 {cleanup}
 if [ "$mode" = apply ] && ! __gc_source_end; then
-    printf 'RCH_STAGING_GC_V1 unavailable\n'
-    exit 1
+    verdict='unavailable, the claim of this cleanup could not be given back'
 fi
 printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
 "#,
@@ -507,18 +541,25 @@ printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
     #[cfg(test)]
     command.env("RCH_WKR_BIN", tests::candidate_worker());
     let output = match command.output() {
-        Ok(output) if output.status.success() => output,
-        _ => return "unavailable".into(),
+        Ok(output) => output,
+        Err(error) => return format!("unavailable, the check did not start: {error}"),
     };
-    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
-        return "unavailable".into();
-    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut verdicts = stdout
         .lines()
         .filter_map(|line| line.strip_prefix("RCH_STAGING_GC_V1 "));
     match (verdicts.next(), verdicts.next()) {
-        (Some(verdict), None) => verdict.to_owned(),
-        _ => "unavailable".into(),
+        (Some(verdict), None) if output.status.success() => {
+            if verdict.starts_with("unavailable") {
+                with_cause(verdict, &output.stderr)
+            } else {
+                verdict.to_owned()
+            }
+        }
+        _ => with_cause(
+            &format!("unavailable, the check failed with {}", output.status),
+            &output.stderr,
+        ),
     }
 }
 
@@ -667,8 +708,18 @@ mod tests {
     /// `RCH_WKR_BIN`). A missing build fails loudly; the generated scripts
     /// would otherwise fall back to the host's installed, older worker.
     pub(super) fn candidate_worker() -> PathBuf {
-        option_env!("CARGO_BIN_EXE_rch-wkr")
-            .map_or_else(rch_common::testing::worker_binary, PathBuf::from)
+        STAND_IN_WORKER
+            .with_borrow(Clone::clone)
+            .unwrap_or_else(|| {
+                option_env!("CARGO_BIN_EXE_rch-wkr")
+                    .map_or_else(rch_common::testing::worker_binary, PathBuf::from)
+            })
+    }
+
+    thread_local! {
+        /// Runs in place of the real worker program, for this test only.
+        static STAND_IN_WORKER: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     fn tree(path: &str, size_bytes: u64, age_secs: u64) -> StagingTree {
@@ -1234,10 +1285,94 @@ mod tests {
             registry.to_str().unwrap(),
         );
         assert_eq!(preview.entries[0].action, GcAction::KeepUnavailable);
+        let reason = &preview.entries[0].reason;
+        assert!(
+            reason.starts_with(
+                "collection refused: unavailable, the claims of builds could not be checked"
+            ),
+            "{reason}"
+        );
         assert_eq!(std::fs::read(pending).unwrap(), b"interrupted publication");
         assert!(!registry.join("quarantine").exists());
         assert!(!registry.join("released").exists());
         assert_eq!(std::fs::read(tree.join("source")).unwrap(), b"still open");
+    }
+
+    /// bd-e2loh: a check that cannot be completed keeps the folder and names
+    /// the process that was in its way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocked_process_census_keeps_the_folder_and_names_the_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = retained_fixture("staging-gc-blocked-");
+        let base = root.join("staging");
+        let registry = root.join("claims");
+        let tree = base.join("project/hash");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("source"), b"kept").unwrap();
+        let blocker = GcCensusBlocker {
+            pid: 4242,
+            comm: Some("other build".into()),
+            error: "PermissionDenied".into(),
+        };
+        // The real worker program, except for the census, through whichever
+        // reader this host has.
+        let stand_in = root.join("rch-wkr");
+        std::fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in 'control-capture snapshot '*proc-references*)\n\
+                 echo '{}{}' >&2; exit 1;; esac\n\
+                 exec '{}' \"$@\"\n",
+                GcCensusBlocker::PREFIX,
+                serde_json::to_string(&blocker).unwrap(),
+                candidate_worker().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = proposed(&base);
+        let registry = registry.to_str().unwrap();
+        STAND_IN_WORKER.set(Some(stand_in));
+        let preview = inspect_staging_gc_plan_with_registry(plan.clone(), &base, registry);
+        let removal = inspect_or_collect(&plan.entries[0], &base, registry, true);
+        STAND_IN_WORKER.set(None);
+
+        let expected = "unavailable, not all open files could be listed: \
+                        blocked by pid=4242 comm=\"other build\" (PermissionDenied)";
+        assert_eq!(preview.entries[0].action, GcAction::KeepUnavailable);
+        assert_eq!(
+            preview.entries[0].reason,
+            format!("collection refused: {expected}")
+        );
+        assert_eq!(removal, expected);
+        assert_eq!(std::fs::read(tree.join("source")).unwrap(), b"kept");
+        // Nothing else was in the way.
+        assert_eq!(
+            inspect_or_collect(&plan.entries[0], &base, registry, true),
+            "removed"
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_a_named_process_quotes_the_last_diagnostic() {
+        for (diagnostics, expected) in [
+            ("", "unavailable"),
+            (" \n\n", "unavailable"),
+            ("first\nsecond\u{1b}[2J \n\n", "unavailable: second[2J"),
+            // A record that cannot be read is quoted like any other line.
+            (
+                "RCH_GC_CENSUS_BLOCKER {}",
+                "unavailable: RCH_GC_CENSUS_BLOCKER {}",
+            ),
+        ] {
+            assert_eq!(with_cause("unavailable", diagnostics.as_bytes()), expected);
+        }
+        let long = with_cause("unavailable", "x".repeat(5000).as_bytes());
+        assert_eq!(long.len(), "unavailable: ".len() + 200);
     }
 
     #[test]

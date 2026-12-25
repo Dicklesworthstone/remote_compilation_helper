@@ -3618,7 +3618,9 @@ completion, source ownership retirement, and acknowledged daemon release. If no
 other worker can take the build, for example because `RCH_WORKER` names only this
 one, it queues for the full worker again. While the others are only busy, it
 queues for them and for each worker that refused it this way, if that worker is
-large enough and reports its slots, and takes the first with room. Each such wait
+large enough and reports its slots, and takes the first with room. In both cases
+it also takes any other allowed worker that has not refused it, for example one
+that was unreachable or short of disk when it began to wait. Each such wait
 uses one retry and can last as long as the first one
 (`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`). This
 normal contention does not mark the worker unhealthy or report disk pressure.
@@ -4341,6 +4343,14 @@ they are more than three days old. A sibling stays, at any age, while a source
 claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
+
+The same pass saves space in the siblings that stay. In one that became final
+less than six hours ago, a file with the same path, content, mode and owner as in
+the sibling before it becomes a hard link to that file, so it takes its older
+modification time. Neither of the two may be claimed, in use or marked
+`.sbh-protect`. A sibling changed in this way can stay up to about six hours
+longer. The daemon log counts these siblings and the space saved. A worker with
+an older `rch-wkr` skips this step.
 
 This owned route validates Cargo manifests and configuration against the
 captured transfer inventory. Relative and absolute `--manifest-path` and `-m`

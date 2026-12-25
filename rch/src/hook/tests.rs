@@ -12247,6 +12247,9 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 ///
 /// bd-4irrn: a build that waits after a refusal has not run yet, so it queues
 /// with the time since it first asked.
+///
+/// bd-6xt5v: once it waits, it waits for every allowed worker that it has not
+/// tried, also for one that is unreachable or cannot take it at this moment.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -12271,6 +12274,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         receipt: bool,
         /// Workers whose reports count every dispatcher's slots (bd-is4t8).
         counting: &'static [&'static str],
+        unreachable: &'static [&'static str],
     }
     let _guard = test_guard!();
     let live_checkout = || {
@@ -12339,6 +12343,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         spare_placements: 0,
         receipt: false,
         counting: &[],
+        unreachable: &[],
     };
     let no_room = || disk_refused("admission", "free space cannot cover the reservations");
     // The caller allows only the worker that refused the build.
@@ -12356,6 +12361,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         spare_placements: 0,
         receipt: false,
         counting: &[],
+        unreachable: &[],
     };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
@@ -12433,10 +12439,42 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             others: &[("b", 0, 3)],
             exchanges: &[
                 ("b cores=3", "refused"),
-                ("refused-a cores=4 wait", "refused-a"),
+                ("refused-a,b cores=4 wait", "refused-a"),
             ],
             placed: Some(("refused-a", 2)),
-            ..only_worker("the others cannot take the build", no_room())
+            ..only_worker("the others cannot take the build now", no_room())
+        },
+        Case {
+            others: &[("b", 8, 8), ("c", 0, 8), ("gone", 0, 8)],
+            unreachable: &["gone"],
+            exchanges: &[
+                ("c cores=4", "refused"),
+                ("b cores=4", "busy"),
+                ("b,c,gone cores=4 wait", "gone"),
+            ],
+            placed: Some(("gone", 2)),
+            ..full_worker("a worker that could not take it before", no_room())
+        },
+        Case {
+            pin: &["refused-a", "b", "c"],
+            others: &[("b", 8, 8), ("c", 0, 8), ("unrequested", 0, 8)],
+            exchanges: &[
+                ("c cores=4", "refused"),
+                ("b cores=4", "busy"),
+                ("b,c cores=4 wait", "c"),
+            ],
+            placed: Some(("c", 2)),
+            ..full_worker("only workers that the caller allows", no_room())
+        },
+        Case {
+            others: &[("c", 0, 8), ("gone", 0, 8)],
+            unreachable: &["gone"],
+            exchanges: &[("c cores=4", "refused")],
+            placed: None,
+            ..full_worker(
+                "no worker is busy or full",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
         },
         Case {
             attempt: 2,
@@ -12740,6 +12778,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 if case.counting.contains(id) {
                     worker["slots_held_elsewhere"] = 8.into();
                 }
+                if case.unreachable.contains(id) {
+                    worker["status"] = "unreachable".into();
+                }
                 worker
             })
             .collect::<Vec<_>>();
@@ -12790,6 +12831,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             .join(",")
                     };
                     let wait = if values("wait=") == "1" { " wait" } else { "" };
+                    if !wait.is_empty() {
+                        eprintln!("queued for {}", values("worker="));
+                    }
                     // Behind younger builds, it would lose its hold on a worker.
                     // The upper bound only excludes nonsense.
                     let age = values("queue_waited_secs=").parse::<u64>().ok();
@@ -12902,7 +12946,11 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             .map(WorkerId::new)
             .collect::<Vec<_>>();
         let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
-        let reporter = HookReporter::new(OutputVisibility::None);
+        let reporter = HookReporter::new(if std::env::var_os(SAY_RETRIES).is_some() {
+            OutputVisibility::Summary
+        } else {
+            OutputVisibility::None
+        });
         let client = try_retry_on_bigger_worker(
             &mut budget,
             &fault,
@@ -12958,6 +13006,40 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             }
             _ => panic!("{name}: unexpected retry outcome"),
         }
+    }
+}
+
+/// Lets the test above print the client's messages.
+#[cfg(unix)]
+const SAY_RETRIES: &str = "RCH_TEST_SAY_RETRIES";
+
+/// bd-6xt5v: before each wait after a refusal, the client says which worker
+/// refused the build and which ones it waits for.
+#[cfg(unix)]
+#[test]
+fn a_build_that_waits_after_a_refusal_says_so() {
+    let name = concat!(
+        module_path!(),
+        "::retry_fits_smaller_workers_and_waits_after_a_source_refusal"
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+        .env(SAY_RETRIES, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<_> = said
+        .lines()
+        .filter(|line| line.contains("waits in the queue") || line.starts_with("queued for "))
+        .collect();
+    let (waits, unpaired) = lines.as_chunks::<2>();
+    assert!(!waits.is_empty() && unpaired.is_empty(), "{said}");
+    for [message, queued] in waits {
+        let workers = queued.strip_prefix("queued ").unwrap().replace(',', ", ");
+        assert!(
+            message.contains(" on refused-a; ") && message.ends_with(&workers),
+            "{message}\n{queued}"
+        );
     }
 }
 

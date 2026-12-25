@@ -257,7 +257,14 @@ fn audit_retained_source_sweep(
     for skip in stale_target_reap::parse_gc_skips(&result.stdout) {
         debug!(worker = %worker_id, reason = %skip.reason, path = %skip.path, "Kept retained source copy");
     }
-    if sweep.seen > sweep.young || !matches!(sweep.stopped.as_str(), "no" | "no-base") {
+    if sweep.sharing == "failed" {
+        warn!(worker = %worker_id, error = %result.stderr.trim(), "Retained source copies could not share their files");
+    }
+    if sweep.seen > sweep.young
+        || sweep.shared > 0
+        || !matches!(sweep.stopped.as_str(), "no" | "no-base")
+        || !matches!(sweep.sharing.as_str(), "yes" | "no" | "unsupported")
+    {
         info!(
             worker = %worker_id,
             removed = sweep.removed,
@@ -269,6 +276,9 @@ fn audit_retained_source_sweep(
             unknown = sweep.unknown,
             failed = sweep.failed,
             stopped = %sweep.stopped,
+            shared = sweep.shared,
+            shared_mb = sweep.shared_kb / 1024,
+            sharing = %sweep.sharing,
             "Swept retained source copies"
         );
     }
@@ -1456,7 +1466,8 @@ mod tests {
     #[test]
     fn retained_source_sweep_counts_only_a_completed_pass() {
         let totals = "RCH_RETAINED_SOURCES seen=3 removed=1 freed_kb=2048 young=1 held=1 \
-                      claimed=0 busy=0 unknown=0 failed=0 stopped=no\n";
+                      claimed=0 busy=0 unknown=0 failed=0 stopped=no shared=0 shared_kb=0 \
+                      sharing=yes\n";
         let audit = |exit_code, stdout: &str| {
             audit_retained_source_sweep(
                 &WorkerId::new("test"),

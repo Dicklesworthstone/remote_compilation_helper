@@ -158,8 +158,14 @@ retry.
 A running build that writes more than its budget is not stopped at once. The
 worker asks its own ledger for a larger budget, half as much again each time,
 while the build goes on. The ledger agrees only if the free space covers the
-new budget, everything that other running builds may still write, and the
-protected floor.
+new budget, half of what the other running builds may still write, and the
+protected floor. A new build is stricter: it starts only if the free space
+covers everything that the running ones may still write.
+
+Half is nearly always enough. Of 1,028 builds on 24 and 25 December 2026, one in
+ten wrote more than half of its budget. If the disk fills up after all, a build
+whose larger budget uses space that others have reserved stops before them, 4 GiB
+above the point where every build on the disk is stopped.
 
 An answer can take up to 30 seconds. Until it comes, only the protected floor
 stops the build. A build that has ended needs no answer: it keeps its result if
@@ -168,8 +174,8 @@ it stayed within the limit.
 The daemon sets the limit for this: four times its whole cold estimate.
 `max_build_growth_gib` caps it, so with that setting a build never gets more
 than the operator allows. The build is stopped with `RCH-E330` and reason
-`growth` when it reaches the limit or when the ledger refuses. The message says
-which of the two it was.
+`growth` when it reaches the limit, when the ledger refuses, or when it has to
+stop before the others. The message says which of these it was.
 
 The receipt of a build that got more shows `granted_growth_bytes` next to
 `max_growth_bytes`, the budget it started with. The daemon learns its growth, so
@@ -673,6 +679,19 @@ in free space, counted at no more than 8 GiB/s. Reaching this threshold or
 exceeding the growth budget stops the owned build group and preserves its output
 for diagnosis and recovery.
 
+A build can also write in a folder of its own, outside the ones it was given.
+The growth budget does not cover that, but the space is missing for the other
+builds. On Linux the supervisor therefore looks for such folders: a process of
+the build works in one, and it was made after the build began, by the same
+account and on a watched filesystem. It counts them every five seconds, or less
+often if a count takes long. When the build's growth and these folders together
+exceed its budget, the build stops 4 GiB earlier than the threshold above, so
+before the others. While the disk has more room than that, it goes on. The usage
+receipt gives the most these folders have held as `elsewhere_bytes`, and the
+failure names the largest one. If a build needs that much space, let it write
+below `$TMPDIR`, or state the need with `compilation.disk_headroom_gib`: then
+the space is reserved before the build starts.
+
 Typed failures use **`RCH-E330`** (`BuildDiskBudgetExceeded`):
 
 | Evidence | Recovery behavior |
@@ -854,7 +873,8 @@ accounting. Large trees can exceed the scan deadline and be refused or stopped.
 The worker ledger coordinates one Unix account. Other users and external
 writers are visible through falling free space, but do not participate in that
 ledger's reservations. A command that writes outside the declared roots is not
-fully charged as job output; writes to an unobserved filesystem are outside the
+fully charged as job output, and it is only noticed there if it also works in a
+folder that it has made; writes to an unobserved filesystem are outside the
 monitor. Source uploads happen before the runtime baseline and retain their
 existing transfer protections. Concurrent changes to a shared output pool can
 also make one job's measured footprint conservatively include another's output.

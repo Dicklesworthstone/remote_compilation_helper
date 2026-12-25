@@ -112,7 +112,7 @@ mod unix {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use rustix::fs::{FileType, OFlags};
     use rustix::process::{Pid, Signal};
@@ -134,7 +134,7 @@ mod unix {
     const TASK_POLL: Duration = Duration::from_millis(25);
     const SCAN_INTERVAL: Duration = Duration::from_secs(2);
     const MAX_SCAN_INTERVAL: Duration = Duration::from_secs(30);
-    const WALK_REST_FACTOR: u32 = 20;
+    pub(super) const WALK_REST_FACTOR: u32 = 20;
     /// So many entries looked up allow the first scan another period of 30 s.
     const SCAN_PERIOD_ENTRIES: u64 = 30_000;
     /// How often held room is checked for a build that has taken it over.
@@ -1112,7 +1112,8 @@ mod unix {
         budget: u64,
         /// What stops the build if the ledger refuses.
         overrun: Failure,
-        answer: Pending<()>,
+        /// Whether the raise uses room that other builds have reserved.
+        answer: Pending<bool>,
         withdrawn: Arc<AtomicBool>,
     }
 
@@ -1165,10 +1166,11 @@ mod unix {
             })
         }
 
-        /// The granted budget, or nothing while the ledger has not answered.
-        fn ready(&self) -> Result<Option<u64>> {
+        /// The granted budget and whether it uses room that other builds have
+        /// reserved, or nothing while the ledger has not answered.
+        fn ready(&self) -> Result<Option<(u64, bool)>> {
             match self.answer.ready() {
-                Ok(answer) => Ok(answer.map(|()| self.budget)),
+                Ok(answer) => Ok(answer.map(|borrows| (self.budget, borrows))),
                 Err(refusal) => {
                     let mut overrun = self.overrun.clone();
                     overrun
@@ -1561,6 +1563,7 @@ mod unix {
         let mut receipt_owned = false;
         let mut accounting = None;
         let mut initial_peak = None;
+        let began = SystemTime::now();
         let operation = (|| -> Result<i32> {
             receipt_owned = claim_receipt(invocation)?;
             scan::validate_warm_policy(invocation.warm.as_ref(), invocation.budget)?;
@@ -1642,6 +1645,9 @@ mod unix {
             if invocation.script_descriptor {
                 nix::unistd::close(4).map_err(|error| Failure::unavailable(error.to_string()))?;
             }
+            if !invocation.source_upload {
+                accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
+            }
             let sample = |accounting: &scan::Accounting| {
                 let scanner = Arc::clone(&scanner);
                 Pending::spawn(
@@ -1698,6 +1704,7 @@ mod unix {
                 }
                 if let Some((samples, at)) = free.ready()? {
                     accounting.observe_free(samples, at)?;
+                    accounting.make_way()?;
                     free = sample(accounting)?;
                 }
                 if let Some(pending) = output.as_mut() {
@@ -1723,9 +1730,9 @@ mod unix {
                     }
                 }
                 if let Some(pending) = &extension
-                    && let Some(budget) = pending.ready()?
+                    && let Some((budget, borrows)) = pending.ready()?
                 {
-                    accounting.raise_budget(budget);
+                    accounting.raise_budget(budget, borrows);
                     extension = None;
                 }
                 // Each newer free-space sample decides this again, too: a
@@ -1898,7 +1905,7 @@ mod unix {
                     "disk ledger answer deadline",
                     move || {
                         let _ = held.recv();
-                        Ok(())
+                        Ok(false)
                     },
                 )
                 .unwrap(),
@@ -1907,7 +1914,7 @@ mod unix {
             let refused = loop {
                 match extension.ready() {
                     Ok(None) => thread::sleep(Duration::from_millis(5)),
-                    Ok(Some(budget)) => panic!("nobody granted {budget}"),
+                    Ok(Some((budget, _))) => panic!("nobody granted {budget}"),
                     Err(refused) => break refused,
                 }
             };
