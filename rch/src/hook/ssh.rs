@@ -2116,7 +2116,8 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
         worker,
         &command,
         "RCH_SOURCE_INTENT_CANCEL",
-        Duration::from_secs(15),
+        // The worker itself allows up to 18 s. A shorter wait loses its answer.
+        Duration::from_secs(30),
     )
     .await?;
     anyhow::ensure!(
@@ -5490,6 +5491,8 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn terminal_cancellation_command_preserves_quoted_evidence_and_exact_control_result() {
+        use crate::hook::transfer_orchestration::recovery::worker_was_late;
+        use rustix::fs::FlockOperation;
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         use tokio::io::AsyncWriteExt as _;
 
@@ -5592,24 +5595,45 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             // Use the real generated upload, login-shell quoting and bounded
             // controller, including the exact shell boundaries used in
             // production to preserve quoted evidence and reply contracts.
-            let mut child = Command::new("sh")
-                .args(["-c", &remote])
-                .current_dir(directory.path())
-                .env("TMPDIR", &control)
-                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let mut input = child.stdin.take().unwrap();
-            input.write_all(command.as_bytes()).await.unwrap();
-            drop(input);
-            let output = timeout(Duration::from_secs(30), child.wait_with_output())
-                .await
-                .expect("metadata controller did not terminate")
-                .unwrap();
+            let ask = async || {
+                let mut child = Command::new("sh")
+                    .args(["-c", &remote])
+                    .current_dir(directory.path())
+                    .env("TMPDIR", &control)
+                    .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut input = child.stdin.take().unwrap();
+                input.write_all(command.as_bytes()).await.unwrap();
+                drop(input);
+                timeout(Duration::from_secs(30), child.wait_with_output())
+                    .await
+                    .expect("metadata controller did not terminate")
+                    .unwrap()
+            };
+            if attempt == 2 {
+                // While other claims hold the registry, the worker answers that
+                // it is busy and changes nothing. The client recognizes that
+                // answer and may send the same request again (bd-k70be).
+                let held = std::fs::File::open(registry.join("metadata.lock")).unwrap();
+                rustix::fs::flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+                let busy = ask().await;
+                assert_eq!(busy.status.code(), Some(73));
+                assert!(busy.stdout.is_empty());
+                let answer = String::from_utf8_lossy(&busy.stderr).into_owned();
+                assert!(
+                    worker_was_late(&anyhow::anyhow!(answer.clone())),
+                    "{answer}"
+                );
+                assert_eq!(std::fs::read(&fence).unwrap(), body.as_bytes());
+                assert!(!receipt.exists());
+                rustix::fs::flock(&held, FlockOperation::Unlock).unwrap();
+            }
+            let output = ask().await;
             if attempt < 4 {
                 assert!(
                     output.status.success(),
@@ -5630,10 +5654,9 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             } else {
                 assert_eq!(output.status.code(), Some(73));
                 assert!(output.stdout.is_empty());
-                assert!(
-                    String::from_utf8_lossy(&output.stderr)
-                        .contains("RCH_SOURCE_CANCELLATION_UNSETTLED")
-                );
+                let answer = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert!(answer.contains("RCH_SOURCE_CANCELLATION_UNSETTLED"));
+                assert!(!worker_was_late(&anyhow::anyhow!(answer)));
                 assert_eq!(std::fs::read(&fence).unwrap(), b"/incomplete\n");
                 for (path, (inode, bytes)) in [&fence, &receipt]
                     .into_iter()

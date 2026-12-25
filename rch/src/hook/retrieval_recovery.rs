@@ -6186,16 +6186,74 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
     Ok(recipe)
 }
 
+/// Cancel a failed attempt's preparation for its live client, so that the build
+/// may go to another worker. A worker that is only busy is asked again: builds
+/// were lost although the same step worked 11 to 51 seconds later (bd-k70be).
+/// Like recovery, each try resumes from the journal.
+pub(in crate::hook) async fn withdraw_failed_attempt(
+    writer: &DurableLeaseWriter,
+    exit: i32,
+    reporter: &crate::hook::HookReporter,
+) -> anyhow::Result<bool> {
+    let worker = load_recipe(writer)?.worker.id;
+    // A loaded worker may itself need this long for a release.
+    let window = rch_common::timing::scale_duration(rch_common::timing::SOURCE_RELEASE_WINDOW);
+    let announce = || {
+        reporter.summary(&format!(
+            "[RCH] {worker} is too busy to give up this build's source folder; asking again for up to {}s",
+            window.as_secs()
+        ));
+    };
+    repeat_late_withdrawal(window, announce, async || {
+        cancel_preparation(writer, exit).await
+    })
+    .await
+}
+
+/// Repeat `withdraw` while the worker is late. The last try can start at the
+/// end of `window` and then takes its own time limits.
+async fn repeat_late_withdrawal<T>(
+    window: Duration,
+    announce: impl FnOnce(),
+    mut withdraw: impl AsyncFnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    const PAUSE: Duration = Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + window;
+    let mut announce = Some(announce);
+    loop {
+        match withdraw().await {
+            Err(error) if worker_was_late(&error) && tokio::time::Instant::now() < deadline => {
+                tracing::debug!("source claim not withdrawn yet: {error:#}");
+                if let Some(announce) = announce.take() {
+                    announce();
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The worker was busy or gave no answer in time. That says nothing about the
+/// claim. Any other failure is an answer, and asking again cannot change it.
+pub(in crate::hook) fn worker_was_late(error: &anyhow::Error) -> bool {
+    let detail = format!("{error:#}");
+    crate::hook::is_ssh_command_timeout_error(error)
+        || crate::transfer::source_authority_busy(error)
+        || detail.contains("RCH_SOURCE_SETTLEMENT_LOCK_BUSY")
+        || detail.contains(&format!(
+            "-unconfirmed: {}",
+            rch_common::source_namespace_paths::CONTROL_TIME_LIMIT
+        ))
+}
+
 /// Cancel only preparation. The remote activity fence drains surviving sync
 /// processes and denies late arrivals before any root becomes writable again.
 /// Once execution might have started, only its exact completion can retire it.
 ///
 /// `exit` is what the command returns for this. The lease records the same
 /// code, and a lease whose delivery says otherwise is never acknowledged.
-pub(crate) async fn cancel_preparation(
-    writer: &DurableLeaseWriter,
-    exit: i32,
-) -> anyhow::Result<bool> {
+async fn cancel_preparation(writer: &DurableLeaseWriter, exit: i32) -> anyhow::Result<bool> {
     let recipe = load_recipe(writer)?;
     // A complete source-only upload is an independent successful operation.
     // Lost release acknowledgments must retain that checkpoint for exact
@@ -19792,6 +19850,86 @@ func TestValue(t *testing.T) {{
         );
     }
 
+    /// bd-k70be: only a worker that was late is asked again, and not forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawal_is_repeated_only_while_the_worker_is_late() {
+        const WINDOW: Duration = Duration::from_secs(120);
+        const TRY: Duration = Duration::from_secs(5);
+        let unsettled = |reason: &str| {
+            anyhow::anyhow!(
+                "cannot cancel durable source intent: RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED \
+                 cause=execution-or-process-settlement-unconfirmed: {reason}"
+            )
+        };
+        let failure = |case: &str| match case {
+            "busy lock" => anyhow::anyhow!(
+                "cannot settle terminal source cancellation on w (status Some(73)): \
+                 RCH_SOURCE_CANCELLATION_UNSETTLED RCH_SOURCE_SETTLEMENT_LOCK_BUSY identity=aa01 \
+                 lock=/registry/metadata.lock elapsed_ms=5000"
+            ),
+            "worker's time limit" => {
+                unsettled("the time limit passed io_psi_full_avg10=51.39 io_psi_full_avg60=53.39")
+            }
+            "no answer" => anyhow::anyhow!("SSH command timed out after 30s"),
+            "lost lock" => anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
+                "timed out waiting 60s for source-authority locks on w".into(),
+            )),
+            "other verdict" => unsettled("the guardian ended without a result"),
+            "old worker" => anyhow::anyhow!(
+                "RCH_SOURCE_CANCELLATION_UNSETTLED deploy the matching rch-wkr with \
+                 source-settlement support"
+            ),
+            other => panic!("unknown case {other}"),
+        };
+        for (case, late) in [
+            ("busy lock", true),
+            ("worker's time limit", true),
+            ("no answer", true),
+            ("lost lock", true),
+            ("other verdict", false),
+            ("old worker", false),
+        ] {
+            // The third try would work.
+            let (mut tries, mut told) = (0, 0);
+            let result = repeat_late_withdrawal(
+                WINDOW,
+                || told += 1,
+                async || {
+                    tokio::time::sleep(TRY).await;
+                    tries += 1;
+                    if tries < 3 {
+                        Err(failure(case))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), late, "{case}");
+            assert_eq!((tries, told), if late { (3, 1) } else { (1, 0) }, "{case}");
+
+            // No try works. The last one starts when the window ends.
+            let started = tokio::time::Instant::now();
+            let error = repeat_late_withdrawal(
+                WINDOW,
+                || (),
+                async || {
+                    tokio::time::sleep(TRY).await;
+                    Err::<(), _>(failure(case))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), failure(case).to_string());
+            let expected = if late { WINDOW + TRY } else { TRY };
+            let took = started.elapsed();
+            assert!(
+                took >= expected && took < expected + Duration::from_secs(1),
+                "{case}: {took:?}"
+            );
+        }
+    }
+
     /// A worker that refuses to hold room ends the build with 120 while its
     /// source is still being prepared (bd-xehux.3). The settled source grant
     /// must say 120 too, or the job is never acknowledged. Only the worker's
@@ -19810,11 +19948,20 @@ func TestValue(t *testing.T) {{
                 &root.join("ssh"),
                 r#"#!/bin/sh
 cat >/dev/null
+late_once() {
+  [ -e "$RCH_TEST_REFUSED_PREPARATION_ROOT/$1" ] || return 0
+  mv "$RCH_TEST_REFUSED_PREPARATION_ROOT/$1" "$RCH_TEST_REFUSED_PREPARATION_ROOT/$1-answered"
+  printf '%s\n' "$2" >&2
+  exit 73
+}
 case "$*" in
   *'set -- RCH_SOURCE_AUTHORITY_NAMESPACE'*) echo 'RCH_SOURCE_AUTHORITY_NAMESPACE current' ;;
-  *'set -- RCH_SOURCE_INTENT_CANCEL'*) printf owned ;;
+  *'set -- RCH_SOURCE_INTENT_CANCEL'*)
+    late_once late-cancel 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed: the time limit passed io_psi_full_avg10=51.39 io_psi_full_avg60=53.39'
+    printf owned ;;
   *'set -- RCH_SOURCE_INTENT_FINISHED'*) echo RCH_SOURCE_INTENT_FINISHED ;;
   *'set -- RCH_SOURCE_CANCELLATION_SETTLED'*)
+    late_once late-settle 'RCH_SOURCE_CANCELLATION_UNSETTLED RCH_SOURCE_SETTLEMENT_LOCK_BUSY identity=aa01 lock=/var/tmp/rch-source-authority-locks/claims-v1/metadata.lock elapsed_ms=5000'
     if [ -e "$RCH_TEST_REFUSED_PREPARATION_ROOT/lose-answer" ]; then
       mv "$RCH_TEST_REFUSED_PREPARATION_ROOT/lose-answer" "$RCH_TEST_REFUSED_PREPARATION_ROOT/lost"
       exit 255
@@ -19866,6 +20013,24 @@ esac
 
         let (_directory, writer, _worker) = preparation_fixture();
         assert!(cancel_preparation(&writer, exit).await.unwrap());
+        writer.ensure_released_for_retry().unwrap();
+        acknowledged(&writer);
+
+        // Two steps meet a busy worker (bd-k70be), with the answers of the two
+        // builds that were lost. The same client still settles the claim.
+        let (_directory, writer, _worker) = preparation_fixture();
+        for step in ["late-cancel", "late-settle"] {
+            std::fs::write(root.join(step), b"").unwrap();
+        }
+        let reporter = crate::hook::HookReporter::new(OutputVisibility::None);
+        assert!(
+            withdraw_failed_attempt(&writer, exit, &reporter)
+                .await
+                .unwrap()
+        );
+        for step in ["late-cancel", "late-settle"] {
+            assert!(root.join(format!("{step}-answered")).exists(), "{step}");
+        }
         writer.ensure_released_for_retry().unwrap();
         acknowledged(&writer);
 

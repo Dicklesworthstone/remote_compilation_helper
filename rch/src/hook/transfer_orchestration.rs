@@ -1469,7 +1469,7 @@ pub(super) async fn execute_remote_compilation(
             && let Some(writer) =
                 durable_lease.filter(|writer| writer.snapshot().recovery.is_some())
         {
-            match recovery::cancel_preparation(writer, exit).await {
+            match recovery::withdraw_failed_attempt(writer, exit, reporter).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return outcome.map_err(|error| {
