@@ -653,6 +653,19 @@ in free space, counted at no more than 8 GiB/s. Reaching this threshold or
 exceeding the growth budget stops the owned build group and preserves its output
 for diagnosis and recovery.
 
+A build can also write in a folder of its own, outside the ones it was given.
+The growth budget does not cover that, but the space is missing for the other
+builds. On Linux the supervisor therefore looks for such folders: a process of
+the build works in one, and it was made after the build began, by the same
+account and on a watched filesystem. It counts them every five seconds, or less
+often if a count takes long. When the build's growth and these folders together
+exceed its budget, the build stops 4 GiB earlier than the threshold above, so
+before the others. While the disk has more room than that, it goes on. The usage
+receipt gives the most these folders have held as `elsewhere_bytes`, and the
+failure names the largest one. If a build needs that much space, let it write
+below `$TMPDIR`, or state the need with `compilation.disk_headroom_gib`: then
+the space is reserved before the build starts.
+
 Typed failures use **`RCH-E330`** (`BuildDiskBudgetExceeded`):
 
 | Evidence | Recovery behavior |
@@ -834,7 +847,8 @@ accounting. Large trees can exceed the scan deadline and be refused or stopped.
 The worker ledger coordinates one Unix account. Other users and external
 writers are visible through falling free space, but do not participate in that
 ledger's reservations. A command that writes outside the declared roots is not
-fully charged as job output; writes to an unobserved filesystem are outside the
+fully charged as job output, and it is only noticed there if it also works in a
+folder that it has made; writes to an unobserved filesystem are outside the
 monitor. Source uploads happen before the runtime baseline and retain their
 existing transfer protections. Concurrent changes to a shared output pool can
 also make one job's measured footprint conservatively include another's output.

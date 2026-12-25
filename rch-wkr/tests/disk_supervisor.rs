@@ -42,8 +42,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::within(&std::env::temp_dir())
+    }
+
+    fn within(parent: &Path) -> Self {
         heal_stale_fixtures();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(parent).unwrap();
         let root = dir.path().canonicalize().unwrap();
         let target = root.join(TARGET_NAME);
         fs::create_dir(&target).unwrap();
@@ -964,6 +968,84 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
             .len(),
         4 * MIB
     );
+}
+
+/// A build that writes four times its budget, but in a folder that it was not
+/// given. It then works on there until a file `done` appears.
+#[cfg(target_os = "linux")]
+fn writes_elsewhere(fixture: &Fixture, floor: u64) -> (PathBuf, OwnedGroup) {
+    let (path, build) = fixture.shell(
+        MIB,
+        floor,
+        "mkdir -p ../elsewhere && cd ../elsewhere && \
+         head -c 4194304 /dev/urandom >output && echo ready >../ready; \
+         while [ ! -f ../done ]; do sleep 0.1; done; exit 7",
+    );
+    build.ready(&fixture.root.join("ready"));
+    (path, build)
+}
+
+/// Lets such a build work on until its folder must have been counted, and then
+/// end by itself with its own exit code.
+#[cfg(target_os = "linux")]
+fn usage_after_a_count(fixture: &Fixture, path: &Path, build: OwnedGroup) -> Value {
+    thread::sleep(Duration::from_secs(10));
+    assert!(!build.exited(), "{:?}", fs::read_to_string(path));
+    fs::write(fixture.root.join("done"), b"done").unwrap();
+    let output = build.finish();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    receipt(path, USAGE)
+}
+
+/// A disk with at most 2 GiB above the returned floor. It is the memory's own,
+/// because other builds would soon take that from a real one.
+#[cfg(target_os = "linux")]
+fn nearly_full() -> (Fixture, u64) {
+    let fixture = Fixture::within(Path::new("/dev/shm"));
+    let disk = rustix::fs::statvfs(&fixture.root).unwrap();
+    let free = disk.f_bavail * disk.f_frsize;
+    (fixture, free.saturating_sub(2 << 30))
+}
+
+/// bd-0xodr: such a build used to go on until every build on its disk was
+/// stopped, although its own receipt said that it had written nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_outgrows_its_budget_elsewhere_stops_when_the_disk_fills_up() {
+    let (fixture, floor) = nearly_full();
+    let (path, build) = writes_elsewhere(&fixture, floor);
+    let output = build.finish();
+    assert!(!output.status.success(), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["reason"], "free_floor");
+    assert_eq!(failure["started"], true);
+    let folder = fixture.root.join("elsewhere");
+    let detail = failure["detail"].as_str().unwrap();
+    assert!(detail.contains(folder.to_str().unwrap()), "{detail}");
+    assert!(failure["growth_bytes"].as_u64().unwrap() < MIB);
+    let usage = receipt(&path, USAGE);
+    assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 4 * MIB);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_outgrows_its_budget_elsewhere_finishes_while_there_is_room() {
+    let fixture = Fixture::new();
+    let (path, build) = writes_elsewhere(&fixture, 0);
+    let usage = usage_after_a_count(&fixture, &path, build);
+    assert_eq!(usage["complete"], true);
+    assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 4 * MIB);
+    assert!(usage["peak_growth_bytes"].as_u64().unwrap() < MIB);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_in_a_folder_that_was_there_before_it_finishes_on_a_nearly_full_disk() {
+    let (fixture, floor) = nearly_full();
+    fs::create_dir(fixture.root.join("elsewhere")).unwrap();
+    let (path, build) = writes_elsewhere(&fixture, floor);
+    let usage = usage_after_a_count(&fixture, &path, build);
+    assert_eq!(usage["elsewhere_bytes"], Value::Null);
 }
 
 /// A build with a 1 MiB budget that its ledger may raise up to `limit`.

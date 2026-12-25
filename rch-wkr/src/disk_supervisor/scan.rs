@@ -15,11 +15,12 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_INCREMENTAL_ENTRIES: usize = 100_000;
 const MAX_WALKED_CACHE_ENTRIES: usize = 25_000;
@@ -33,6 +34,14 @@ const WALK_ALONE_FOR: Duration = Duration::from_secs(1);
 /// worker's network share, and sixteen were no faster than eight (bd-5hrwy).
 const WALK_HELPERS: usize = 7;
 const LOOK_UP_AT_ONCE: usize = 128;
+/// How much earlier than the others a build stops that has outgrown its budget
+/// with what it wrote elsewhere.
+const ELSEWHERE_DISTANCE: u64 = 4 * 1024 * 1024 * 1024;
+/// How often those folders are looked for and counted. A slow count rests
+/// longer, like a slow output walk.
+const ELSEWHERE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_ELSEWHERE_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_ELSEWHERE_FOLDERS: usize = 16;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -1109,6 +1118,8 @@ pub(super) struct Scanner {
     paths: Vec<PathBuf>,
     outputs: Vec<PathBuf>,
     bindings: Bindings,
+    /// Every folder that the build was given, also a cache too large to walk.
+    given: BTreeSet<Identity>,
     /// Never read: being open is what protects the roots (`hold_outputs`).
     _held_outputs: Vec<OwnedFd>,
     cargo_aliases: Aliases,
@@ -1170,11 +1181,16 @@ impl Scanner {
         restore_removed_target(target)?;
         let bindings = output_bindings(&selected_outputs)?;
         let pool_identity = pool_identity(target, boot, bindings[target]);
+        let caches = cache_outputs.iter().map(|path| output_identity(path, 0));
+        let given = (caches.filter_map(Result::ok))
+            .chain(bindings.values().copied())
+            .collect();
         let mut scanner = Self {
             target: target.to_owned(),
             paths,
             outputs: selected_outputs,
             bindings,
+            given,
             _held_outputs: Vec::new(),
             cargo_aliases,
             pool_identity,
@@ -1251,6 +1267,118 @@ impl Scanner {
     pub(super) fn baseline_output_bytes(&self) -> u64 {
         self.initial.total
     }
+
+    /// The outermost folder around `cwd` that was made after `since`, by this
+    /// account and on a watched filesystem. `None` if `cwd` lies in a folder
+    /// that the build was given.
+    fn made_elsewhere(&self, cwd: &Path, since: SystemTime) -> Option<(PathBuf, Identity)> {
+        let mut made = None;
+        for path in cwd.ancestors() {
+            let info = fs::symlink_metadata(path).ok()?;
+            let identity = (info.dev(), info.ino());
+            if self.given.contains(&identity) {
+                return None;
+            }
+            if info.is_dir()
+                && info.uid() == rustix::process::getuid().as_raw()
+                && self.devices.contains(&identity.0)
+                && info.created().is_ok_and(|created| created >= since)
+            {
+                made = Some((path.to_owned(), identity));
+            }
+        }
+        made
+    }
+}
+
+/// What a build has written in folders that it made outside the ones it was
+/// given. Its budget does not cover them, but they use up the room of the other
+/// builds (bd-0xodr).
+///
+/// They are looked for and counted on a thread of their own: a stalled disk may
+/// delay this count, never the supervisor. It ends with the process.
+#[derive(Clone, Default)]
+pub(super) struct Elsewhere(Arc<Mutex<ElsewhereCount>>);
+
+#[derive(Default)]
+struct ElsewhereCount {
+    bytes: u64,
+    peak: u64,
+    devices: BTreeSet<u64>,
+    /// The folder that holds most of it.
+    folder: PathBuf,
+}
+
+impl Elsewhere {
+    /// Watch the folders in which the processes of `group` work and that were
+    /// made after `since`. Only Linux says where a process works.
+    pub(super) fn watch(scanner: &Arc<Scanner>, group: u32, since: SystemTime) -> Self {
+        let elsewhere = Self::default();
+        if cfg!(target_os = "linux") {
+            let (scanner, counted) = (Arc::clone(scanner), elsewhere.clone());
+            // Without this thread the build is watched as it was before.
+            let _ = thread::Builder::new()
+                .name("rch-disk-elsewhere".into())
+                .spawn(move || {
+                    let mut folders = Bindings::new();
+                    let mut rest = ELSEWHERE_INTERVAL;
+                    loop {
+                        thread::sleep(rest);
+                        let began = Instant::now();
+                        if let Ok(processes) = super::ledger::process_snapshot(&mut || Ok(())) {
+                            let members = processes.values().filter(|one| one.group == group);
+                            folders.extend(members.filter_map(|process| {
+                                let cwd = fs::read_link(format!("/proc/{}/cwd", process.pid));
+                                scanner.made_elsewhere(&cwd.ok()?, since)
+                            }));
+                        }
+                        counted.count(&mut folders);
+                        rest = (began.elapsed())
+                            .saturating_mul(super::unix::WALK_REST_FACTOR)
+                            .clamp(ELSEWHERE_INTERVAL, MAX_ELSEWHERE_INTERVAL);
+                    }
+                });
+        }
+        elsewhere
+    }
+
+    fn last(&self) -> MutexGuard<'_, ElsewhereCount> {
+        self.0.lock().expect("no thread panicked with this count")
+    }
+
+    /// Count what `folders` hold now, and forget those that are gone. A build
+    /// may work in many small ones, such as the sources of its dependencies.
+    fn count(&self, folders: &mut Bindings) {
+        let mut sizes: Vec<_> = std::mem::take(folders)
+            .into_iter()
+            .filter_map(|(folder, identity)| {
+                let paths = [folder];
+                (output_bindings(&paths).ok()?[&paths[0]] == identity).then_some(())?;
+                let walk = walk_outputs(
+                    &paths,
+                    &paths[0],
+                    None,
+                    0,
+                    Duration::MAX,
+                    &AtomicU64::new(0),
+                    || {},
+                );
+                let [folder] = paths;
+                Some((walk.ok()?.total, folder, identity))
+            })
+            .collect();
+        sizes.sort_unstable_by(|left, right| right.cmp(left));
+        sizes.truncate(MAX_ELSEWHERE_FOLDERS);
+        let mut last = self.last();
+        last.bytes = sizes.iter().fold(0, |sum, one| one.0.saturating_add(sum));
+        last.peak = last.peak.max(last.bytes);
+        last.devices = sizes.iter().map(|(_, _, identity)| identity.0).collect();
+        if let Some((_, folder, _)) = sizes.first() {
+            last.folder.clone_from(folder);
+        }
+        drop(last);
+        folders.extend(sizes.into_iter().map(|(_, folder, id)| (folder, id)));
+    }
 }
 
 pub(super) struct Accounting {
@@ -1279,6 +1407,9 @@ pub(super) struct Accounting {
     free_min: BTreeMap<u64, u64>,
     floors: BTreeMap<u64, u64>,
     previous: Option<(Instant, BTreeMap<u64, u64>)>,
+    /// How far above its floor a filesystem had to be at the last sample.
+    margin: u64,
+    pub(super) elsewhere: Elsewhere,
     /// Free space last observed before the running output walk began.
     walk_start_free: Option<BTreeMap<u64, u64>>,
     /// Growth proven by the last complete walk since admission, and the free
@@ -1333,6 +1464,8 @@ impl Accounting {
                 .map(|device| (*device, floor))
                 .collect(),
             previous: None,
+            margin: 0,
+            elsewhere: Elsewhere::default(),
             walk_start_free: None,
             proven_walk: None,
             last_growth: None,
@@ -1423,6 +1556,7 @@ impl Accounting {
                 "monitored filesystem identity changed",
             ));
         }
+        self.margin = 0;
         for (&device, &free) in &samples {
             self.free_min
                 .entry(device)
@@ -1450,10 +1584,38 @@ impl Accounting {
                     "protected floor or observed write-rate buffer reached",
                 ));
             }
+            self.margin = self.margin.max(margin);
         }
         self.free = samples.clone();
         self.previous = Some((at, samples));
         Ok(())
+    }
+
+    /// A build that has outgrown its budget with what it wrote elsewhere lives
+    /// on room that the ledger promised to others. When that runs out it has to
+    /// stop before they do. The space it has taken may come back too late for
+    /// them, so it stops [`ELSEWHERE_DISTANCE`] earlier.
+    pub(super) fn make_way(&self) -> Result<()> {
+        let elsewhere = self.elsewhere.last();
+        if elsewhere.bytes == 0 || self.peak_growth.saturating_add(elsewhere.bytes) <= self.budget {
+            return Ok(());
+        }
+        let distance = self.margin.saturating_add(ELSEWHERE_DISTANCE);
+        let short = (elsewhere.devices.iter())
+            .map(|device| (self.free[device], self.floors[device]))
+            .find(|(free, floor)| *free <= floor.saturating_add(distance));
+        short.map_or(Ok(()), |(free, _)| {
+            Err(Failure::new(
+                "free_floor",
+                free,
+                self.peak_growth,
+                format!(
+                    "this build has {} MiB in folders that its budget does not cover, so it stops before the others; use $TMPDIR or set compilation.disk_headroom_gib; folder: {}",
+                    elsewhere.bytes >> 20,
+                    elsewhere.folder.display()
+                ),
+            ))
+        })
     }
 
     /// How much longer the last free-space sample keeps every protected floor
@@ -1662,6 +1824,10 @@ impl Accounting {
         if self.budget > self.admitted_budget {
             usage["granted_growth_bytes"] = json!(self.budget);
         }
+        let elsewhere = self.elsewhere.last().peak;
+        if elsewhere > 0 {
+            usage["elsewhere_bytes"] = json!(elsewhere);
+        }
         usage
     }
 }
@@ -1670,8 +1836,7 @@ impl Accounting {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::time::SystemTime;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
 
     const MIB: u64 = 1024 * 1024;
@@ -2505,6 +2670,97 @@ mod tests {
         assert_eq!(usage["admitted_pool"], warm["pools"][0]);
     }
 
+    /// bd-0xodr: only a folder that the build itself can have made counts.
+    #[test]
+    fn a_folder_made_elsewhere_is_the_outermost_new_one_of_this_account() {
+        let (root, target) = tree();
+        let older = root.path().join("older");
+        fs::create_dir(&older).unwrap();
+        fs::create_dir(target.join("given")).unwrap();
+        // A file's birth is taken from a clock that moves every few milliseconds.
+        thread::sleep(Duration::from_millis(50));
+        let since = SystemTime::now();
+        thread::sleep(Duration::from_millis(50));
+        let made = root.path().join("made");
+        fs::create_dir_all(made.join("repo/src")).unwrap();
+        let mut value = scanner(&target, &[]);
+
+        let found = value.made_elsewhere(&made.join("repo/src"), since);
+        let identity = output_identity(&made, 0).unwrap();
+        assert_eq!(found, Some((made.clone(), identity)));
+        assert_eq!(value.made_elsewhere(&older, since), None);
+        assert_eq!(value.made_elsewhere(&made.join("gone"), since), None);
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(value.made_elsewhere(&made, later), None);
+        let ever = SystemTime::UNIX_EPOCH;
+        assert_eq!(value.made_elsewhere(&target.join("given"), ever), None);
+
+        // A folder of another account: "/" is one, and root can make one.
+        let (foreign, since_then) = if rustix::process::getuid().is_root() {
+            std::os::unix::fs::chown(&made, Some(1), None).unwrap();
+            (made.clone(), since)
+        } else {
+            (PathBuf::from("/"), ever)
+        };
+        value.devices.insert(fs::metadata(&foreign).unwrap().dev());
+        assert_eq!(value.made_elsewhere(&foreign, since_then), None);
+        let own = made.join("repo");
+        assert!(value.made_elsewhere(&own, since).is_some());
+        value.devices.clear();
+        assert_eq!(value.made_elsewhere(&own, since), None);
+    }
+
+    /// bd-0xodr: the others go on until they reach the distance that the disk's
+    /// write rate asks for. This build stops 4 GiB earlier.
+    #[test]
+    fn a_build_that_outgrew_its_budget_elsewhere_stops_before_the_others() {
+        let (root, target) = tree();
+        let made = root.path().join("made");
+        fs::create_dir(&made).unwrap();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let (start, mut at) = (Instant::now(), 0);
+        let mut accounting = Accounting::new(8 * MIB, 10 * GIB, &value, None, false).unwrap();
+        accounting.admit(
+            BTreeMap::from([(device, 20 * GIB)]),
+            BTreeMap::from([(device, 10 * GIB)]),
+            start,
+        );
+        let mut watch = |accounting: &mut Accounting, seconds, free| {
+            at += seconds;
+            let free = BTreeMap::from([(device, free)]);
+            accounting
+                .observe_free(free, start + Duration::from_secs(at))
+                .expect("above the distance that every build keeps");
+            accounting.make_way()
+        };
+        let mut folders = Bindings::from([(made.clone(), output_identity(&made, 0).unwrap())]);
+
+        write_output(&made.join("one"), 4 * MIB as usize);
+        accounting.elsewhere.count(&mut folders);
+        watch(&mut accounting, 3600, 11 * GIB).expect("it fits the budget");
+
+        write_output(&made.join("two"), 8 * MIB as usize);
+        accounting.elsewhere.count(&mut folders);
+        watch(&mut accounting, 3600, 19 * GIB).expect("there is room");
+        // 1 GiB a second makes every build keep 2 GiB.
+        let failure = watch(&mut accounting, 3, 16 * GIB).unwrap_err();
+        assert_eq!((failure.reason, failure.free), ("free_floor", 16 * GIB));
+        watch(&mut accounting, 3600, 15 * GIB).expect("the disk is quiet again");
+        let failure = watch(&mut accounting, 3600, 14 * GIB).unwrap_err();
+        for named in [made.to_str().unwrap(), "compilation.disk_headroom_gib"] {
+            assert!(failure.detail.contains(named), "{failure}");
+        }
+
+        // Its script has cleaned up.
+        fs::rename(&made, root.path().join("moved")).unwrap();
+        accounting.elsewhere.count(&mut folders);
+        assert!(folders.is_empty());
+        watch(&mut accounting, 3600, 11 * GIB).expect("nothing is left elsewhere");
+        let usage = accounting.usage(true, Some(0));
+        assert!(usage["elsewhere_bytes"].as_u64().unwrap() >= 12 * MIB);
+    }
+
     #[test]
     fn free_space_rate_uses_probe_time_and_preserves_peak_drop() {
         let (_root, target) = tree();
@@ -2932,6 +3188,10 @@ mod tests {
         .unwrap();
         assert_eq!(bounded.outputs, std::slice::from_ref(&target));
         assert!(roots.iter().all(|path| bounded.paths.contains(path)));
+        // A crate that the build unpacks there is not "elsewhere" (bd-0xodr).
+        let ever = SystemTime::UNIX_EPOCH;
+        assert_eq!(bounded.made_elsewhere(&registry, ever), None);
+        assert!(bounded.made_elsewhere(&base, ever).is_some());
         let walked = Scanner::with_limits(
             &target,
             std::slice::from_ref(&target),
