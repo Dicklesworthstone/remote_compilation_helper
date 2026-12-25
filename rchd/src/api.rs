@@ -8146,7 +8146,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             .collect(),
         queued_builds: ctx
             .history
-            .queued_builds()
+            .queued_builds_by_age()
             .into_iter()
             .enumerate()
             .map(|(i, b)| {
@@ -9730,7 +9730,16 @@ mod tests {
         })
         .await
         .expect("a build that has waited for 5,000 s holds the worker");
-        assert!(old.id > young, "the list stays in the order of the ids");
+        assert!(
+            old.id > young,
+            "the stored list stays in the order of the ids"
+        );
+        // What people see is numbered by age (bd-pusmx).
+        let status = send_socket_request(&ctx, "GET /status\n").await;
+        let shown = |i: usize| &status["queued_builds"][i];
+        assert_eq!(shown(0)["id"], old.id, "{status}");
+        assert_eq!(shown(1)["id"], young);
+        assert_eq!([0, 1].map(|i| shown(i)["position"].clone()), [1, 2]);
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
 

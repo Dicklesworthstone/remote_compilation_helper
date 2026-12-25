@@ -529,7 +529,7 @@ pub struct StuckDetectorSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueuedBuildState {
-    /// Queue position ID (monotonically increasing).
+    /// Queue ID (monotonically increasing). The position goes by age.
     pub id: u64,
     /// Project identifier (hash or path).
     pub project_id: String,
@@ -566,6 +566,13 @@ pub struct QueuedBuildState {
     /// Replaying selection requires a separate, identity-fenced reattachment.
     #[serde(skip)]
     pub recovered: bool,
+}
+
+impl QueuedBuildState {
+    /// Sorts the longest waiting build first, as `claim_queue_hold` does.
+    fn age_order(&self) -> (Instant, u64) {
+        (self.queued_at_mono, self.id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3464,7 +3471,7 @@ impl BuildHistory {
         Some(removed)
     }
 
-    /// Get all queued builds (in queue order).
+    /// Get all queued builds, in the stored order of their IDs.
     pub fn queued_builds(&self) -> Vec<QueuedBuildState> {
         self.queued
             .read()
@@ -3472,6 +3479,15 @@ impl BuildHistory {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Get all queued builds, the longest waiting first. A worker is held for
+    /// them in this order. A build that asked again is older than its ID says
+    /// (bd-pusmx).
+    pub fn queued_builds_by_age(&self) -> Vec<QueuedBuildState> {
+        let mut builds = self.queued_builds();
+        builds.sort_by_key(QueuedBuildState::age_order);
+        builds
     }
 
     /// Get a specific queued build by ID.
@@ -3487,11 +3503,9 @@ impl BuildHistory {
             .cloned()
     }
 
-    /// Get the queue position of a build (1-indexed, None if not found).
+    /// Get the queue position of a build by age (1-indexed, None if not found).
     pub fn queue_position(&self, queue_id: u64) -> Option<usize> {
-        self.queued
-            .read()
-            .unwrap()
+        self.queued_builds_by_age()
             .iter()
             .position(|b| b.id == queue_id)
             .map(|p| p + 1)
@@ -3527,7 +3541,9 @@ impl BuildHistory {
 
         // Estimate when each queued build will start
         let now = Utc::now();
-        for (i, build) in queue.iter_mut().enumerate() {
+        let mut by_age: Vec<_> = queue.iter_mut().collect();
+        by_age.sort_by_key(|build| build.age_order());
+        for (i, build) in by_age.into_iter().enumerate() {
             // Simple estimate: position * avg_duration, adjusted for active builds
             let position = i + 1;
             let wait_ms = if active_count > 0 {
@@ -14024,6 +14040,17 @@ mod tests {
         assert_eq!(history.queue_position(b2.id), Some(2));
         assert_eq!(history.queue_position(b3.id), Some(3));
         assert_eq!(history.queue_position(999), None);
+
+        // The last build has waited longest: it asked again and got a new ID.
+        history.queued.write().unwrap()[2].queued_at_mono =
+            b1.queued_at_mono - Duration::from_secs(1);
+        let by_age = [b3.id, b1.id, b2.id];
+        assert_eq!(
+            by_age.map(|id| history.queue_position(id).unwrap()),
+            [1, 2, 3]
+        );
+        let stored = history.queued_builds();
+        assert_eq!([0, 1, 2].map(|i| stored[i].id), [b1.id, b2.id, b3.id]);
     }
 
     #[test]
