@@ -1096,7 +1096,12 @@ impl WorkerSelector {
             // for this request by draining capacity or recovering transport.
             // Do not let it hide permanent topology refusal on the entire
             // platform-appropriate pool. Dynamic health/capacity still count.
-            if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+            if !os_gate_admits_worker(
+                request,
+                id.as_str(),
+                declared_os.as_deref(),
+                required_os.as_deref(),
+            ) {
                 continue;
             }
             considered = true;
@@ -1960,7 +1965,9 @@ impl WorkerSelector {
         // path found nothing eligible — exactly when a cached last-success worker
         // would otherwise be resurrected and hand back wrong-platform artifacts.
         let declared_os = rch_common::declared_os(&worker.config.read().await.tags);
-        if !os_gate_admits(
+        if !os_gate_admits_worker(
+            request,
+            fallback_id.as_str(),
             declared_os.as_deref(),
             required_os_for_request(request).as_deref(),
         ) {
@@ -2434,7 +2441,12 @@ impl WorkerSelector {
             {
                 push_reason_code(&mut reason_codes, failure.reason_code());
                 (WorkerSelectionDiagnosticDecision::Deny, failure.to_string())
-            } else if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+            } else if !os_gate_admits_worker(
+                request,
+                worker_id.as_str(),
+                declared_os.as_deref(),
+                required_os.as_deref(),
+            ) {
                 // Must mirror the gate in `get_eligible_workers`, and sit at
                 // the same point in the ladder (before runtime). Without it
                 // diagnostics report a worker as eligible that selection
@@ -2898,7 +2910,12 @@ impl WorkerSelector {
             if !outside_requested_set(request, id.as_str())
                 && !excluded_worker_ids.contains(id.as_str())
                 && (!worker.pinned_only() || requirements.pins(&id))
-                && os_gate_admits(declared_os.as_deref(), required_os.as_deref())
+                && os_gate_admits_worker(
+                    request,
+                    id.as_str(),
+                    declared_os.as_deref(),
+                    required_os.as_deref(),
+                )
                 && (first_report
                     || requirements.capabilities_satisfied(&worker.capabilities().await))
             {
@@ -3226,7 +3243,12 @@ impl WorkerSelector {
             // Applied after the allow-set check so `matched_preferred_worker`
             // keeps meaning "the requested worker exists" — an OS-incompatible
             // pin should report an empty eligible set, not a missing worker.
-            if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+            if !os_gate_admits_worker(
+                request,
+                worker_id.as_str(),
+                declared_os.as_deref(),
+                required_os.as_deref(),
+            ) {
                 debug!(
                     "Worker {} excluded by OS gate: declared={:?} required={:?}",
                     worker_id, declared_os, required_os
@@ -4861,6 +4883,56 @@ fn os_gate_admits(declared_os: Option<&str>, required_os: Option<&str>) -> bool 
     }
 }
 
+/// [`os_gate_admits`] for one worker of `request`, with one more case: a worker
+/// the caller named (`--worker`, `RCH_WORKER` or `[routing] preferred_workers`)
+/// that declares this dispatcher's own OS may also take a command that requires
+/// no OS. What it builds then runs on the machine that asked for it. Without
+/// this a Mac could build its own program only with `--target`: a pin of its
+/// Mac worker was refused as the wrong platform, and the program that a Linux
+/// worker built was refused when it came back (RCH-E327, bd-0586t).
+fn os_gate_admits_worker(
+    request: &SelectionRequest,
+    worker_id: &str,
+    declared_os: Option<&str>,
+    required_os: Option<&str>,
+) -> bool {
+    os_gate_admits(declared_os, required_os)
+        || pin_admits_native_worker(
+            request,
+            worker_id,
+            declared_os,
+            required_os,
+            dispatcher_os(),
+        )
+}
+
+/// The pinned case of [`os_gate_admits_worker`]. Jobs and isolated sources keep
+/// the strict rule: a job's fresh result folders need Linux.
+fn pin_admits_native_worker(
+    request: &SelectionRequest,
+    worker_id: &str,
+    declared_os: Option<&str>,
+    required_os: Option<&str>,
+    dispatcher_os: &str,
+) -> bool {
+    required_os.is_none()
+        && !request.job_mode
+        && !request.isolated_source
+        && declared_os.is_some_and(|declared| declared.eq_ignore_ascii_case(dispatcher_os))
+        && request
+            .preferred_workers
+            .iter()
+            .any(|id| id.as_str() == worker_id)
+}
+
+/// This machine's OS, named the way a worker declares its own (`os = "darwin"`).
+fn dispatcher_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
 /// Workers declaring `os` that selection never weighed, each with why.
 ///
 /// The OS-gate refusal fires only when every worker it examined was OS-gated,
@@ -5019,7 +5091,12 @@ pub async fn select_worker_with_config(
 
         // See `get_eligible_workers`: applied after the allow-set check so an
         // OS-incompatible pin does not masquerade as a missing worker.
-        if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
+        if !os_gate_admits_worker(
+            request,
+            worker_id.as_str(),
+            declared_os.as_deref(),
+            required_os.as_deref(),
+        ) {
             debug!(
                 "Worker {} excluded by OS gate: declared={:?} required={:?}",
                 worker_id, declared_os, required_os
@@ -8400,6 +8477,99 @@ printf 'cargo 1.99.0\n'
         let result = selector.select(&pool, &request).await;
         let selected = result.worker.expect("Expected a worker");
         assert_eq!(selected.config.read().await.id.as_str(), "linux-worker");
+    }
+
+    #[tokio::test]
+    async fn a_pin_admits_a_worker_of_the_dispatchers_os_for_a_command_that_names_none() {
+        // bd-0586t: a Mac asks its own Mac worker for a Mac program.
+        let (_, _, mut request) =
+            os_gate_fixture("cargo build --release --locked -p fe-cli --bin fe").await;
+        request.preferred_workers = vec![WorkerId::new("mac")];
+        let on_darwin =
+            |request: &SelectionRequest, declared: Option<&str>, required: Option<&str>| {
+                pin_admits_native_worker(request, "mac", declared, required, "darwin")
+            };
+        assert!(on_darwin(&request, Some("darwin"), None));
+        assert!(on_darwin(&request, Some("Darwin"), None));
+        // Only the dispatcher's own OS: the program must run where it was asked for.
+        assert!(!on_darwin(&request, Some("windows"), None));
+        assert!(!pin_admits_native_worker(
+            &request,
+            "mac",
+            Some("darwin"),
+            None,
+            "linux"
+        ));
+        // A command that names an OS stays with the ordinary gate.
+        assert!(!on_darwin(&request, Some("darwin"), Some("windows")));
+        // Only a worker the caller named.
+        assert!(!pin_admits_native_worker(
+            &request,
+            "other-mac",
+            Some("darwin"),
+            None,
+            "darwin"
+        ));
+        // Jobs and isolated sources keep the strict rule.
+        let mut job = request.clone();
+        job.job_mode = true;
+        assert!(!on_darwin(&job, Some("darwin"), None));
+        let mut isolated = request.clone();
+        isolated.isolated_source = true;
+        assert!(!on_darwin(&isolated, Some("darwin"), None));
+        request.preferred_workers.clear();
+        assert!(!on_darwin(&request, Some("darwin"), None));
+    }
+
+    #[tokio::test]
+    async fn selection_takes_a_pinned_worker_of_the_dispatchers_os_but_not_an_unpinned_one() {
+        let (pool, selector, mut request) =
+            os_gate_fixture("cargo build --release --locked -p fe-cli --bin fe").await;
+        pool.add_worker_state(make_worker_with_os(
+            "native-worker",
+            8,
+            50.0,
+            Some(dispatcher_os()),
+        ))
+        .await;
+        let selector = budgeted_fixture_selector(&pool, selector).await;
+
+        // Unpinned, a worker that declares an OS stays out of the ordinary pool.
+        let result = selector.select(&pool, &request).await;
+        let selected = result.worker.expect("the undeclared worker takes it");
+        assert_eq!(selected.config.read().await.id.as_str(), "linux-worker");
+
+        request.preferred_workers = vec![WorkerId::new("native-worker")];
+        let result = selector.select(&pool, &request).await;
+        let selected = result
+            .worker
+            .expect("a pinned worker of this dispatcher's OS takes it");
+        assert_eq!(selected.config.read().await.id.as_str(), "native-worker");
+        let diagnostics = selector
+            .build_selection_diagnostics(&pool, &request, &HashSet::new())
+            .await;
+        let native = diagnostics
+            .workers
+            .iter()
+            .find(|w| w.worker_id.as_str() == "native-worker")
+            .expect("native worker present in diagnostics");
+        assert!(
+            !native
+                .reason_codes
+                .iter()
+                .any(|code| code == "os.declared_mismatch"),
+            "diagnostics must agree with selection: {:?}",
+            native.reason_codes
+        );
+
+        if dispatcher_os() != "windows" {
+            request.preferred_workers = vec![WorkerId::new("windows-worker")];
+            let result = selector.select(&pool, &request).await;
+            assert!(
+                result.worker.is_none(),
+                "a pin of another OS's worker is still refused"
+            );
+        }
     }
 
     #[tokio::test]
