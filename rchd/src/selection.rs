@@ -1009,22 +1009,45 @@ impl WorkerSelector {
         let Some(history) = &self.build_history else {
             return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
         };
-        history.disk_headroom_availability(
-            worker_id,
-            &DiskHeadroomAdmission {
-                requested_gib: u32::try_from(
-                    budget
-                        .max_growth_bytes
-                        .div_ceil(rch_common::BuildDiskBudget::GIB),
-                )
-                .unwrap_or(u32::MAX),
-                floor_gib: budget
-                    .min_free_bytes
+        let disk = Self::disk_admission(worker, budget).await;
+        history.disk_headroom_availability(worker_id, &disk)
+    }
+
+    async fn disk_admission(
+        worker: &WorkerState,
+        budget: rch_common::BuildDiskBudget,
+    ) -> DiskHeadroomAdmission {
+        DiskHeadroomAdmission {
+            requested_gib: u32::try_from(
+                budget
+                    .max_growth_bytes
                     .div_ceil(rch_common::BuildDiskBudget::GIB),
-                capacity: worker.admission_disk_capacity().await,
-                warm_policy: budget.warm_policy,
-            },
-        )
+            )
+            .unwrap_or(u32::MAX),
+            floor_gib: budget
+                .min_free_bytes
+                .div_ceil(rch_common::BuildDiskBudget::GIB),
+            capacity: worker.admission_disk_capacity().await,
+            warm_policy: budget.warm_policy,
+        }
+    }
+
+    /// Whether other dispatchers' builds alone leave this worker too little
+    /// disk for the request (see [`BuildHistory::disk_filled_by_others`]).
+    pub(crate) async fn disk_filled_by_others(
+        &self,
+        worker: &WorkerState,
+        request: &SelectionRequest,
+    ) -> bool {
+        let endpoint = worker.endpoint_snapshot().await;
+        let (Some(history), Some(budget)) = (
+            &self.build_history,
+            self.build_disk_budget_for_endpoint(request, &endpoint),
+        ) else {
+            return false;
+        };
+        let disk = Self::disk_admission(worker, budget).await;
+        history.disk_filled_by_others(endpoint.config.id.as_str(), &disk)
     }
 
     async fn source_topology_mismatch(

@@ -2193,40 +2193,48 @@ impl BuildHistory {
         if (disk.requested_gib > 0 || disk.floor_gib > 0) && self.ownership_failed() {
             return Err(DiskHeadroomRejection::Unknown);
         }
-        let completed = self
-            .disk_budget_completed_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut floor_gib = disk.floor_gib;
-        let mut reserved_gib = 0u64;
-        let mut pending_gib = 0u64;
-        for state in active
-            .values()
-            .filter(|state| state.location == BuildLocation::Remote && state.worker_id == worker_id)
-        {
-            floor_gib = floor_gib.max(state.disk_floor_gib);
-            let growth = active_disk_reservation_gib(state);
-            reserved_gib = reserved_gib.saturating_add(growth);
-            if !state.disk_budget_in_ledger()
-                || disk.capacity.as_ref().is_some_and(|sample| {
-                    state
-                        .disk_launch_reported_at
-                        .unwrap_or(state.started_at_mono)
-                        >= sample.observed_at()
-                })
-            {
-                pending_gib = pending_gib.saturating_add(growth);
-            }
-        }
+        let own = own_disk_charges(active, worker_id, disk);
         let disk = DiskHeadroomAdmission {
-            floor_gib,
+            floor_gib: own.floor_gib,
             ..disk.clone()
         };
         disk.check_after_completion(
             worker_id,
-            reserved_gib,
-            pending_gib,
-            completed.get(worker_id).copied(),
+            own.reserved_gib,
+            own.pending_gib,
+            self.disk_budget_completed(worker_id),
+        )
+    }
+
+    fn disk_budget_completed(&self, worker_id: &str) -> Option<Instant> {
+        self.disk_budget_completed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
+            .copied()
+    }
+
+    /// Whether this request would not fit on the worker even if every build of
+    /// this daemon left it: other dispatchers' builds take the space, and a
+    /// queue hold cannot make them leave (bd-8oubc). A stale sample does not
+    /// say so.
+    ///
+    /// All budgets of this daemon's builds come off the ledger in full. It does
+    /// not tell how much of them is written, and it can have an uploading build
+    /// before this daemon knows that. Too much taken off only keeps a hold that
+    /// does not help, until those builds end. Too little would count this
+    /// daemon's own builds as others'.
+    pub(crate) fn disk_filled_by_others(
+        &self,
+        worker_id: &str,
+        disk: &DiskHeadroomAdmission,
+    ) -> bool {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let own = own_disk_charges(&active, worker_id, disk);
+        let others = disk.without_reservations_of(own.reserved_gib);
+        matches!(
+            others.check_after_completion(worker_id, 0, 0, self.disk_budget_completed(worker_id)),
+            Err(DiskHeadroomRejection::Insufficient { .. })
         )
     }
 
@@ -5177,6 +5185,46 @@ fn reserved_disk_headroom(active: &HashMap<u64, ActiveBuildState>, worker_id: &s
         .fold(0u64, |sum, state| {
             sum.saturating_add(active_disk_reservation_gib(state))
         })
+}
+
+/// What this daemon's builds on one worker charge its disk.
+struct OwnDiskCharges {
+    /// The largest floor of the request and these builds.
+    floor_gib: u64,
+    reserved_gib: u64,
+    /// The part of `reserved_gib` that the sampled ledger does not have yet.
+    pending_gib: u64,
+}
+
+fn own_disk_charges(
+    active: &HashMap<u64, ActiveBuildState>,
+    worker_id: &str,
+    disk: &DiskHeadroomAdmission,
+) -> OwnDiskCharges {
+    let mut own = OwnDiskCharges {
+        floor_gib: disk.floor_gib,
+        reserved_gib: 0,
+        pending_gib: 0,
+    };
+    for state in active
+        .values()
+        .filter(|state| state.location == BuildLocation::Remote && state.worker_id == worker_id)
+    {
+        own.floor_gib = own.floor_gib.max(state.disk_floor_gib);
+        let growth = active_disk_reservation_gib(state);
+        own.reserved_gib = own.reserved_gib.saturating_add(growth);
+        if !state.disk_budget_in_ledger()
+            || disk.capacity.as_ref().is_some_and(|sample| {
+                state
+                    .disk_launch_reported_at
+                    .unwrap_or(state.started_at_mono)
+                    >= sample.observed_at()
+            })
+        {
+            own.pending_gib = own.pending_gib.saturating_add(growth);
+        }
+    }
+    own
 }
 
 fn active_disk_reservation_gib(state: &ActiveBuildState) -> u64 {
@@ -9501,6 +9549,35 @@ mod tests {
                 .check_disk_headroom("worker", &request(Instant::now(), 1, 30))
                 .is_ok()
         );
+    }
+
+    /// bd-8oubc: 20 GiB fit beside 30 of others' on the 60 free GiB, of which
+    /// 10 are protected.
+    #[tokio::test]
+    async fn only_what_other_dispatchers_reserve_cannot_be_drained() {
+        let history = BuildHistory::new(10);
+        let held = |gib| ledger_request(Instant::now(), 20, gib);
+        let filled = |disk: &DiskHeadroomAdmission| history.disk_filled_by_others("worker", disk);
+        assert!(!filled(&held(30)));
+        assert!(filled(&held(31)));
+
+        // The ledger can have the 8 GiB of an uploading build already.
+        let owner = disk_budget_admit(&history, "own", "worker", 8, 60.0).unwrap();
+        assert!(history.check_disk_headroom("worker", &held(30)).is_err());
+        assert!(!filled(&held(38)));
+        assert!(filled(&held(39)));
+
+        // It has them for certain once the build runs.
+        history.record_test_remote_execution(&owner);
+        assert!(history.check_disk_headroom("worker", &held(38)).is_err());
+        assert!(!filled(&held(38)));
+        let too_full = held(39);
+        assert!(filled(&too_full));
+
+        // This sample still has the build that has ended, so it cannot tell.
+        finish_owned(&history, &owner, 0);
+        assert!(!filled(&too_full));
+        assert!(filled(&held(31)));
     }
 
     /// bd-xehux.3: while a worker holds an uploading build's room, that room is

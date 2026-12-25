@@ -4668,10 +4668,21 @@ async fn handle_select_worker_request_inner(
         {
             let current = ctx.history.queue_hold_of(queued.id);
             let mut held_elsewhere = std::collections::HashMap::new();
-            for id in &queue_candidates {
-                if let Some(worker) = ctx.pool.get(&WorkerId::new(id)).await {
+            for id in std::mem::take(&mut queue_candidates) {
+                if let Some(worker) = ctx.pool.get(&WorkerId::new(&id)).await {
+                    // Other dispatchers' builds fill its disk. A hold would
+                    // only keep out this daemon's builds that still fit. Once
+                    // the others leave enough, this build can hold it.
+                    if ctx
+                        .worker_selector
+                        .disk_filled_by_others(&worker, &request)
+                        .await
+                    {
+                        continue;
+                    }
                     held_elsewhere.insert(id.clone(), worker.slots_held_elsewhere().await);
                 }
+                queue_candidates.insert(id);
             }
             match response.diagnostics.as_ref().and_then(|diagnostics| {
                 drainable_queue_hold(
@@ -10421,6 +10432,153 @@ mod tests {
         );
     }
 
+    /// bd-8oubc: other dispatchers' builds had filled the worker's disk. The
+    /// hold could not make them leave, and only kept builds of this daemon off
+    /// that still fitted. A build that does hold a worker asks every second,
+    /// however many others wait.
+    #[tokio::test]
+    async fn a_waiting_build_holds_no_worker_whose_disk_others_fill() {
+        let _guard = test_guard!();
+        let (tmp, mut ctx, request, owner_id) = disk_contention_fixture().await;
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        // The waiting build needs 64 of the 100 GiB, and 10 are protected.
+        // 20 of what the ledger has belong to this daemon's younger build.
+        let ledger_has = async |reserved_gib: u64| {
+            let report = WorkerCapabilities {
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
+                build_disk_reservations_v1: vec![rch_common::types::BuildDiskReservation {
+                    free_bytes: 100 * gib,
+                    reserved_bytes: reserved_gib * gib,
+                    floor_bytes: 10 * gib,
+                    written_bytes: 0,
+                }],
+                ..Default::default()
+            };
+            worker.set_capabilities(report).await;
+        };
+        let mut younger = request.clone();
+        younger.command = Some("true".into());
+        younger.disk_headroom_gib = 20;
+
+        ledger_has(47).await;
+        let wait = QueueWait::Batch {
+            batch_wait_secs: 3600,
+        };
+        let (queue_id, waiter) = start_aged_waiter(&tmp, &mut ctx, request, wait);
+        // The wait loop decides about a hold after each failed selection. One
+        // more selection can come before the loop.
+        let selections = async || ctx.worker_selector.get_audit_log(None).await.len();
+        let asks_three_times = async || {
+            let before = selections().await;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while selections().await < before + 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the build keeps asking");
+        };
+        let hold_becomes = async |held: bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_hold_of(queue_id).is_some() != held {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the build should hold the worker: {held}"));
+        };
+        // Each is a project of its own: two builds of one project would not
+        // share the worker in any case.
+        let start_younger = async |project: &str| {
+            let mut younger = younger.clone();
+            younger.project = project.into();
+            let wrapper = Some(format!("rchw-{project}"));
+            handle_select_worker_with_wrapper(&ctx, younger, false, None, wrapper)
+                .await
+                .unwrap()
+        };
+        let started = start_younger("younger-1").await;
+        assert_eq!(started.worker.unwrap().id.as_str(), "disk-worker");
+        asks_three_times().await;
+        assert_eq!(ctx.history.queue_hold_of(queue_id), None);
+
+        // The others leave enough. Now only this daemon's build is in the way.
+        ledger_has(46).await;
+        hold_becomes(true).await;
+        let refused = start_younger("younger-2").await;
+        assert!(refused.worker.is_none());
+        assert_eq!(refused.reason, SelectionReason::AllWorkersBusy);
+
+        // They come back, and leave again.
+        ledger_has(47).await;
+        hold_becomes(false).await;
+        ledger_has(46).await;
+        hold_becomes(true).await;
+        for index in 0..249 {
+            let project = format!("other-{index}");
+            let queued = (ctx.history).enqueue_build(project, "build".into(), 1, 4, None);
+            assert!(queued.is_some());
+        }
+        asks_three_times().await;
+
+        let mut release = disk_contention_release(started.build_id.unwrap());
+        release.local_wrapper_id = Some("rchw-younger-1".into());
+        handle_release_worker(&ctx, release).await.unwrap();
+        ledger_has(26).await;
+        let admitted = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the drained worker takes the waiting build")
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.worker.unwrap().id.as_str(), "disk-worker");
+    }
+
+    /// Starts a build that has already waited longer than [`LONG_QUEUE_WAIT`]:
+    /// the normal resume handler continues an aged durable row. That avoids a
+    /// two-minute sleep and an override of the production limit.
+    fn start_aged_waiter(
+        tmp: &tempfile::TempDir,
+        ctx: &mut DaemonContext,
+        request: SelectionRequest,
+        wait: QueueWait,
+    ) -> (u64, tokio::task::JoinHandle<Result<SelectionResponse>>) {
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let (queued, _) = ctx
+            .history
+            .enqueue_selection_build(
+                request.project.clone(),
+                request.command.clone().unwrap(),
+                request.hook_pid.unwrap(),
+                1,
+                Some(wrapper.clone()),
+                QueueSelectionContract {
+                    digest: queue_selection_digest(&request, wait).unwrap(),
+                    timeout_secs: 3600,
+                },
+                Duration::ZERO,
+            )
+            .unwrap();
+        let path = tmp.path().join("history.jsonl");
+        let ownership = path.with_extension("ownership.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
+        snapshot["queued"][0]["queued_at"] =
+            serde_json::json!((Utc::now() - ChronoDuration::seconds(121)).to_rfc3339());
+        std::fs::write(&ownership, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let history = BuildHistory::load_from_file(&path, 100).unwrap();
+        replace_test_history(ctx, history.with_max_queue_depth(300));
+        let ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(&ctx, request, true, wait, Some(wrapper), true).await
+        });
+        (queued.id, waiter)
+    }
+
     async fn aged_disk_waiter_drains_reservations(job_mode: bool, wait: QueueWait) {
         let _guard = test_guard!();
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
@@ -10457,39 +10615,10 @@ mod tests {
             set_test_build_disk(&ctx.pool, "disk-worker", 100.0).await;
         }
 
-        // Recover a genuinely aged durable row, avoiding a two-minute sleep
-        // or a production timeout override. The normal resume handler must
-        // acquire the disk hold despite this request needing only one slot.
-        let wrapper = format!("rchw-{}", Uuid::new_v4());
-        let (queued, _) = ctx
-            .history
-            .enqueue_selection_build(
-                request.project.clone(),
-                request.command.clone().unwrap(),
-                request.hook_pid.unwrap(),
-                1,
-                Some(wrapper.clone()),
-                QueueSelectionContract {
-                    digest: queue_selection_digest(&request, wait).unwrap(),
-                    timeout_secs: 3600,
-                },
-                Duration::ZERO,
-            )
-            .unwrap();
-        let path = tmp.path().join("history.jsonl");
-        let ownership = path.with_extension("ownership.json");
-        let mut snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
-        snapshot["queued"][0]["queued_at"] =
-            serde_json::json!((Utc::now() - ChronoDuration::seconds(121)).to_rfc3339());
-        std::fs::write(&ownership, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
-        let waiting_ctx = ctx.clone();
-        let waiter = tokio::spawn(async move {
-            handle_select_worker_mode(&waiting_ctx, request, true, wait, Some(wrapper), true).await
-        });
+        // It must acquire the disk hold although it needs only one slot.
+        let (queue_id, waiter) = start_aged_waiter(&tmp, &mut ctx, request, wait);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while ctx.history.queue_hold_of(queued.id).is_none() {
+            while ctx.history.queue_hold_of(queue_id).is_none() {
                 tokio::task::yield_now().await;
             }
         })
@@ -10519,7 +10648,7 @@ mod tests {
             "completion is not a fresh capacity sample"
         );
         assert_eq!(
-            ctx.history.queue_hold_of(queued.id).as_deref(),
+            ctx.history.queue_hold_of(queue_id).as_deref(),
             Some("disk-worker"),
             "the hold must survive the mandatory post-completion probe gap"
         );
@@ -10536,7 +10665,7 @@ mod tests {
         assert_eq!(worker.used_slots(), 1);
         assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
         assert_eq!(ctx.history.queue_depth(), 0);
-        assert!(ctx.history.queue_hold_of(queued.id).is_none());
+        assert!(ctx.history.queue_hold_of(queue_id).is_none());
 
         let next = handle_select_worker_with_wrapper(
             &ctx,
