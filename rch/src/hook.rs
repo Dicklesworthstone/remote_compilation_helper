@@ -7301,7 +7301,10 @@ pub async fn run_exec(
         // Execute remote compilation pipeline (topology_policy was built earlier
         // from the loaded config so diagnostics reference configured roots).
         let remote_start = Instant::now();
-        let pipeline = execute_remote_compilation(
+        // On the heap: the wrappers around this future, below and in `observe`,
+        // would otherwise hold further copies of it. A debug build overflowed
+        // the main thread's stack that way (bd-s7iqc).
+        let pipeline = Box::pin(execute_remote_compilation(
             &worker,
             &remote_command,
             config.transfer.clone(),
@@ -7328,7 +7331,7 @@ pub async fn run_exec(
             config.remediation.pooled_target.reaper_pooled_idle_hours,
             config.remediation.pooled_target.store_base.as_deref(),
             config.remediation.pooled_target.pooling_enabled,
-        );
+        ));
         let (result, uploads) = crate::transfer::upload_evidence::observe(
             &wrapper_id,
             tried_workers.len(),
