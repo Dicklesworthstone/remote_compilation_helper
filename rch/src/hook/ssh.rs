@@ -5027,12 +5027,11 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         Ok(guard)
     }
 
-    #[cfg(target_os = "linux")]
     /// A registry fixture's parent, owner-only like the tree production
     /// creates under `umask 077`. A plain tempdir follows the caller's umask
     /// (0775 under the fleet's 002), and the registry refuses a group-writable
     /// parent (bd-t19ig).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn private_tempdir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir().unwrap();
