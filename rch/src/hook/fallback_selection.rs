@@ -54,6 +54,9 @@ pub(super) struct WorkerCapacitySnapshot {
     /// Latest memory-pressure sample (0-100; lower means more free RAM). `None`
     /// when telemetry is unavailable.
     pub(super) memory_pressure: Option<f64>,
+    /// RAM of the machine in GiB. `None` from an older daemon, and for a worker
+    /// without telemetry.
+    pub(super) memory_total_gib: Option<f64>,
     /// Measured free disk space (GB) on the build volume (or root fallback).
     pub(super) disk_free_gb: Option<f64>,
 }
@@ -92,6 +95,9 @@ impl WorkerCapacitySnapshot {
             reports_all_slots: worker.slots_held_elsewhere.is_some(),
             speed_score: worker.speed_score,
             memory_pressure: worker.pressure_memory_pressure,
+            memory_total_gib: worker
+                .memory_total_gib
+                .filter(|gib| gib.is_finite() && *gib > 0.0),
             disk_free_gb: worker
                 .pressure_build_disk_free_gb
                 .or(worker.pressure_disk_free_gb)
@@ -111,6 +117,13 @@ impl WorkerCapacitySnapshot {
         } else {
             self.total_slots
         }
+    }
+
+    /// Whether a process that needs this much cannot fit in the machine's RAM.
+    pub(super) fn too_small_for(&self, process_bytes: u64) -> bool {
+        self.memory_total_gib.is_some_and(|total| {
+            total <= process_bytes as f64 / rch_common::BuildDiskBudget::GIB as f64
+        })
     }
 
     /// RAM headroom proxy (higher is better). Unknown pressure is treated as a
@@ -148,11 +161,15 @@ pub(super) fn build_capacity_snapshots(
 
 /// Order two candidates by capacity: `Greater` means the left worker is the
 /// better retry target (bigger / more RAM headroom). Priority, most significant
-/// first: RAM-headroom bucket, total slots (machine size), fine-grained memory
-/// headroom, free slots, then speed score.
+/// first: RAM-headroom bucket, RAM of the machine, total slots (its size, if the
+/// RAM is unknown), fine-grained memory headroom, free slots, then speed score.
+/// Slots alone misled it: a worker lends some dispatchers only a few of them.
 fn capacity_order(a: &WorkerCapacitySnapshot, b: &WorkerCapacitySnapshot) -> Ordering {
+    // Whole GiB: machines of one size differ by some MiB.
+    let ram = |worker: &WorkerCapacitySnapshot| worker.memory_total_gib.map(f64::round);
     a.headroom_bucket()
         .cmp(&b.headroom_bucket())
+        .then_with(|| ram(a).partial_cmp(&ram(b)).unwrap_or(Ordering::Equal))
         .then_with(|| a.total_slots.cmp(&b.total_slots))
         .then_with(|| {
             a.memory_headroom()
@@ -406,8 +423,48 @@ mod tests {
             reports_all_slots: false,
             speed_score: 50.0,
             memory_pressure,
+            memory_total_gib: None,
             disk_free_gb: None,
         }
+    }
+
+    /// bd-4uo9p: hz2 lends 16 slots with 31 GiB of RAM, a machine with twice
+    /// the RAM only 4.
+    #[test]
+    fn a_retry_goes_by_ram_and_not_by_the_slots_that_a_worker_lends() {
+        let sized = |id: &str, slots, gib| WorkerCapacitySnapshot {
+            memory_total_gib: gib,
+            ..snap(id, true, slots, slots, Some(20.0))
+        };
+        let many_slots = sized("many-slots", 16, Some(30.6));
+        let much_ram = sized("much-ram", 4, Some(58.9));
+        let unmeasured = sized("unmeasured", 64, None);
+        let pick = |snaps: &[WorkerCapacitySnapshot]| {
+            pick_bigger_worker(snaps, &[], &[]).map(|id| id.to_string())
+        };
+        let mut snaps = vec![many_slots.clone(), much_ram.clone(), unmeasured.clone()];
+        for _ in 0..snaps.len() {
+            assert_eq!(pick(&snaps).as_deref(), Some("much-ram"));
+            snaps.rotate_left(1);
+        }
+        // A few MiB more do not outweigh the slots.
+        let twin = sized("twin", 8, Some(58.8));
+        assert_eq!(pick(&[much_ram.clone(), twin]).as_deref(), Some("twin"));
+        // Little free memory still comes first.
+        let full = WorkerCapacitySnapshot {
+            memory_pressure: Some(95.0),
+            ..much_ram.clone()
+        };
+        assert_eq!(
+            pick(&[full, many_slots.clone()]).as_deref(),
+            Some("many-slots")
+        );
+
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        assert!(many_slots.too_small_for(31 * GIB));
+        assert!(!many_slots.too_small_for(30 * GIB));
+        assert!(!much_ram.too_small_for(31 * GIB));
+        assert!(!unmeasured.too_small_for(u64::MAX), "nothing is known");
     }
 
     #[test]

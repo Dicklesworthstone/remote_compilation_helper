@@ -1645,6 +1645,7 @@ mod tests {
             pressure_build_disk_total_gb: None,
             pressure_disk_io_util_pct: None,
             pressure_memory_pressure: None,
+            memory_total_gib: None,
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
             bypass: None,

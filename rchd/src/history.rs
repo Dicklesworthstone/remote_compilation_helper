@@ -2085,6 +2085,24 @@ impl BuildHistory {
         }
     }
 
+    /// Learn what a build's largest process held. Unlike the disk figures it
+    /// holds whatever became of the build: a compiler that was killed for
+    /// memory needs at least as much the next time (bd-4uo9p).
+    pub(crate) fn learn_largest_process(&self, state: &ActiveBuildState, bytes: u64) {
+        let now = Utc::now().timestamp();
+        let mut book = self.footprints.write().unwrap_or_else(|e| e.into_inner());
+        if book.record_largest_process(&state.project_id, &state.command, bytes, now) {
+            self.persist_footprints(&mut book, now);
+        }
+    }
+
+    /// What one process of this command is known to need, in GiB.
+    pub(crate) fn largest_process_gib(&self, project_id: &str, command: &str) -> Option<f64> {
+        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
+        book.largest_process_bytes(project_id, command, Utc::now().timestamp())
+            .map(|bytes| bytes as f64 / rch_common::BuildDiskBudget::GIB as f64)
+    }
+
     fn persist_footprints(&self, book: &mut FootprintBook, now: i64) {
         book.prune(now);
         if let Some(path) = self.persistence_path.as_deref().map(footprint_path)
@@ -3383,13 +3401,23 @@ impl BuildHistory {
 
     /// When this waiter's row entered the queue, restarts of the daemon
     /// included. `None` once the row has left it.
-    pub fn queued_since(&self, claim: &QueuedWaiterClaim) -> Option<Instant> {
-        self.queued
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|row| row.id == claim.queue_id)
-            .map(|row| row.queued_at_mono)
+    fn queued_since(&self, claim: &QueuedWaiterClaim) -> Option<Instant> {
+        self.queue_wait_of(claim).map(|(since, _)| since)
+    }
+
+    /// How long this waiter has been in the queue, and how long it may be.
+    pub fn queue_wait(&self, claim: &QueuedWaiterClaim) -> Option<(Duration, Duration)> {
+        self.queue_wait_of(claim)
+            .map(|(since, limit)| (since.elapsed(), limit))
+    }
+
+    fn queue_wait_of(&self, claim: &QueuedWaiterClaim) -> Option<(Instant, Duration)> {
+        let queued = self.queued.read().unwrap_or_else(|e| e.into_inner());
+        let row = queued.iter().find(|row| row.id == claim.queue_id)?;
+        let limit = (row.selection_contract.as_ref()).map_or(Duration::MAX, |contract| {
+            Duration::from_secs(contract.timeout_secs)
+        });
+        Some((row.queued_at_mono, limit))
     }
 
     /// The worker a live hold reserves against this caller: a fresh request

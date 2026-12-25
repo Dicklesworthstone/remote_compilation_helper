@@ -1052,6 +1052,27 @@ fn a_build_in_a_folder_that_was_there_before_it_finishes_on_a_nearly_full_disk()
     assert_eq!(usage["elsewhere_bytes"], Value::Null);
 }
 
+/// bd-4uo9p: two processes hold 40 MiB each at the same time, and have freed
+/// them again when the build ends with its own error.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_names_the_memory_of_the_largest_process() {
+    let fixture = Fixture::new();
+    let (path, build) = fixture.shell(
+        8 * MIB,
+        0,
+        "hold() { { head -c 41943040 /dev/zero; sleep 8; } | tail -c 41943040 >/dev/null; }; \
+         hold & hold; wait; exit 7",
+    );
+    let output = build.finish();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let usage = receipt(&path, USAGE);
+    let held = usage["largest_process_bytes"]
+        .as_u64()
+        .expect("it was measured");
+    assert!((40 * MIB..80 * MIB).contains(&held), "{usage}");
+}
+
 /// A build with a 1 MiB budget that its ledger may raise up to `limit`.
 #[cfg(debug_assertions)]
 fn extendable(fixture: &Fixture, limit: u64, body: &str) -> (PathBuf, OwnedGroup) {

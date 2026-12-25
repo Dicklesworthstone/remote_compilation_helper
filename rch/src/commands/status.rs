@@ -2936,6 +2936,7 @@ fn format_admit_denial(
             | "disk_headroom_awaiting_probe"
             | "disk_headroom_stale"
             | "disk_headroom_unknown" => "Disk:",
+            "memory.insufficient" => "Memory:",
             "project.source_fenced" | "project.lanes_full" => "Project:",
             _ => return None,
         };
@@ -7747,6 +7748,12 @@ output_flag = "--output"
         assert_eq!(
             format_admit_denial(&worker, &style).unwrap(),
             "Disk: w [disk_headroom_unknown] no sample"
+        );
+        worker.reason_codes = vec!["memory.insufficient".into()];
+        worker.final_reason = "the worker has 30.6 GiB of RAM".into();
+        assert_eq!(
+            format_admit_denial(&worker, &style).unwrap(),
+            "Memory: w [memory.insufficient] the worker has 30.6 GiB of RAM"
         );
         worker.final_decision = rch_common::WorkerSelectionDiagnosticDecision::Allow;
         assert!(format_admit_denial(&worker, &style).is_none());

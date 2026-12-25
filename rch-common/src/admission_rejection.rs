@@ -178,6 +178,7 @@ impl AdmissionRejectionCategory {
                 Self::TelemetryStale
             }
             "slots.request_exceeds_capacity"
+            | "memory.insufficient"
             | "preflight.high_load"
             | "topology.preflight_failed"
             | "topology.source_incompatible"

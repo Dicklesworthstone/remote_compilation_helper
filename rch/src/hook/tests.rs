@@ -5491,6 +5491,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             reports_all_slots: false,
             speed_score: 100.0,
             memory_pressure: None,
+            memory_total_gib: None,
             disk_free_gb: None,
         },
         WorkerCapacitySnapshot {
@@ -5502,6 +5503,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             reports_all_slots: false,
             speed_score: 50.0,
             memory_pressure: None,
+            memory_total_gib: None,
             disk_free_gb: None,
         },
     ];
@@ -9936,6 +9938,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             disk_peak_output_bytes: None,
             disk_raised_growth_bytes: None,
             disk_observation: None,
+            largest_process_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         };
@@ -11270,6 +11273,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             disk_peak_output_bytes: None,
             disk_raised_growth_bytes: None,
             disk_observation: None,
+            largest_process_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         });
@@ -11459,6 +11463,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
         disk_peak_output_bytes: None,
         disk_raised_growth_bytes: None,
         disk_observation: None,
+        largest_process_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -11556,6 +11561,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         disk_peak_output_bytes: None,
         disk_raised_growth_bytes: None,
         disk_observation: None,
+        largest_process_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -12133,6 +12139,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                 allow_queue_on_busy: true,
             }),
             placement_refusal: None,
+            killed_with_memory: None,
         };
         let tried = vec![WorkerId::new("refused-a")];
 
@@ -12275,6 +12282,12 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         /// Workers whose reports count every dispatcher's slots (bd-is4t8).
         counting: &'static [&'static str],
         unreachable: &'static [&'static str],
+        /// The GiB that the largest process of a killed build held, and the
+        /// RAM of the workers that report it (bd-4uo9p).
+        killed_with: Option<u64>,
+        ram: &'static [(&'static str, f64)],
+        /// The daemon has just come back, so any fault may wait.
+        restarted: bool,
     }
     let _guard = test_guard!();
     let live_checkout = || {
@@ -12344,6 +12357,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         receipt: false,
         counting: &[],
         unreachable: &[],
+        killed_with: None,
+        ram: &[],
+        restarted: false,
     };
     let no_room = || disk_refused("admission", "free space cannot cover the reservations");
     // The caller allows only the worker that refused the build.
@@ -12362,6 +12378,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         receipt: false,
         counting: &[],
         unreachable: &[],
+        killed_with: None,
+        ram: &[],
+        restarted: false,
     };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
@@ -12760,6 +12779,42 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             placed: None,
             ..full_worker("smaller worker pinned by the caller", dropped())
         },
+        // "c" lends the most slots and has the least RAM.
+        Case {
+            others: &[("b", 0, 8), ("c", 0, 16), ("d", 0, 4), ("unknown", 0, 8)],
+            ram: &[("refused-a", 30.6), ("b", 30.6), ("c", 15.6), ("d", 58.9)],
+            killed_with: Some(20),
+            exchanges: &[
+                ("d cores=4", "busy"),
+                ("b cores=4", "busy"),
+                ("unknown cores=4", "unknown"),
+            ],
+            placed: Some(("unknown", 2)),
+            ..full_worker("killed for memory, the most RAM first", dropped())
+        },
+        Case {
+            others: &[("b", 0, 8), ("c", 0, 16)],
+            ram: &[("refused-a", 30.6), ("b", 30.6), ("c", 15.6)],
+            killed_with: Some(31),
+            exchanges: &[],
+            placed: None,
+            ..full_worker("killed for memory, no worker has enough", dropped())
+        },
+        Case {
+            others: &[("b", 8, 8), ("c", 0, 16)],
+            ram: &[("refused-a", 30.6), ("b", 58.9), ("c", 15.6)],
+            killed_with: Some(20),
+            restarted: true,
+            placed: Some(("b", 2)),
+            ..full_worker("killed for memory, waits for the larger one", dropped())
+        },
+        Case {
+            others: &[("b", 0, 8), ("c", 0, 16)],
+            ram: &[("refused-a", 30.6), ("b", 30.6), ("c", 15.6)],
+            exchanges: &[("b cores=4", "busy"), ("c cores=4", "c")],
+            placed: Some(("c", 2)),
+            ..full_worker("other faults may use a worker with less RAM", dropped())
+        },
     ] {
         let name = case.name;
         let directory = tempfile::tempdir().unwrap();
@@ -12780,6 +12835,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 }
                 if case.unreachable.contains(id) {
                     worker["status"] = "unreachable".into();
+                }
+                if let Some((_, gib)) = case.ram.iter().find(|(known, _)| known == id) {
+                    worker["memory_total_gib"] = (*gib).into();
                 }
                 worker
             })
@@ -12835,11 +12893,12 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                         eprintln!("queued for {}", values("worker="));
                     }
                     // Behind younger builds, it would lose its hold on a worker.
-                    // The upper bound only excludes nonsense.
+                    // The upper bound only excludes nonsense. A build that ran
+                    // has had its turn.
                     let age = values("queue_waited_secs=").parse::<u64>().ok();
                     assert_eq!(
                         age.is_some_and(|age| (100..700).contains(&age)),
-                        !wait.is_empty(),
+                        !wait.is_empty() && case.killed_with.is_none(),
                         "{name}: {request}"
                     );
                     format!("{} cores={}{wait}", values("worker="), values("cores="))
@@ -12903,6 +12962,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 .unwrap(),
             restart: RetryRestartWait::new(Duration::from_secs(60), case.queue_when_busy),
         };
+        if case.restarted {
+            budget.restart.reopened.set(Some(Instant::now()));
+        }
         let mut tried = case
             .full
             .iter()
@@ -12936,6 +12998,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         } else {
             RetryableRemoteFault {
                 placement_refusal: PlacementRefusal::from_error(&case.error, case.queue_when_busy),
+                killed_with_memory: case
+                    .killed_with
+                    .map(|gib| gib * rch_common::BuildDiskBudget::GIB),
                 ..retry_budget_test_fault("refused-a", false)
             }
         };

@@ -1645,6 +1645,7 @@ mod unix {
             }
             if !invocation.source_upload {
                 accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
+                accounting.largest_process = ledger::LargestProcess::watch(owner.group);
             }
             let sample = |accounting: &scan::Accounting| {
                 let scanner = Arc::clone(&scanner);

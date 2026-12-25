@@ -145,6 +145,10 @@ pub struct WorkerStatusFromApi {
     /// Last memory pressure sample, if available.
     #[serde(default)]
     pub pressure_memory_pressure: Option<f64>,
+    /// RAM of the machine, if the worker has sent telemetry. Older daemons do
+    /// not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_gib: Option<f64>,
     /// Age of latest telemetry sample in seconds, if available.
     #[serde(default)]
     pub pressure_telemetry_age_secs: Option<u64>,
@@ -2150,6 +2154,7 @@ mod tests {
             pressure_build_disk_total_gb: None,
             pressure_disk_io_util_pct: None,
             pressure_memory_pressure: None,
+            memory_total_gib: None,
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
             bypass: None,

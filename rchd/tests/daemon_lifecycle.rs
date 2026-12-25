@@ -2937,8 +2937,11 @@ mod maintenance_integration {
             CompilationKind, SelectionResponse, TransferConfig, WorkerConfig, WorkerId,
         };
         use serde_json::json;
+        use std::io::Read;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
         use std::os::unix::process::ExitStatusExt;
+        use std::sync::{Arc, Mutex, mpsc};
 
         const PROJECT: &str = "interrupted-project";
         const WORKER: &str = "worker-a";
@@ -3006,6 +3009,10 @@ mod maintenance_integration {
         }
 
         fn fixture_at(socket: &str) -> (Fixture, WorkerConfig) {
+            fixture_with(socket, &[WORKER])
+        }
+
+        fn fixture_with(socket: &str, workers: &[&str]) -> (Fixture, WorkerConfig) {
             // Automatic recovery resolves the CLI beside the actual daemon,
             // so a helper built in a separate target directory is insufficient.
             let sibling_cli = rchd_binary_path().with_file_name("rch");
@@ -3036,19 +3043,23 @@ mod maintenance_integration {
                 std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
                     .unwrap();
             }
-            let worker = WorkerConfig {
-                id: WorkerId::new(WORKER),
-                host: "unavailable.invalid".into(),
-                user: "fixture".into(),
-                identity_file: "/unused/worker-key".into(),
-                total_slots: 8,
-                ..WorkerConfig::default()
-            };
+            let workers: Vec<_> = workers
+                .iter()
+                .map(|id| WorkerConfig {
+                    id: WorkerId::new(*id),
+                    host: "unavailable.invalid".into(),
+                    user: "fixture".into(),
+                    identity_file: "/unused/worker-key".into(),
+                    total_slots: 8,
+                    ..WorkerConfig::default()
+                })
+                .collect();
             std::fs::write(
                 root.path().join("config/workers.toml"),
-                toml::to_string(&json!({"workers": [&worker]})).unwrap(),
+                toml::to_string(&json!({"workers": &workers})).unwrap(),
             )
             .unwrap();
+            let worker = workers[0].clone();
             let daemon = spawn_mock_worker_daemon(root.path(), &socket);
             let mut fixture = Fixture {
                 daemon,
@@ -3718,6 +3729,351 @@ mod maintenance_integration {
             assert_ne!(now.daemon_incarnation, handoff.incarnation);
             assert_eq!(now.active_build_ids, [handoff.running.0]);
             handoff.stop();
+        }
+
+        /// Where a client and the daemon lose each other while the client asks
+        /// for a worker. Its claim is in its journal in every case.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Cut {
+            /// The daemon never sees the request.
+            NeverSent,
+            /// The daemon sees the request only after the client is dead.
+            SentLate,
+            /// The daemon has admitted the build. Its reply is on the way.
+            ReplyHeld,
+            /// The reply has arrived. The client dies before it reads it.
+            ReplyUnread,
+        }
+
+        /// Takes the daemon's place at its socket and passes everything on,
+        /// except for one request for a worker, which it cuts.
+        struct Relay {
+            requests: Arc<Mutex<Vec<String>>>,
+            /// The cut has come to the point where the test has to act, or is
+            /// through with what the test then let it do.
+            reached: mpsc::Receiver<()>,
+            go_on: mpsc::Sender<()>,
+        }
+
+        impl Relay {
+            /// `attempt` counts the requests for a worker from one. Zero cuts none.
+            fn start(fixture: &mut Fixture, cut: Cut, attempt: usize) -> Self {
+                let daemon = fixture.root.path().join("daemon.sock");
+                std::fs::rename(&fixture.socket, &daemon).unwrap();
+                let listener = UnixListener::bind(&fixture.socket).unwrap();
+                // What the test itself asks must not count as a client's request.
+                fixture.socket.clone_from(&daemon);
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let (reached, at_cut) = mpsc::channel();
+                let (go_on, wait) = mpsc::channel();
+                let wait = Arc::new(Mutex::new(wait));
+                let seen = Arc::clone(&requests);
+                std::thread::spawn(move || {
+                    for client in listener.incoming() {
+                        let (daemon, seen) = (daemon.clone(), Arc::clone(&seen));
+                        let (reached, wait) = (reached.clone(), Arc::clone(&wait));
+                        std::thread::spawn(move || {
+                            let mut client = client.unwrap();
+                            let mut rest = BufReader::new(client.try_clone().unwrap());
+                            let mut line = String::new();
+                            if rest.read_line(&mut line).is_err() {
+                                return;
+                            }
+                            let cut = line.starts_with("GET /select-worker").then(|| {
+                                let mut seen = seen.lock().unwrap();
+                                seen.push(line.clone());
+                                (seen.len() == attempt).then_some(cut)
+                            });
+                            let exchange = || Self::exchange(&daemon, &line, rest);
+                            // The client reads to the end of the reply, and the
+                            // thread that reads from it has this socket as well.
+                            let mut answer = |reply: Vec<u8>| {
+                                client.write_all(&reply)?;
+                                client.shutdown(std::net::Shutdown::Both)
+                            };
+                            // A test that failed is no longer there to answer.
+                            let stop = || {
+                                let _ = reached.send(());
+                                let _ = wait.lock().unwrap().recv();
+                            };
+                            match cut.flatten() {
+                                // The daemon and its clients may be gone when a
+                                // test is over.
+                                None => {
+                                    let _ = answer(exchange());
+                                }
+                                Some(Cut::NeverSent) => stop(),
+                                Some(Cut::SentLate) => {
+                                    stop();
+                                    exchange();
+                                    let _ = reached.send(());
+                                }
+                                Some(Cut::ReplyHeld) => {
+                                    exchange();
+                                    stop();
+                                }
+                                Some(Cut::ReplyUnread) => {
+                                    let reply = exchange();
+                                    stop();
+                                    answer(reply).unwrap();
+                                    let _ = reached.send(());
+                                }
+                            }
+                        });
+                    }
+                });
+                Self {
+                    requests,
+                    reached: at_cut,
+                    go_on,
+                }
+            }
+
+            fn exchange(daemon: &Path, line: &str, mut rest: BufReader<UnixStream>) -> Vec<u8> {
+                let mut upstream = UnixStream::connect(daemon).unwrap();
+                upstream.write_all(line.as_bytes()).unwrap();
+                let mut body = upstream.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut rest, &mut body);
+                    let _ = body.shutdown(std::net::Shutdown::Write);
+                });
+                let mut reply = Vec::new();
+                let _ = upstream.read_to_end(&mut reply);
+                reply
+            }
+
+            fn requests(&self) -> Vec<String> {
+                self.requests.lock().unwrap().clone()
+            }
+        }
+
+        /// A client with a real `make` job. Whatever it runs on a worker goes
+        /// through its own `ssh` and `rsync`, which write that down and fail as
+        /// they do for a host that cannot be reached. Two workers are there, so
+        /// the client asks for the second one after the first has failed.
+        struct Client {
+            root: PathBuf,
+        }
+
+        impl Client {
+            fn new(fixture: &Fixture) -> Self {
+                let root = fixture.root.path().to_owned();
+                for directory in ["client-bin", "projects/app"] {
+                    std::fs::create_dir_all(root.join(directory)).unwrap();
+                }
+                for program in ["ssh", "rsync"] {
+                    rch_common::testing::write_program(
+                        &root.join("client-bin").join(program),
+                        format!(
+                            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 255\n",
+                            root.join("contacts.log").display()
+                        ),
+                        0o700,
+                    );
+                }
+                std::fs::write(root.join("projects/app/Makefile"), "all:\n\ttrue\n").unwrap();
+                Self { root }
+            }
+
+            fn run(&self, args: &[&str], log: &str) -> OwnedChild {
+                let log = std::fs::File::create(self.root.join(log)).unwrap();
+                let cli = rchd_binary_path().with_file_name("rch");
+                let path = format!("{}:/usr/bin:/bin", self.root.join("client-bin").display());
+                let child = Fixture::command(&self.root, &self.root.join("rch.sock"), &cli)
+                    .env("PATH", path)
+                    .env("RCH_CANONICAL_PROJECT_ROOT", self.root.join("projects"))
+                    .env("RCH_ALIAS_PROJECT_ROOT", self.root.join("alias"))
+                    .current_dir(self.root.join("projects/app"))
+                    .args(["--json", "--no-self-healing"])
+                    .args(args)
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn()
+                    .unwrap();
+                OwnedChild(Some(child))
+            }
+
+            fn make(&self) -> OwnedChild {
+                self.run(&["exec", "--require-remote", "--", "make"], "client.log")
+            }
+
+            /// How often a worker was contacted, by the programs that did it.
+            fn contacts(&self) -> usize {
+                std::fs::read_to_string(self.root.join("contacts.log"))
+                    .unwrap_or_default()
+                    .matches("fixture@unavailable.invalid")
+                    .count()
+            }
+
+            fn journal(&self) -> DurableJobLease {
+                let journals: Vec<_> = std::fs::read_dir(self.root.join("state/job-leases"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+                    .collect();
+                assert_eq!(journals.len(), 1, "one command, one job: {journals:?}");
+                read_lease(&journals[0])
+            }
+
+            fn logs(&self) -> String {
+                ["client.log", "daemon.log"]
+                    .map(|log| std::fs::read_to_string(self.root.join(log)).unwrap_or_default())
+                    .join("\n---- daemon ----\n")
+            }
+        }
+
+        fn lose_the_client(cut: Cut, attempt: usize) {
+            let case = format!("{cut:?} at request {attempt}");
+            let (mut fixture, _) = fixture_with("rch.sock", &["worker-a", "worker-b"]);
+            let relay = Relay::start(&mut fixture, cut, attempt);
+            let client = Client::new(&fixture);
+            let reached = |what: &str| {
+                relay
+                    .reached
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| panic!("{case}: {what}\n{}", client.logs()));
+            };
+            let active = || admission_snapshot(&fixture.socket).active_build_ids;
+
+            let wrapper = client.make();
+            reached("the client never asked");
+            let claim = client.journal();
+            assert_eq!(claim.wrapper_pid, wrapper.id(), "{case}");
+            assert_eq!(claim.state, JobLifecycleState::Queued, "{case}: {claim:?}");
+            assert_eq!(claim.identity.remote_build_id, None, "{case}: {claim:?}");
+            assert_eq!(relay.requests().len(), attempt, "{case}");
+            assert_eq!(client.contacts(), attempt - 1, "{case}");
+            let admitted = matches!(cut, Cut::ReplyHeld | Cut::ReplyUnread);
+            assert_eq!(active().len(), usize::from(admitted), "{case}");
+
+            if cut == Cut::ReplyUnread {
+                wrapper.signal(Signal::SIGSTOP);
+                let stat = format!("/proc/{}/stat", wrapper.id());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !std::fs::read_to_string(&stat).unwrap().contains(") T ") {
+                    assert!(Instant::now() < deadline, "{case}: still running");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                relay.go_on.send(()).unwrap();
+                reached("the reply did not arrive");
+            }
+            wrapper.signal(Signal::SIGKILL);
+            // Reaped, so that its PID names no process any more.
+            assert_eq!(wrapper.finish().status.signal(), Some(9), "{case}");
+            if cut != Cut::ReplyUnread {
+                relay.go_on.send(()).unwrap();
+            }
+            if cut == Cut::SentLate {
+                reached("the daemon did not answer");
+            }
+            let died = Instant::now();
+            let builds = active();
+            let holds = usize::from(cut != Cut::NeverSent);
+            assert_eq!(builds.len(), holds, "{case}: {}", client.logs());
+
+            // Two people look after the lost job at the same time.
+            let job = claim.identity.local_wrapper_id.as_str();
+            let recover = ["jobs", "recover", job, "--timeout-secs", "1"];
+            let observers =
+                ["observer-1.log", "observer-2.log"].map(|log| client.run(&recover, log));
+            for (observer, log) in observers
+                .into_iter()
+                .zip(["observer-1.log", "observer-2.log"])
+            {
+                let code = observer.finish().status.code();
+                let said = std::fs::read_to_string(client.root.join(log)).unwrap();
+                assert_eq!(code, Some(1), "{case}: {said}");
+                assert!(
+                    said.contains("absent before daemon admission"),
+                    "{case}: {said}"
+                );
+            }
+
+            // The daemon looks every five seconds at builds that are at least
+            // thirty seconds old. The rest is for a busy machine. Without a
+            // proof that nothing was started it waits for fifteen minutes.
+            while !active().is_empty() {
+                assert!(
+                    died.elapsed() < Duration::from_secs(120),
+                    "{case}: the slots of a dead client are still held\n{}",
+                    client.logs()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            eprintln!("{case}: free after {:?}", died.elapsed());
+            for build in builds {
+                let request = format!("GET /builds/{build}?local_wrapper_id={job}");
+                let ended: Value =
+                    serde_json::from_str(&send_request(&fixture.socket, &request).unwrap())
+                        .unwrap();
+                assert_eq!(ended["status"], "completed", "{case}: {ended}");
+                assert_eq!(ended["record"]["exit_code"], 130, "{case}: {ended}");
+            }
+
+            // Nobody made a new job of it, and nothing was started for it.
+            assert_eq!(relay.requests().len(), attempt, "{case}");
+            assert_eq!(client.contacts(), attempt - 1, "{case}");
+            let left = client.journal();
+            assert_eq!(left.identity, claim.identity, "{case}: {left:?}");
+
+            // Both workers take the same project again, with all their slots.
+            let requests = relay.requests();
+            let project = requests[0].split_once("project=").unwrap().1;
+            let project = project.split('&').next().unwrap();
+            for _ in 0..2 {
+                let wrapper = JobIdentity::new_local().local_wrapper_id;
+                let next = selection(&fixture, project, &wrapper, std::process::id());
+                let worker = next.worker.as_ref();
+                assert_eq!(
+                    worker.map(|worker| worker.slots_available),
+                    Some(6),
+                    "{case}: {next:?}"
+                );
+            }
+
+            // Nor does the client's death count as a fault of the worker.
+            let status = send_request(&fixture.socket, "GET /status").unwrap();
+            assert!(status.contains("last_error"), "{case}: {status}");
+            assert!(!status.contains("build cancelled by"), "{case}: {status}");
+        }
+
+        /// bd-eh0nw.36: a client is killed at each point between the claim in
+        /// its journal and the reply, at its first request and at a retry. The
+        /// real client and daemon run here. No worker does: a client that is
+        /// lost this early must never have contacted one for this request.
+        #[test]
+        fn a_client_lost_while_it_asks_starts_nothing_and_its_slots_come_back() {
+            std::thread::scope(|scope| {
+                for cut in [
+                    Cut::NeverSent,
+                    Cut::SentLate,
+                    Cut::ReplyHeld,
+                    Cut::ReplyUnread,
+                ] {
+                    for attempt in [1, 2] {
+                        scope.spawn(move || lose_the_client(cut, attempt));
+                    }
+                }
+            });
+        }
+
+        /// The control for the test above: a client that nobody kills does ask
+        /// twice, and both contacts are written down.
+        #[test]
+        fn a_client_whose_workers_cannot_be_reached_asks_for_each_and_gives_it_back() {
+            let (mut fixture, _) = fixture_with("rch.sock", &["worker-a", "worker-b"]);
+            let relay = Relay::start(&mut fixture, Cut::NeverSent, 0);
+            let client = Client::new(&fixture);
+            let ended = client.make().finish();
+            assert_eq!(ended.status.code(), Some(103), "{}", client.logs());
+            assert_eq!(relay.requests().len(), 2, "{}", client.logs());
+            assert_eq!(client.contacts(), 2, "{}", client.logs());
+            let journal = client.journal();
+            assert!(journal.terminal_acknowledged, "{journal:?}");
+            assert_eq!(
+                admission_snapshot(&fixture.socket).active_build_ids,
+                Vec::<u64>::new()
+            );
         }
 
         /// Real daemon, CLI, admission, durable history and kernel process

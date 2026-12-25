@@ -1609,6 +1609,10 @@ pub(crate) struct RemoteBuildDiskUsage {
     pub(crate) incremental: Option<rch_common::BuildDiskObservation>,
     #[serde(default)]
     admitted_pool: Option<rch_common::BuildDiskPool>,
+    /// The most memory that one process of the build held. Absent from older
+    /// workers, macOS, and builds too short to be measured.
+    #[serde(default)]
+    pub(crate) largest_process_bytes: Option<u64>,
 }
 
 impl RemoteBuildDiskUsage {

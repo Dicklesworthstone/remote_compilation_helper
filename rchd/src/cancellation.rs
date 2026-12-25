@@ -207,6 +207,13 @@ fn remote_cancellation_required(record: &CancellationRecord) -> bool {
 /// client's durable acknowledgement, in which case no process-record path may
 /// have been reported; otherwise the journal must name this exact build and
 /// worker. Missing, mismatched, malformed, or source-owning evidence is not proof.
+///
+/// A request can also reach the daemon after its client has died, and then
+/// admission finds no process whose identity it could record. That is no proof
+/// of death by itself: a client in a PID namespace of its own looks the same.
+/// But such a client acknowledges its admission within moments, so a journal
+/// that has not done so by the time a silent build is examined belongs to a
+/// client that never got the reply.
 fn provably_unlaunched_before_source(
     build: &crate::history::ActiveBuildState,
     lease_dir: &std::path::Path,
@@ -235,16 +242,14 @@ fn provably_unlaunched_before_source(
     else {
         return false;
     };
-    let Some(identity) = build
-        .hook_process_identity
-        .as_deref()
-        .and_then(ProcessIdentity::from_record)
-    else {
+    let recorded = build.hook_process_identity.as_deref();
+    let identity = recorded.and_then(ProcessIdentity::from_record);
+    if recorded.is_some() && identity.is_none() {
         return false;
-    };
-    if wrapper_process_state(build.hook_pid, build.hook_process_identity.as_deref())
-        != WrapperProcessState::Exited
-    {
+    }
+    // Before the journal is read: a client that is gone no longer changes it.
+    // Without a recorded identity only a PID that names no process is exit.
+    if wrapper_process_state(build.hook_pid, recorded) != WrapperProcessState::Exited {
         return false;
     }
     let Ok(Some(bytes)) = read_client_lease_journal(lease_dir, wrapper) else {
@@ -259,7 +264,8 @@ fn provably_unlaunched_before_source(
     // the previous reservation and source ownership have been released.
     let admission_matches = match (lease.identity.remote_build_id, lease.worker_id.as_deref()) {
         (Some(build_id), Some(worker_id)) => {
-            build_id == build.id
+            identity.is_some()
+                && build_id == build.id
                 && worker_id == build.worker_id.as_str()
                 && lease.state == JobLifecycleState::Running
                 && lease.phase == "sync_up"
@@ -277,7 +283,9 @@ fn provably_unlaunched_before_source(
     lease.has_supported_schema()
         && lease.identity.local_wrapper_id == wrapper
         && lease.wrapper_pid == build.hook_pid
-        && lease.owner_identity().as_ref() == Some(&identity)
+        && lease
+            .owner_identity()
+            .is_some_and(|owner| identity.is_none_or(|identity| identity == owner))
         && admission_matches
         && !lease.terminal_acknowledged
         && lease.exit_code.is_none()
@@ -1505,11 +1513,14 @@ impl CancellationOrchestrator {
                     if let Some(endpoint) = state.worker_endpoint.as_ref()
                         && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
                     {
+                        // A client that died before it launched anything says
+                        // nothing about the worker.
                         if matches!(
                             record.reason,
                             CancelReason::Timeout | CancelReason::StuckDetector
-                        ) && let Some(_endpoint_guard) =
-                            worker.lock_current_endpoint(endpoint).await
+                        ) && !record.abandoned_unlaunched
+                            && let Some(_endpoint_guard) =
+                                worker.lock_current_endpoint(endpoint).await
                         {
                             worker
                                 .record_failure(Some(format!(
@@ -2945,6 +2956,34 @@ wait
             !eligible(&record_reported),
             "a journal without admission IDs cannot claim a reported process-record path"
         );
+        // The daemon saw the request only after the client's death.
+        let mut unseen = build.clone();
+        unseen.hook_process_identity = None;
+        assert!(
+            eligible(&unseen),
+            "a client that is gone and never acknowledged its admission launched nothing"
+        );
+        unseen.remote_pgid_file = record_reported.remote_pgid_file.clone();
+        assert!(
+            !eligible(&unseen),
+            "a heartbeat with a path came from a client that had the reply"
+        );
+        unseen.remote_pgid_file = None;
+        let mut no_birth = pending.clone();
+        no_birth.process_birth = None;
+        let mut another_pid = pending.clone();
+        another_pid.wrapper_pid += 1;
+        let mut reused_pid = pending.clone();
+        reused_pid.wrapper_pid = crate::history::observable_test_process_id();
+        for (why, hook_pid, journal) in [
+            ("no birth in the journal", build.hook_pid, no_birth),
+            ("the journal of another PID", build.hook_pid, another_pid),
+            ("a PID in use again", reused_pid.wrapper_pid, reused_pid),
+        ] {
+            unseen.hook_pid = hook_pid;
+            std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            assert!(!eligible(&unseen), "{why}");
+        }
         std::fs::write(&path, &bytes).unwrap();
         let mut record = test_record(CancellationState::Requested, 0, false);
         record.abandoned_unlaunched = eligible(&record_reported);

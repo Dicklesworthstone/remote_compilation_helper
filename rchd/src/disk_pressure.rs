@@ -1080,6 +1080,17 @@ impl DiskPressureMonitor {
         let next =
             evaluate_pressure_policy(&capabilities, telemetry.as_ref(), &self.policy.snapshot());
         worker.set_pressure_assessment(next.clone()).await;
+        if let Some(memory) = telemetry
+            .as_ref()
+            .map(|entry| &entry.telemetry.memory)
+            .filter(|memory| memory.total_gb.is_finite() && memory.total_gb > 0.0)
+        {
+            worker.set_memory(Some(crate::workers::WorkerMemory {
+                total_gib: memory.total_gb,
+                available_gib: Some(memory.available_gb)
+                    .filter(|free| next.telemetry_fresh && free.is_finite()),
+            }));
+        }
 
         if self.decision_log_due(&worker_id, &next, Instant::now()) {
             let disk_free_gb = next.disk_free_gb.unwrap_or(-1.0);
@@ -2719,12 +2730,18 @@ mod tests {
         worker
             .set_capabilities(test_capabilities(60.0, 200.0))
             .await;
+        assert_eq!(worker.memory(), None);
         telemetry.ingest_for_endpoint(sample.clone(), TelemetrySource::SshPoll, &before);
         monitor.evaluate_worker(worker.clone()).await;
         assert_eq!(
             worker.pressure_assessment().await.state,
             PressureState::Healthy
         );
+        let measured = Some(crate::workers::WorkerMemory {
+            total_gib: 64.0,
+            available_gib: Some(32.0),
+        });
+        assert_eq!(worker.memory(), measured);
 
         let mut replacement = config;
         replacement.host = "replacement.host".to_string();
@@ -2740,6 +2757,7 @@ mod tests {
             worker.pressure_assessment().await.state,
             PressureState::TelemetryGap
         );
+        assert_eq!(worker.memory(), None, "that was another machine's RAM");
 
         let current = worker.endpoint_snapshot().await;
         telemetry.ingest_for_endpoint(sample, TelemetrySource::SshPoll, &current);
@@ -2748,6 +2766,7 @@ mod tests {
             worker.pressure_assessment().await.state,
             PressureState::Healthy
         );
+        assert_eq!(worker.memory(), measured);
     }
 
     /// bd-lnbuz: the same large worker must be usable by an unconfigured

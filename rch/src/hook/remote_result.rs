@@ -58,6 +58,8 @@ pub(super) struct RemoteExecutionResult {
     /// What it grew by, if there is no observation to say so.
     pub(super) disk_raised_growth_bytes: Option<u64>,
     pub(super) disk_observation: Option<rch_common::BuildDiskObservation>,
+    /// The most memory that one of its processes held.
+    pub(super) largest_process_bytes: Option<u64>,
     /// Opt-in Cargo stdout, released only after daemon acknowledgment. A
     /// delivery failure supplies no caller-local success records.
     pub(super) cargo_stdout: Option<Vec<u8>>,
