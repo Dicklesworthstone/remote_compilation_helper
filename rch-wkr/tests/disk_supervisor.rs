@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::os::fd::AsFd as _;
@@ -1346,6 +1348,44 @@ fn execution_deadline_keeps_an_incomplete_usage_receipt() {
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.lines().any(|line| line == "RCH_NATIVE_TEST"), "{text}");
     assert_eq!(receipt(&path, USAGE)["complete"], false);
+}
+
+/// bd-qs0yy: the kernel can hold up whoever creates a thread. The supervisor
+/// did that for every sample and walk, and 3 s of silence end a build. So all
+/// threads that watch a build must be there before it starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_build_is_watched_by_the_threads_it_started_with() {
+    // In memory, because a walk that a disk holds up gets more threads.
+    let fixture = Fixture::within(Path::new("/dev/shm"));
+    let (path, child) = fixture.shell(
+        8 * MIB,
+        0,
+        "echo $PPID > supervisor; while [ ! -e finish ]; do sleep 0.05; done",
+    );
+    let supervisor = fixture.target.join("supervisor");
+    child.ready(&supervisor);
+    let supervisor = fs::read_to_string(supervisor).unwrap();
+    let tasks = PathBuf::from(format!("/proc/{}/task", supervisor.trim()));
+    let threads = || -> BTreeSet<_> {
+        let tasks = fs::read_dir(&tasks).unwrap();
+        tasks.map(|task| task.unwrap().file_name()).collect()
+    };
+    let first = threads();
+    // Without a pause, because a sample takes less than a millisecond, and for
+    // longer than the time between two walks.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let now = threads();
+        assert!(
+            now.is_subset(&first),
+            "new threads: {first:?}, then {now:?}"
+        );
+    }
+    fs::write(fixture.target.join("finish"), b"").unwrap();
+    let output = child.finish();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(receipt(&path, USAGE)["complete"], true);
 }
 
 /// Command lines of the processes in `group` that have `path` open.
