@@ -1399,6 +1399,74 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
     Ok(result)
 }
 
+/// The most memory that one process of a build held. The daemon keeps it, and
+/// avoids machines with less RAM for the command (bd-4uo9p). The sum over all
+/// processes would mislead it: a build uses fewer compilers at once where it
+/// gets fewer cores, but its largest crate needs the same everywhere.
+///
+/// It is measured on a thread of its own, which ends with the process: a
+/// machine that runs out of memory may delay it, never the supervisor.
+#[derive(Clone, Default)]
+pub(super) struct LargestProcess(std::sync::Arc<AtomicU64>);
+
+impl LargestProcess {
+    /// Only Linux says how much of a process is swapped out.
+    pub(super) fn watch(group: u32) -> Self {
+        let peak = Self::default();
+        #[cfg(target_os = "linux")]
+        {
+            const INTERVAL: Duration = Duration::from_secs(2);
+            const MAX_INTERVAL: Duration = Duration::from_secs(60);
+            let seen = peak.clone();
+            // Without this thread the build runs as it did before.
+            let _ = std::thread::Builder::new()
+                .name("rch-build-memory".into())
+                .spawn(move || {
+                    let mut rest = INTERVAL;
+                    loop {
+                        std::thread::sleep(rest);
+                        let began = Instant::now();
+                        if let Ok(processes) = process_snapshot(&mut || Ok(())) {
+                            let members = processes.values().filter(|one| one.group == group);
+                            for process in members {
+                                let status = format!("/proc/{}/status", process.pid);
+                                if let Ok(status) = std::fs::read_to_string(status)
+                                    && let Some(bytes) = private_memory(&status)
+                                {
+                                    seen.0.fetch_max(bytes, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        rest = (began.elapsed())
+                            .saturating_mul(super::unix::WALK_REST_FACTOR)
+                            .clamp(INTERVAL, MAX_INTERVAL);
+                    }
+                });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = group;
+        peak
+    }
+
+    /// `None` if the build ended before the first measurement.
+    pub(super) fn bytes(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|bytes| *bytes > 0)
+    }
+}
+
+/// The bytes of a `/proc/<pid>/status` that belong to the process itself, in
+/// RAM or swapped out. Pages of files do not count, because the kernel drops
+/// them when it needs room.
+#[cfg(target_os = "linux")]
+fn private_memory(status: &str) -> Option<u64> {
+    let kib = |name: &str| {
+        let value = status.lines().find_map(|line| line.strip_prefix(name))?;
+        value.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let held = kib("RssAnon:")?.saturating_add(kib("VmSwap:").unwrap_or(0));
+    Some(held.saturating_mul(1024))
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Result<Snapshot> {
     use std::process::{Command, Stdio};
@@ -3748,6 +3816,23 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_memory_that_the_kernel_cannot_drop_counts_for_a_process() {
+        // The `rustc` of bd-4uo9p on hetzner2.
+        let status = "Name:\trustc\nPid:\t457\nVmHWM:\t18838948 kB\n\
+                      VmRSS:\t18755148 kB\nRssAnon:\t18609832 kB\nRssFile:\t  145316 kB\n\
+                      RssShmem:\t       0 kB\nVmSwap:\t 5801444 kB\n";
+        assert_eq!(
+            private_memory(status),
+            Some((18_609_832 + 5_801_444) * 1024)
+        );
+        let no_swap = status.split("VmSwap:").next().unwrap();
+        assert_eq!(private_memory(no_swap), Some(18_609_832 * 1024));
+        // A kernel thread, or a process that has just ended, has no memory.
+        assert_eq!(private_memory("Name:\tkworker\nPid:\t9\n"), None);
     }
 
     #[cfg(target_os = "linux")]

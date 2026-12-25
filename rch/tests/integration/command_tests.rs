@@ -601,6 +601,9 @@ fn clean_overlay_of_a_commit_without_a_toolchain_file_asks_for_the_callers_toolc
         let toolchain: rch_common::ToolchainInfo =
             serde_json::from_str(&urlencoding::decode(sent).unwrap()).unwrap();
         assert_eq!(toolchain.rustup_toolchain(), "1.85.0", "{request}");
+        // bd-fg9nb: a clean overlay always refuses a warm disk budget, so its
+        // request must not invite one.
+        assert!(!request.contains("&disk_observation_version="), "{request}");
     }
 
     let (output, selections) = run("no active toolchain\n");

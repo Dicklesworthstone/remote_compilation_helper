@@ -1465,6 +1465,10 @@ pub struct ReleaseRequest {
     /// total-output or filesystem-delta sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_observation: Option<BuildDiskObservation>,
+    /// The most memory that one process of the build held, in RAM or swapped
+    /// out. `None` if the worker did not measure it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest_process_bytes: Option<u64>,
     /// Optional per-phase timing breakdown for the build pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<CommandTimingBreakdown>,

@@ -560,6 +560,7 @@ impl RequestedWorkerFacts {
                 } else if worker.reason_codes.iter().any(|code| {
                     code.starts_with("topology.")
                         || code.starts_with("preflight.")
+                        || code.starts_with("memory.")
                         || code.starts_with("convergence.")
                         || code.starts_with("reliability.")
                 }) {
@@ -610,6 +611,7 @@ impl RequestedWorkerFacts {
                             | "worker.half_open_no_probe_budget"
                             | "pressure.critical"
                             | "pressure.disk_floor"
+                            | "memory.insufficient"
                             | "preflight.high_load"
                             | "preflight.low_disk"
                             | "toolchain.preflight_failed"

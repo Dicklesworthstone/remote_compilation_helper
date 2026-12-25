@@ -404,6 +404,8 @@ elsewhere. Every dispatcher learns the new number with its next capability
 report; `rch workers capabilities --refresh` asks at once. Running builds go on.
 
 - The limit counts slots, not memory: one large `rustc` can still use several GB.
+  [Builds That Need Much Memory](#builds-that-need-much-memory) says what RCH does
+  about that.
 - Without the file the worker lends one slot for each CPU. A file with a mistake
   counts as no file, and the capability report then has a warning about it in
   `probe_warnings`.
@@ -414,6 +416,31 @@ report; `rch workers capabilities --refresh` asks at once. Running builds go on.
 - It needs an `rch-wkr` newer than 2.1.50 on the worker. Dispatchers choose
   workers by the reported number since 2.1.49; older ones learn it only from the
   refusal. Windows workers do not read the file.
+
+### Builds That Need Much Memory
+
+When a worker's memory runs out, the kernel kills a large process, often a
+compiler. Cargo then reports `signal: 9, SIGKILL`. To avoid that:
+
+- Each Linux worker measures how much memory the largest process of a build
+  holds, swap included. The daemon keeps the highest figure for 30 days, one for
+  all commands of a kind with the same `-p` packages, or for the command itself
+  if it names none.
+- Such a build goes to a worker whose RAM is larger than that and which has that
+  much free. If only a busy worker does, a build that can wait does so.
+  `rch queue` then names `memory.insufficient` for the others.
+- Free memory stops counting after two minutes, and the RAM after 30 minutes or
+  four fifths of the time that the build may wait.
+- If no worker in service qualifies that the command may use, the build runs
+  anyway. A worker with enough RAM, but too little of it free, comes first.
+- A `cargo build`, `check` or `clippy` whose compiler was killed is tried again.
+  Of the workers with enough memory free, the one with the most RAM comes first.
+  One with less RAM than that process held is never used for it.
+
+This works with measurements and telemetry only. The first build of a new command
+is placed without it. So is one that starts while another build on the worker has
+not reached its peak yet. Both sides need a version newer than 2.1.51.
+`rch footprints forget` drops the figure with the others of the command.
 
 ### Network Optimization
 

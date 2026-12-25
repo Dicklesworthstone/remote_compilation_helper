@@ -687,9 +687,16 @@ pub(crate) struct WaitRules {
     /// full-size one is only busy (bd-5d3er). A free full-size worker still
     /// comes first, and a pin still allows no smaller one.
     pub(crate) accepts_fewer_slots: bool,
+    /// It has waited so long that it takes a free worker with less RAM than
+    /// the command is known to need, although a larger one is only busy
+    /// (bd-4uo9p). It may find the crate that needs it compiled already.
+    pub(crate) accepts_less_ram: bool,
     /// The excluded workers whose lanes builds of this project fill, whichever
     /// daemon started them.
     pub(crate) full_lanes: HashSet<String>,
+    /// The excluded workers that would take the request, but stand held for an
+    /// older one. They serve this one later.
+    pub(crate) held_for_others: HashSet<String>,
 }
 
 /// Context for strategy-based worker selection.
@@ -733,6 +740,9 @@ pub struct WorkerSelector {
     /// only for resources. Never shared between selection requests: a queue
     /// hold must not rely on a diagnostic that stopped at an earlier gate.
     queue_candidates: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Workers that this round passes over because they lack the memory that
+    /// the command is known to need, each with the reason. Never shared either.
+    short_of_memory: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Which worker probes this round waited for. Never shared either.
     waits: Arc<SelectionWaits>,
 }
@@ -789,6 +799,7 @@ impl WorkerSelector {
             preview: false,
             wait: WaitRules::default(),
             queue_candidates: Arc::default(),
+            short_of_memory: Arc::default(),
             waits: Arc::default(),
         }
     }
@@ -811,6 +822,7 @@ impl WorkerSelector {
             preview: false,
             wait: WaitRules::default(),
             queue_candidates: Arc::default(),
+            short_of_memory: Arc::default(),
             waits: Arc::default(),
         }
     }
@@ -1248,6 +1260,7 @@ impl WorkerSelector {
             let mut round = selector.clone();
             round.wait = wait;
             round.queue_candidates = Arc::default();
+            round.short_of_memory = Arc::default();
             round.waits = Arc::default();
             round.convergence_scope = convergence_scope.cloned();
             round.admission_gate = selector
@@ -1355,6 +1368,7 @@ impl WorkerSelector {
         let mut round = self.clone();
         round.preview = true;
         round.queue_candidates = Arc::default();
+        round.short_of_memory = Arc::default();
         round.waits = Arc::default();
         round.convergence_scope = convergence_scope.cloned();
         round.admission_gate = self
@@ -1926,7 +1940,7 @@ impl WorkerSelector {
         }
 
         let fallback_id = self.get_fallback_worker(&request.project).await?;
-        if excluded_worker_ids.contains(&fallback_id) {
+        if excluded_worker_ids.contains(&fallback_id) || self.passed_over(&fallback_id).is_some() {
             return None;
         }
 
@@ -2532,6 +2546,9 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     pressure.critical_reason(),
                 )
+            } else if let Some(reason) = self.passed_over(worker_id.as_str()) {
+                push_reason_code(&mut reason_codes, "memory.insufficient");
+                (WorkerSelectionDiagnosticDecision::Deny, reason)
             // Without a pin a build may run on a smaller worker, so selection
             // can wait for reserved disk there too. A queue hold on that
             // worker needs the disk named, not the size. If the worker also
@@ -2817,7 +2834,103 @@ impl WorkerSelector {
     }
 
     /// Get eligible workers filtered by health, circuits, slots, and runtime.
+    ///
+    /// Workers without the memory that the command is known to need are left
+    /// out as long as another worker can take the build, now or, if the build
+    /// waits, later. If there is none, one that only has too little free is
+    /// worth a try, and then one with too little RAM (bd-4uo9p).
     async fn get_eligible_workers(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+        excluded_worker_ids: &HashSet<String>,
+    ) -> Result<Vec<(Arc<WorkerState>, CircuitState)>, SelectionReason> {
+        let (too_small, too_full) = self.workers_short_of_memory(pool, request).await;
+        let mut either = too_small.clone();
+        either.extend(too_full.clone());
+        let rounds = [Some(either), (!too_full.is_empty()).then_some(too_small)];
+        for short in rounds.into_iter().flatten().filter(|one| !one.is_empty()) {
+            let held = &self.wait.held_for_others;
+            let waits_for_holder = held.iter().any(|id| !short.contains_key(id));
+            self.pass_over(short);
+            let verdict = self
+                .get_eligible_or_awaited_workers(pool, request, excluded_worker_ids)
+                .await;
+            let can_wait = self.wait.queued || self.wait.patient;
+            let settled = match &verdict {
+                Ok(workers) if !workers.is_empty() => true,
+                Ok(_) | Err(SelectionReason::AllWorkersBusy) => can_wait,
+                Err(_) => can_wait && waits_for_holder,
+            };
+            if settled {
+                return verdict;
+            }
+        }
+        self.pass_over(HashMap::new());
+        self.get_eligible_or_awaited_workers(pool, request, excluded_worker_ids)
+            .await
+    }
+
+    fn pass_over(&self, workers: HashMap<String, String>) {
+        *self
+            .short_of_memory
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = workers;
+    }
+
+    /// Why this round passes over a worker that is short of memory.
+    fn passed_over(&self, worker_id: &str) -> Option<String> {
+        self.short_of_memory
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(worker_id)
+            .cloned()
+    }
+
+    /// The workers on which the largest process of this command, as far as it
+    /// is known, would not fit: the kernel would kill it there, or a compiler
+    /// of another build. First those with too little RAM, then those that only
+    /// have too little free now. That changes with the other builds, and may
+    /// never be enough, so it stops counting sooner in a long wait.
+    async fn workers_short_of_memory(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let (mut too_small, mut too_full) = (HashMap::new(), HashMap::new());
+        let need = self
+            .build_history
+            .as_ref()
+            .zip(request.command.as_deref())
+            .and_then(|(history, command)| history.largest_process_gib(&request.project, command));
+        let Some(need) = need.filter(|_| !self.wait.accepts_less_ram) else {
+            return (too_small, too_full);
+        };
+        for worker in pool.all_workers().await {
+            let Some(memory) = worker.memory() else {
+                continue;
+            };
+            let (short, has) = if memory.total_gib <= need {
+                let has = format!("the worker has {:.1} GiB of RAM", memory.total_gib);
+                (&mut too_small, has)
+            } else if let Some(free) = memory
+                .available_gib
+                .filter(|free| *free < need && !self.wait.accepts_fewer_slots)
+            {
+                let has = format!("the worker has {free:.1} GiB of RAM free");
+                (&mut too_full, has)
+            } else {
+                continue;
+            };
+            short.insert(
+                worker.config.read().await.id.as_str().to_owned(),
+                format!("one process of such a command needed {need:.1} GiB before, {has}"),
+            );
+        }
+        (too_small, too_full)
+    }
+
+    async fn get_eligible_or_awaited_workers(
         &self,
         pool: &WorkerPool,
         request: &SelectionRequest,
@@ -2891,6 +3004,7 @@ impl WorkerSelector {
         // The build ahead frees disk when it ends, and that needs a new probe.
         round.wait.queued = true;
         // This check is part of the selection that asks.
+        round.short_of_memory = Arc::clone(&self.short_of_memory);
         round.waits = Arc::clone(&self.waits);
         round
             .get_eligible_workers_with_refresh(pool, request, &lasting, false)
@@ -2911,6 +3025,16 @@ impl WorkerSelector {
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> bool {
+        // A worker that this round passes over is in service. One that is not
+        // may never come back, so it is no reason to wait instead.
+        if !self
+            .short_of_memory
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+        {
+            return false;
+        }
         let required_os = required_os_for_request(request);
         let requirements = ExecutionRequirements::new(request);
         for worker in pool.all_workers().await {
@@ -3187,6 +3311,7 @@ impl WorkerSelector {
             .collect();
         let has_preferred = !preferred_set.is_empty();
         let mut matched_preferred_worker = false;
+        let mut passed_over = false;
 
         let mut eligible: Vec<(Arc<WorkerState>, CircuitState)> = Vec::new();
         let mut preferred: Vec<(Arc<WorkerState>, CircuitState)> = Vec::new();
@@ -3247,6 +3372,12 @@ impl WorkerSelector {
                 continue;
             }
             matched_preferred_worker = true;
+            // Before any count: it must not look like a worker to wait for.
+            if let Some(reason) = self.passed_over(worker_id.as_str()) {
+                debug!("Worker {worker_id} excluded: {reason}");
+                passed_over = true;
+                continue;
+            }
 
             let Ok(topology) = topology else {
                 filtered_by_hard_preflight += 1;
@@ -4351,7 +4482,9 @@ impl WorkerSelector {
             );
         }
 
-        if has_preferred && eligible_without_health.is_empty() {
+        // Nothing here is worth a wait. An empty list would read as busy, and
+        // the workers passed over for their memory would never get their turn.
+        if (has_preferred || passed_over) && eligible_without_health.is_empty() {
             return Err(SelectionReason::NoMatchingWorkers);
         }
 
@@ -12940,6 +13073,194 @@ printf 'cargo 1.99.0\n'
         full_size.release_slots(1).await;
         let (id, ..) = select(&request, true).await;
         assert_eq!(id.as_deref(), Some("full-size"));
+    }
+
+    /// bd-4uo9p: the kernel of six workers killed 43 compilers in 42 hours.
+    /// Each time the build went to a worker without room for the memory that
+    /// the same command had already needed elsewhere.
+    #[tokio::test]
+    async fn a_build_avoids_workers_without_the_memory_it_needs() {
+        let free = |available_gib| Some((30.6, Some(available_gib)));
+        let old = Some((30.6, None));
+        // The last field is the worker that gets the build. None waits.
+        for (case, need_gib, small_memory, large_is, pin, waits, expected) in [
+            (
+                "nothing known",
+                0,
+                free(25.0),
+                "free",
+                "",
+                "",
+                Some("small"),
+            ),
+            ("fits", 24, free(25.0), "free", "", "", Some("small")),
+            ("never fits", 32, free(25.0), "free", "", "", Some("large")),
+            ("not now", 24, free(20.0), "free", "", "", Some("large")),
+            ("RAM unknown", 32, None, "free", "", "", Some("small")),
+            ("old telemetry", 24, old, "free", "", "", Some("small")),
+            ("old, never fits", 32, old, "free", "", "", Some("large")),
+            // The larger worker is worth a wait, for a build that can wait.
+            ("in the queue", 32, free(25.0), "busy", "", "queued", None),
+            ("may wait", 24, free(20.0), "busy", "", "patient", None),
+            ("cannot wait", 32, free(25.0), "busy", "", "", Some("small")),
+            // Enough may never be free, but a worker's RAM does not grow.
+            ("long", 24, free(20.0), "busy", "", "long", Some("small")),
+            ("long, never fits", 32, free(25.0), "busy", "", "long", None),
+            ("last", 32, free(25.0), "busy", "", "last", Some("small")),
+            // One with enough RAM is the better try, even if others use it.
+            ("full", 32, free(25.0), "full", "", "", Some("large")),
+            ("full", 32, free(25.0), "full", "", "queued", Some("large")),
+            // An older build holds it. That is worth a wait as well, unless
+            // the held worker is no better than this one.
+            ("held", 32, free(25.0), "held", "", "queued", None),
+            ("held", 32, free(25.0), "held", "", "", Some("small")),
+            (
+                "small one held",
+                32,
+                free(25.0),
+                "short, held",
+                "",
+                "queued",
+                Some("small"),
+            ),
+            // It may never come back, although it answered a minute ago.
+            ("broken", 32, free(25.0), "broken", "", "job", Some("small")),
+            // No other worker can take it, so this one is worth a try.
+            (
+                "drained",
+                32,
+                free(25.0),
+                "drained",
+                "",
+                "queued",
+                Some("small"),
+            ),
+            (
+                "broken",
+                32,
+                free(25.0),
+                "broken",
+                "",
+                "queued",
+                Some("small"),
+            ),
+            (
+                "both short",
+                32,
+                free(25.0),
+                "short",
+                "",
+                "queued",
+                Some("small"),
+            ),
+            (
+                "pinned",
+                32,
+                free(25.0),
+                "free",
+                "small",
+                "queued",
+                Some("small"),
+            ),
+            (
+                "pinned",
+                32,
+                free(25.0),
+                "free",
+                "small",
+                "patient",
+                Some("small"),
+            ),
+        ] {
+            let case = format!("{case}, {waits}");
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            // The fixture's project last built on "active-project".
+            let id_of = |name| match name {
+                "small" => "active-project",
+                _ => "free-small",
+            };
+            let excluded: HashSet<String> = (large_is.contains("held"))
+                .then(|| id_of("large").to_string())
+                .into_iter()
+                .collect();
+            let wait = WaitRules {
+                queued: matches!(waits, "queued" | "long" | "last" | "job"),
+                patient: matches!(waits, "patient" | "job"),
+                accepts_fewer_slots: matches!(waits, "long" | "last"),
+                accepts_less_ram: waits == "last",
+                held_for_others: excluded.clone(),
+                ..WaitRules::default()
+            };
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            request.estimated_cores = 1;
+            if !pin.is_empty() {
+                request.preferred_workers = vec![WorkerId::new(id_of(pin))];
+            }
+            let seen = crate::history::BuildHistory::new(1).start_active_build(
+                request.project.clone(),
+                "elsewhere".into(),
+                request.command.clone().unwrap(),
+                1,
+                1,
+                rch_common::BuildLocation::Remote,
+            );
+            history.learn_largest_process(&seen, need_gib * rch_common::BuildDiskBudget::GIB);
+
+            let ram = |(total_gib, available_gib)| crate::workers::WorkerMemory {
+                total_gib,
+                available_gib,
+            };
+            let small = pool.get(&WorkerId::new(id_of("small"))).await.unwrap();
+            small.set_speed_score(100.0);
+            small.set_memory(small_memory.map(ram));
+            let large = pool.get(&WorkerId::new(id_of("large"))).await.unwrap();
+            large.set_speed_score(10.0);
+            large.set_memory(Some(ram((58.9, Some(50.0)))));
+            match large_is {
+                "busy" => assert!(large.reserve_slots(3).await),
+                "drained" => large.set_status(WorkerStatus::Drained).await,
+                "broken" => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    large.record_probe_time(now - 60_000, true);
+                    large.open_circuit().await;
+                }
+                "short" | "short, held" => large.set_memory(small_memory.map(ram)),
+                "full" => large.set_memory(Some(ram((58.9, Some(28.0))))),
+                _ => {}
+            }
+
+            let (result, held) = selector
+                .select_with_queue_candidates_and_convergence(
+                    &pool, &request, &excluded, wait, None,
+                )
+                .await;
+            let chosen = match &result.worker {
+                Some(worker) => Some(worker.config.read().await.id.to_string()),
+                None => None,
+            };
+            assert_eq!(chosen.as_deref(), expected.map(id_of), "{case}");
+            if expected.is_none() {
+                if excluded.is_empty() {
+                    assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{case}");
+                    // Only the worker that it waits for may be kept free for it.
+                    assert_eq!(held, HashSet::from([id_of("large").to_string()]), "{case}");
+                }
+                let diagnostics = result.diagnostics.unwrap();
+                let told = diagnostics
+                    .workers
+                    .iter()
+                    .find(|worker| worker.worker_id.as_str() == id_of("small"))
+                    .unwrap();
+                assert_eq!(told.reason_codes, ["memory.insufficient"], "{case}");
+                assert!(
+                    told.final_reason
+                        .contains(&format!("needed {need_gib}.0 GiB before")),
+                    "{case}: {}",
+                    told.final_reason
+                );
+            }
+        }
     }
 
     #[tokio::test]

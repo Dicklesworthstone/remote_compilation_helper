@@ -1282,6 +1282,9 @@ pub(crate) struct ReleaseFaults<'a> {
     /// and not the protected floor or lost monitoring.
     pub(crate) disk_growth_stopped: bool,
     pub(crate) disk_observation: Option<rch_common::BuildDiskObservation>,
+    /// The most memory that one process of the build held. The command needs at
+    /// least that much, whatever became of this build.
+    pub(crate) largest_process_bytes: Option<u64>,
 }
 
 /// [`release_worker`] for a completed remote run, also telling the daemon
@@ -1377,6 +1380,9 @@ pub(crate) async fn release_worker_with_fault(
     }
     if let Some(growth) = faults.disk_raised_growth_bytes {
         request.push_str(&format!("&disk_raised_growth_bytes={growth}"));
+    }
+    if let Some(bytes) = faults.largest_process_bytes {
+        request.push_str(&format!("&largest_process_bytes={bytes}"));
     }
     if let Some(observation) = faults.disk_observation {
         anyhow::ensure!(
@@ -2830,6 +2836,7 @@ mod bounded_ipc_tests {
                     disk_raised_growth_bytes: worker_fault.then_some(7),
                     disk_growth_stopped: false,
                     disk_observation: None,
+                    largest_process_bytes: worker_fault.then_some(8),
                 },
             );
             let (result, request) = timeout(Duration::from_secs(2), async {
@@ -2853,6 +2860,11 @@ mod bounded_ipc_tests {
             );
             assert_eq!(
                 request.contains("&disk_raised_growth_bytes=7"),
+                worker_fault,
+                "{request}"
+            );
+            assert_eq!(
+                request.contains("&largest_process_bytes=8"),
                 worker_fault,
                 "{request}"
             );

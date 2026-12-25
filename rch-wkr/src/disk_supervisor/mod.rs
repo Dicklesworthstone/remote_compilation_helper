@@ -1654,6 +1654,7 @@ mod unix {
             let written = written.and_then(|written| Some((written, written_publisher(timing)?)));
             if !invocation.source_upload {
                 accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
+                accounting.largest_process = ledger::LargestProcess::watch(owner.group);
             }
             let mut command = Command::new(&invocation.command[0]);
             command

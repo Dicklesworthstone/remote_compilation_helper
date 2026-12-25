@@ -935,6 +935,7 @@ fn remote_release_faults<'a>(
             disk_raised_growth_bytes: result.disk_raised_growth_bytes,
             disk_growth_stopped: false,
             disk_observation: result.disk_observation,
+            largest_process_bytes: result.largest_process_bytes,
         },
         Err(error) if !requires_recovery_before_release(error) => {
             let live_checkout_refused = crate::transfer::sync_refused_by_live_checkout(error);
@@ -994,6 +995,7 @@ fn remote_release_faults<'a>(
                     disk_raised_growth_bytes: None,
                     disk_growth_stopped: false,
                     disk_observation: None,
+                    largest_process_bytes: None,
                 },
                 None => daemon_ipc::ReleaseFaults {
                     live_checkout_refused,
@@ -2295,6 +2297,9 @@ struct RetryableRemoteFault {
     /// Present when the worker refused the source before any grant, was too slow
     /// to prepare for it, had no CPU slots left, or lost the source upload.
     placement_refusal: Option<PlacementRefusal>,
+    /// The most memory that one process held in a build that was killed. It
+    /// needs at least that much the next time.
+    killed_with_memory: Option<u64>,
 }
 
 impl RetryableRemoteFault {
@@ -2309,6 +2314,7 @@ impl RetryableRemoteFault {
             on_exhaust,
             disk_refusal: None,
             placement_refusal: None,
+            killed_with_memory: None,
         }
     }
 
@@ -2689,6 +2695,29 @@ async fn try_retry_on_bigger_worker(
     // The best candidate may be full right now. Walk down the ranked order
     // rather than ending retries while eligible workers sit idle.
     let mut passed_over = tried_workers.to_vec();
+    // A killed process would exceed the RAM of these workers again.
+    let mut too_small = Vec::new();
+    if let Some(needed) = fault.killed_with_memory {
+        too_small.extend(
+            snapshots
+                .iter()
+                .filter(|worker| {
+                    worker.too_small_for(needed)
+                        && !tried_workers.contains(&worker.id)
+                        && (worker_pin.is_empty() || worker_pin.contains(&worker.id))
+                })
+                .map(|worker| worker.id.clone()),
+        );
+        if !too_small.is_empty() {
+            let workers: Vec<_> = too_small.iter().map(WorkerId::as_str).collect();
+            reporter.summary(&format!(
+                "[RCH] retry: a process of the killed build held {:.1} GiB, more than the RAM of {}",
+                needed as f64 / rch_common::BuildDiskBudget::GIB as f64,
+                workers.join(", ")
+            ));
+            passed_over.extend(too_small.iter().cloned());
+        }
+    }
     let mut busy_workers = Vec::new();
     let mut busy_cores = 0;
     while let Some(candidate) =
@@ -2790,8 +2819,10 @@ async fn try_retry_on_bigger_worker(
         // keeps out those it must not use.
         if !queue_for.is_empty() {
             for id in snapshots.iter().map(|worker| &worker.id) {
-                let allowed = worker_pin.is_empty() || worker_pin.contains(id);
-                if allowed && !tried_workers.contains(id) && !queue_for.contains(id) {
+                let allowed = (worker_pin.is_empty() || worker_pin.contains(id))
+                    && !tried_workers.contains(id)
+                    && !too_small.contains(id);
+                if allowed && !queue_for.contains(id) {
                     queue_for.push(id.clone());
                 }
             }
@@ -8070,23 +8101,26 @@ pub async fn run_exec(
                         result.exit_code,
                         worker.id
                     );
-                    RetryableRemoteFault::new(
-                        format!(
-                            "killed by {} (exit {})",
-                            signal_name(signal),
-                            result.exit_code
-                        ),
-                        worker.id.clone(),
-                        RemoteFaultExhaustAction::ExitWithCode {
-                            code: result.exit_code,
-                            error_code: None,
-                            summary: format!(
-                                "[RCH] remote {} killed ({}) — cause unconfirmed; inspect worker OOM and SSH/session logs",
-                                worker.id,
-                                signal_name(signal)
+                    RetryableRemoteFault {
+                        killed_with_memory: result.largest_process_bytes.filter(|_| signal == 9),
+                        ..RetryableRemoteFault::new(
+                            format!(
+                                "killed by {} (exit {})",
+                                signal_name(signal),
+                                result.exit_code
                             ),
-                        },
-                    )
+                            worker.id.clone(),
+                            RemoteFaultExhaustAction::ExitWithCode {
+                                code: result.exit_code,
+                                error_code: None,
+                                summary: format!(
+                                    "[RCH] remote {} killed ({}) — cause unconfirmed; inspect worker OOM and SSH/session logs",
+                                    worker.id,
+                                    signal_name(signal)
+                                ),
+                            },
+                        )
+                    }
                 } else {
                     // Genuine build/test failure retains its observed status;
                     // finish the existing ack attempt before exposing state.

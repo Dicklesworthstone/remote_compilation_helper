@@ -414,6 +414,9 @@ pub struct WorkerStatusInfo {
     pub pressure_disk_io_util_pct: Option<f64>,
     /// Last memory pressure sample, if available.
     pub pressure_memory_pressure: Option<f64>,
+    /// RAM of the machine, if the worker has sent telemetry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_total_gib: Option<f64>,
     /// Age of latest telemetry sample in seconds, if available.
     pub pressure_telemetry_age_secs: Option<u64>,
     /// Whether the latest telemetry sample is fresh enough for high-confidence policy decisions.
@@ -2142,6 +2145,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut disk_raised_growth_bytes = None;
         let mut disk_growth_stopped = None;
         let mut disk_observation = None;
+        let mut largest_process_bytes = None;
         let mut local_wrapper_id = None;
         let mut worker_fault = false;
         let mut worker_disk_full = false;
@@ -2227,6 +2231,17 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                         _ => return Err(anyhow!("Invalid disk growth stop flag")),
                     });
                 }
+                "largest_process_bytes" => {
+                    anyhow::ensure!(
+                        largest_process_bytes.is_none(),
+                        "Duplicate process memory measurement"
+                    );
+                    largest_process_bytes = Some(
+                        value
+                            .parse::<u64>()
+                            .context("Invalid process memory measurement")?,
+                    );
+                }
                 "disk_observation" => {
                     anyhow::ensure!(disk_observation.is_none(), "Duplicate disk observation");
                     disk_observation = Some(
@@ -2297,6 +2312,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             disk_raised_growth_bytes,
             disk_growth_stopped,
             disk_observation,
+            largest_process_bytes,
             local_wrapper_id,
             timing: None,
             worker_fault,
@@ -3928,12 +3944,15 @@ async fn handle_select_worker_request_inner(
                 // Start anew for every retry and waiter promotion. Only the
                 // round that actually wins the reservation travels with it.
                 let selection_start = Instant::now();
+                let wait = waiter.and_then(|claim| ctx.history.queue_wait(claim));
                 let rules = crate::selection::WaitRules {
                     queued: waiter.is_some(),
                     patient,
-                    accepts_fewer_slots: waiter
-                        .and_then(|claim| ctx.history.queued_since(claim))
-                        .is_some_and(|since| since.elapsed() >= LONG_QUEUE_WAIT),
+                    accepts_fewer_slots: wait.is_some_and(|(waited, _)| waited >= LONG_QUEUE_WAIT),
+                    accepts_less_ram: wait.is_some_and(|(waited, limit)| {
+                        waited >= LONG_RAM_WAIT.min(limit / 5 * 4)
+                    }),
+                    held_for_others: steered_off_holds.clone(),
                     full_lanes: project_holds
                         .iter()
                         .filter(|(_, cause)| matches!(cause, ProjectExclusion::LanesFull(_)))
@@ -4828,6 +4847,11 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
 /// and before it takes a free worker with fewer slots than it asked for
 /// although a full-size one is only busy (bd-5d3er).
 const LONG_QUEUE_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a build waits at most for a worker with the RAM that one process
+/// of its command has needed before (bd-4uo9p). A build with less time to wait
+/// uses four fifths of it: a try on a smaller worker beats giving up.
+const LONG_RAM_WAIT: Duration = Duration::from_secs(30 * 60);
 
 struct QueueWaitEnd<'a> {
     history: &'a BuildHistory,
@@ -6800,6 +6824,12 @@ async fn handle_release_worker_from(
             return Ok(());
         };
         let remote_command_started = !prelaunch_refused && state.remote_command_started();
+        if let Some(bytes) = request
+            .largest_process_bytes
+            .filter(|_| remote_command_started)
+        {
+            ctx.history.learn_largest_process(&state, bytes);
+        }
         let released_disk_budget = state.has_disk_budget_reservation();
         // What admission funded: the sampled free space, growth and floor.
         let admitted_disk = state.disk_free_start_gib.map(|free_gib| {
@@ -8057,6 +8087,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             pressure_build_disk_total_gb: pressure.build_disk_total_gb,
             pressure_disk_io_util_pct: pressure.disk_io_util_pct,
             pressure_memory_pressure: pressure.memory_pressure,
+            memory_total_gib: worker.memory().map(|memory| memory.total_gib),
             pressure_telemetry_age_secs: pressure.telemetry_age_secs,
             pressure_telemetry_fresh: pressure.telemetry_fresh,
             bypass: bypass_store.get(&worker_id).cloned(),
@@ -8955,6 +8986,7 @@ async fn handle_self_test_load_canary(
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(request.submission_id.clone()),
             timing: None,
@@ -10219,6 +10251,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(owner.into()),
             worker_id: WorkerId::new("large"),
@@ -10335,6 +10368,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some("rchw-disk-owner".into()),
             worker_id: WorkerId::new("disk-worker"),
@@ -11722,6 +11756,40 @@ mod tests {
             "disk_raised_growth_bytes=-1",
             "disk_growth_stopped=1&disk_growth_stopped=1",
             "disk_growth_stopped=yes",
+        ] {
+            let line = format!("POST /release-worker?worker=w&slots=1&{invalid}");
+            assert!(parse_request(&line).is_err(), "{invalid}");
+        }
+    }
+
+    /// bd-4uo9p: above all the build whose compiler was killed teaches it.
+    #[tokio::test]
+    async fn a_build_teaches_how_much_memory_its_largest_process_needed() {
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w", 8)).await;
+        let ctx = make_test_context(pool);
+        let request = growth_test_request("hungry", true);
+        let command = request.command.clone().unwrap();
+        for (outcome, bytes, known) in [
+            // An older client reports nothing.
+            ("exit_code=0", None, None),
+            ("exit_code=101", Some(24 * gib), Some(24.0)),
+            ("exit_code=0", Some(3 * gib), Some(24.0)),
+            ("exit_code=137", Some(31 * gib), Some(31.0)),
+        ] {
+            let release = match bytes {
+                Some(bytes) => format!("{outcome}&largest_process_bytes={bytes}"),
+                None => outcome.to_string(),
+            };
+            run_growth_test_build(&ctx, &request, &release).await;
+            let found = ctx.history.largest_process_gib("hungry", &command);
+            assert_eq!(found, known, "{release}");
+        }
+        for invalid in [
+            "largest_process_bytes=1&largest_process_bytes=1",
+            "largest_process_bytes=-1",
         ] {
             let line = format!("POST /release-worker?worker=w&slots=1&{invalid}");
             assert!(parse_request(&line).is_err(), "{invalid}");
@@ -17657,6 +17725,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 2,
@@ -18180,6 +18249,89 @@ mod tests {
             admitted.worker.as_ref().map(|w| w.id.as_str()),
             Some("held")
         );
+    }
+
+    /// bd-4uo9p: the only worker with enough RAM is held for an older build.
+    /// The next one waits for it, but not until its time is up.
+    #[tokio::test]
+    async fn a_build_waits_for_the_ram_it_needs_but_not_forever() {
+        for (hold_ends, expected) in [(true, "large"), (false, "small")] {
+            let pool = WorkerPool::new();
+            for (id, total_gib) in [("small", 30.6), ("large", 58.9)] {
+                pool.add_worker(make_test_worker(id, 4)).await;
+                set_test_build_disk(&pool, id, 100.0).await;
+                let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+                worker.set_memory(Some(crate::workers::WorkerMemory {
+                    total_gib,
+                    available_gib: Some(25.0),
+                }));
+            }
+            let ctx = make_test_context(pool);
+            let command = "cargo build -p heavy";
+            let seen = BuildHistory::new(1).start_active_build(
+                "heavy".into(),
+                "elsewhere".into(),
+                command.into(),
+                1,
+                1,
+                BuildLocation::Remote,
+            );
+            ctx.history
+                .learn_largest_process(&seen, 32 * rch_common::BuildDiskBudget::GIB);
+            let (older, _claim) = ctx
+                .history
+                .enqueue_selection_build(
+                    "older-project".into(),
+                    "bash job.sh".into(),
+                    std::process::id(),
+                    4,
+                    None,
+                    QueueSelectionContract {
+                        digest: [1; 32],
+                        timeout_secs: 3600,
+                    },
+                    Duration::ZERO,
+                )
+                .unwrap();
+            assert!(
+                ctx.history
+                    .claim_queue_hold(older.id, older.queued_at_mono, "large".into())
+            );
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "heavy",
+                "command": command,
+                "estimated_cores": 2,
+            }))
+            .unwrap();
+
+            let started = Instant::now();
+            let waiting = handle_select_worker_request_with_convergence(
+                &ctx,
+                request,
+                false,
+                true,
+                Some(10),
+                true,
+                None,
+                false,
+                None,
+            );
+            let hold = async {
+                // Longer than one poll of the wait loop.
+                tokio::time::sleep(Duration::from_millis(2_300)).await;
+                assert_eq!(ctx.history.queue_depth(), 2, "it waits");
+                assert!(ctx.history.active_builds().is_empty());
+                if hold_ends {
+                    ctx.history.release_queue_hold(older.id);
+                }
+            };
+            let (response, ()) = tokio::join!(waiting, hold);
+            let selected = response.unwrap().worker.expect("a worker in the end");
+            assert_eq!(selected.id.as_str(), expected);
+            if !hold_ends {
+                assert!(started.elapsed() >= Duration::from_secs(8));
+            }
+        }
     }
 
     #[tokio::test]
@@ -19446,6 +19598,7 @@ mod tests {
             pressure_build_disk_total_gb: None,
             pressure_disk_io_util_pct: Some(18.0),
             pressure_memory_pressure: Some(44.0),
+            memory_total_gib: None,
             pressure_telemetry_age_secs: Some(7),
             pressure_telemetry_fresh: true,
             bypass: None,
@@ -23060,6 +23213,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some("disk-owner".into()),
             worker_id: WorkerId::new("worker1"),
@@ -23472,6 +23626,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             exit_code: None,
             duration_ms: None,
@@ -23652,6 +23807,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             exit_code: Some(0),
             duration_ms: None,
@@ -23742,6 +23898,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -23815,6 +23972,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             duration_ms: None,
             bytes_transferred: Some(1024),
@@ -23992,6 +24150,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 slots: 999,
                 build_id: Some(build_id),
@@ -24066,6 +24225,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             build_id: Some(build_id),
             exit_code: Some(0),
@@ -24111,6 +24271,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -24269,6 +24430,7 @@ mod tests {
                         disk_peak_growth_bytes: None,
                         disk_raised_growth_bytes: None,
                         disk_growth_stopped: None,
+                        largest_process_bytes: None,
                         disk_observation: None,
                         worker_id: WorkerId::new("worker1"),
                         slots: 4,
@@ -24318,6 +24480,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 build_id: Some(build_id),
                 exit_code: Some(1),
@@ -24371,6 +24534,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -24502,6 +24666,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -24595,6 +24760,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 duration_ms: Some(42_000),
                 bytes_transferred: None,
@@ -25420,6 +25586,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 slots: 4,
                 build_id: Some(build_id),
@@ -27826,6 +27993,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-normal".into()),
                 timing: None,
@@ -27890,6 +28058,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-e330".into()),
                 timing: None,
@@ -28001,6 +28170,7 @@ mod tests {
             disk_peak_growth_bytes: None,
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
+            largest_process_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(wrapper.into()),
             timing: None,
@@ -28533,6 +28703,7 @@ mod tests {
                 disk_peak_growth_bytes: None,
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
+                largest_process_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-bg".into()),
                 timing: None,

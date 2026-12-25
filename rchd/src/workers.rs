@@ -1017,6 +1017,15 @@ impl OwnedRecoveryPermit {
     }
 }
 
+/// The RAM of a worker in GiB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WorkerMemory {
+    pub(crate) total_gib: f64,
+    /// What new processes could still use. `None` once the telemetry is old,
+    /// while the size of the machine still holds.
+    pub(crate) available_gib: Option<f64>,
+}
+
 /// State of a single worker.
 #[derive(Debug)]
 pub struct WorkerState {
@@ -1075,6 +1084,8 @@ pub struct WorkerState {
     /// **Ordering:** `Relaxed` — advisory diagnostic value with no ordering
     /// dependency. See `speed_score` rationale.
     last_latency_ms: AtomicU64,
+    /// From the last telemetry. `None` until the worker has sent any.
+    memory: std::sync::Mutex<Option<WorkerMemory>>,
     /// Read together so a poll cannot pair a new success with an older probe.
     probe_times: std::sync::Mutex<rch_common::readiness::WorkerProbeTimes>,
     /// Projects cached on this worker.
@@ -1430,6 +1441,7 @@ impl WorkerState {
             build_history,
             speed_score: AtomicU64::new(50.0_f64.to_bits()), // Default mid-range score
             last_latency_ms: AtomicU64::new(0),
+            memory: std::sync::Mutex::default(),
             probe_times: std::sync::Mutex::default(),
             cached_projects: RwLock::new(Vec::new()),
             circuit: RwLock::new(CircuitStats::new()),
@@ -1951,6 +1963,7 @@ impl WorkerState {
             *self.last_error_msg.write().await = None;
             *self.registry_storage_pressure.write().await = None;
             self.last_latency_ms.store(0, Ordering::Relaxed);
+            self.set_memory(None);
             *self.probe_times.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             self.cached_projects.write().await.clear();
             self.toolchain_preflight.write().await.invalidate();
@@ -2561,6 +2574,14 @@ impl WorkerState {
     pub fn last_latency_ms(&self) -> Option<u64> {
         let v = self.last_latency_ms.load(Ordering::Relaxed);
         if v == 0 { None } else { Some(v) }
+    }
+
+    pub(crate) fn memory(&self) -> Option<WorkerMemory> {
+        *self.memory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_memory(&self, memory: Option<WorkerMemory>) {
+        *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = memory;
     }
 
     /// Get the current circuit breaker state.
