@@ -3618,7 +3618,9 @@ completion, source ownership retirement, and acknowledged daemon release. If no
 other worker can take the build, for example because `RCH_WORKER` names only this
 one, it queues for the full worker again. While the others are only busy, it
 queues for them and for each worker that refused it this way, if that worker is
-large enough and reports its slots, and takes the first with room. Each such wait
+large enough and reports its slots, and takes the first with room. In both cases
+it also takes any other allowed worker that has not refused it, for example one
+that was unreachable or short of disk when it began to wait. Each such wait
 uses one retry and can last as long as the first one
 (`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`). This
 normal contention does not mark the worker unhealthy or report disk pressure.

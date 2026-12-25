@@ -2769,16 +2769,6 @@ async fn try_retry_on_bigger_worker(
                 queue_for.push(full.id.clone());
                 queue_cores = queue_cores.max(queued_cores(full));
             }
-            if !queue_for.is_empty() {
-                reporter.summary(&format!(
-                    "[RCH] no other worker can take this build; waiting for room on {}",
-                    queue_for
-                        .iter()
-                        .map(WorkerId::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
         } else {
             // A worker without free CPU slots may have some before the busy
             // ones do (bd-is4t8). It must count every dispatcher's slots:
@@ -2794,22 +2784,42 @@ async fn try_retry_on_bigger_worker(
                     .map(|(worker, _)| worker.id.clone()),
             );
         }
+        // Once the build waits, it waits for every worker that has not refused
+        // it, as a first request does. One that is short of disk or unreachable
+        // at this moment may be the first with room (bd-6xt5v). rchd still
+        // keeps out those it must not use.
+        if !queue_for.is_empty() {
+            for id in snapshots.iter().map(|worker| &worker.id) {
+                let allowed = worker_pin.is_empty() || worker_pin.contains(id);
+                if allowed && !tried_workers.contains(id) && !queue_for.contains(id) {
+                    queue_for.push(id.clone());
+                }
+            }
+        }
     }
-    if !queue_for.is_empty()
-        && may_queue
-        && let Some(response) = ask(&queue_for, queue_cores, true).await?
-        && (response.worker.is_some() || selection_cancelled_before_start(&response))
-    {
-        let worker_id = response
-            .worker
-            .as_ref()
-            .map(|w| w.id.clone())
-            .unwrap_or_else(|| queue_for[0].clone());
-        budget.attempt = next_attempt;
-        return Ok(RetryWorkerSelection::Selected {
-            response: Box::new(response),
-            worker_id,
-        });
+    if !queue_for.is_empty() && may_queue {
+        // The wait can last for hours, and without a word it looks like a hang.
+        let workers: Vec<_> = queue_for.iter().map(WorkerId::as_str).collect();
+        reporter.summary(&format!(
+            "[RCH] {} on {}; no other worker can take this build now, so it waits in the queue (see `rch queue`) for {}",
+            fault.log_reason,
+            fault.failed_worker,
+            workers.join(", ")
+        ));
+        if let Some(response) = ask(&queue_for, queue_cores, true).await?
+            && (response.worker.is_some() || selection_cancelled_before_start(&response))
+        {
+            let worker_id = response
+                .worker
+                .as_ref()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| queue_for[0].clone());
+            budget.attempt = next_attempt;
+            return Ok(RetryWorkerSelection::Selected {
+                response: Box::new(response),
+                worker_id,
+            });
+        }
     }
     Ok(if busy_workers.is_empty() {
         RetryWorkerSelection::Exhausted
