@@ -897,9 +897,10 @@ struct CommandShape {
 
 impl CommandShape {
     /// Read the shape of `command`. Each thread keeps the last one: the daemon
-    /// asks dozens of times per worker for every queued build, once a second,
-    /// and parsing the command each time was most of that work (bd-27vpy). The
-    /// shape depends on the text alone, so a kept one is never out of date.
+    /// asks dozens of times per worker for every queued build, every one to five
+    /// seconds, and parsing the command each time was most of that work
+    /// (bd-27vpy). The shape depends on the text alone, so a kept one is never
+    /// out of date.
     fn of<T>(command: &str, read: impl FnOnce(&Self) -> T) -> T {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, CommandShape)>> =

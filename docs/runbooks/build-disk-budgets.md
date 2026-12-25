@@ -375,8 +375,9 @@ per eligibility round for workers with stale capacity. A queued request does not
 depend on another build completing, a new project arriving, or a background
 health check to request this probe.
 
-The durable queue waits one second between selection rounds, retaining its
-original deadline and cancellation identity. Each refresh uses the shared SSH
+The durable queue waits one second between selection rounds, or up to five when
+more than 50 builds wait, retaining its original deadline and cancellation
+identity. Each refresh uses the shared SSH
 pool and the selection refresh budget (15 seconds per phase and 31 seconds
 overall at the default timing scale, subject to the global control-timeout
 cap). If another probe is already running for the worker, selection skips the

@@ -964,8 +964,8 @@ pub struct BuildHistory {
     /// When each active build's heartbeat was last submitted for persistence.
     heartbeat_persisted: Mutex<HashMap<u64, Instant>>,
     /// Learned per-project build-disk growth (bd-wv746). Advisory only.
-    /// Every queued build looks its budget up for every worker once a second,
-    /// so lookups share the lock (bd-27vpy).
+    /// Every queued build looks its budget up for every worker every one to
+    /// five seconds, so lookups share the lock (bd-27vpy).
     footprints: RwLock<FootprintBook>,
     /// A duplicate release may resume a fault, but never race the first
     /// completion's slot release or its quarantine acknowledgment.
@@ -8590,8 +8590,8 @@ mod tests {
         );
     }
 
-    /// Every queued build looks its budget up for every worker once a second.
-    /// A lookup in progress must not hold up the others (bd-27vpy).
+    /// Many queued builds look their budgets up at the same time. A lookup in
+    /// progress must not hold up the others (bd-27vpy).
     #[tokio::test]
     async fn disk_budget_lookups_do_not_wait_for_each_other() {
         let history = Arc::new(BuildHistory::new(10));

@@ -4473,6 +4473,7 @@ async fn handle_select_worker_request_inner(
     if let Some(first) = &last_diagnostics {
         ctx.history.note_queue_blockers(queued.id, first.blockers());
     }
+    let mut rounds_to_skip = 0;
 
     loop {
         if local_wrapper_id
@@ -4592,6 +4593,12 @@ async fn handle_select_worker_request_inner(
             ctx.history.owns_queued_waiter(&waiter),
             "queued waiter ownership lost"
         );
+        if rounds_to_skip > 0 {
+            rounds_to_skip -= 1;
+            let left = queue_timeout.saturating_sub(queued.queued_at_mono.elapsed());
+            tokio::time::sleep(QUEUE_POLL_INTERVAL.min(left)).await;
+            continue;
+        }
         let response = attempt_select_and_reserve(
             ctx,
             &request,
@@ -4700,9 +4707,24 @@ async fn handle_select_worker_request_inner(
             last_diagnostics = Some(latest);
         }
 
+        // The worker that a build holds stands idle until this build asks again.
+        if ctx.history.queue_hold_of(queued.id).is_none() {
+            rounds_to_skip = selection_rounds_to_skip(ctx.history.queue_depth());
+        }
         let left = queue_timeout.saturating_sub(queued.queued_at_mono.elapsed());
         tokio::time::sleep(QUEUE_POLL_INTERVAL.min(left)).await;
     }
+}
+
+/// How many of its one-second rounds a waiting build leaves out between two
+/// worker selections. With many waiters nearly every selection fails, and they
+/// took most of the daemon's CPU (bd-jiozr). Up to 250 waiters together still
+/// ask about 50 times a second, so a freed worker finds its next build as fast
+/// as before. Beyond that each one asks every five seconds.
+fn selection_rounds_to_skip(waiters: usize) -> usize {
+    const SELECTIONS_PER_SECOND: usize = 50;
+    const MOST: usize = 4;
+    (waiters.div_ceil(SELECTIONS_PER_SECOND).saturating_sub(1)).min(MOST)
 }
 
 /// Generous upper bound for a client's explicit extended queue wait.
@@ -13231,6 +13253,67 @@ mod tests {
         // This one did not ask to wait, so the queue did not turn it away.
         assert_eq!(ask(false).await, (SelectionReason::AllWorkersBusy, None));
         assert_eq!(ctx.history.queue_depth(), 1);
+    }
+
+    /// bd-jiozr: with 282 waiters, 96 of 100 selections failed and took most of
+    /// the daemon's CPU. A waiter among many still gets a free worker within
+    /// five seconds and ends within one after its cancellation.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_selects_less_often_while_many_others_wait() {
+        for (others, expected) in [(0, 20..=23), (249, 5..=7)] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("busy", 4)).await;
+            let worker = pool.get(&WorkerId::new("busy")).await.unwrap();
+            assert!(worker.reserve_slots(4).await);
+            let mut ctx = make_test_context(pool);
+            let tmp = tempfile::TempDir::new().unwrap();
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10)
+                    .with_max_queue_depth(300)
+                    .with_persistence(tmp.path().join("history.jsonl")),
+            );
+            for index in 0..others {
+                let project = format!("other-{index}");
+                let queued = (ctx.history).enqueue_build(project, "build".into(), 1, 4, None);
+                assert!(queued.is_some());
+            }
+            let wait = |project: &str, wrapper: &str| {
+                let (ctx, wrapper) = (ctx.clone(), wrapper.to_owned());
+                let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                    "project": project,
+                    "estimated_cores": 4,
+                }))
+                .unwrap();
+                let patience = Some(PATIENT_WAIT_SECS);
+                tokio::spawn(async move {
+                    handle_select_worker_with_wrapper(&ctx, request, true, patience, Some(wrapper))
+                        .await
+                        .unwrap()
+                })
+            };
+
+            let waiter = wait("waiting", &format!("rchw-{}", Uuid::new_v4()));
+            tokio::time::sleep(Duration::from_millis(20_500)).await;
+            let selections = ctx.worker_selector.get_audit_log(None).await.len();
+            assert!(
+                expected.contains(&selections),
+                "{selections} selections beside {others} other waiters"
+            );
+            worker.release_slots(4).await;
+            let started = tokio::time::timeout(Duration::from_secs(5), waiter);
+            let started = started.await.expect("a free worker is found").unwrap();
+            assert_eq!(started.worker.unwrap().id.as_str(), "busy");
+
+            // The worker is full again. The first project has its only lane.
+            let cancelled = format!("rchw-{}", Uuid::new_v4());
+            let waiter = wait("cancelled", &cancelled);
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            handle_cancel_job(&ctx, &cancelled, false).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(1), waiter);
+            let ended = ended.await.expect("the cancellation is seen").unwrap();
+            assert_eq!(ended.reason, cancelled_selection().reason);
+        }
     }
 
     #[tokio::test]
