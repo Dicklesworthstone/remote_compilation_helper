@@ -803,9 +803,8 @@ mod unix {
             } else if age
                 > if completed {
                     // The writers have stopped and the receipt is stored, so
-                    // only the exit is missing. It cannot happen while one of
-                    // the supervisor's threads waits for a stalled disk
-                    // (bd-4sytm).
+                    // only its copy on stderr and the exit are missing
+                    // (bd-4sytm). That copy can wait for a stalled disk.
                     timing.receipt
                 } else if started {
                     timing.heartbeat
@@ -1420,6 +1419,40 @@ mod unix {
         .wait(heartbeat, signals)
     }
 
+    /// Store a finished workload's receipt, then copy it to stderr for the
+    /// client. Once the receipt is stored the guardian hears C at once, so
+    /// it allows `timing.receipt` instead of the 3 s heartbeat. The copy is
+    /// a write to a regular file on the worker's disk, which O_NONBLOCK does
+    /// not make non-blocking. A guardian that stops the build in that write
+    /// leaves the client a 137 against a complete receipt of 0, so a build
+    /// that succeeded is reported unconfirmed (bd-moc3c). Without an owned
+    /// receipt the copy is the only record, so C waits for it.
+    fn finish_receipt(
+        receipt: Option<&Path>,
+        receipts: &[(String, Option<Value>)],
+        timing: &Timing,
+        heartbeat: &Heartbeat,
+        signals: &SignalState,
+        copy: impl FnOnce(&[u8]),
+    ) -> Result<()> {
+        let bytes = diagnostic_receipt(receipts)?;
+        if let Some(path) = receipt {
+            persist_finished_receipt(
+                path,
+                receipts,
+                timing.receipt,
+                heartbeat,
+                signals,
+                File::sync_all,
+            )?;
+            // Best effort: the C after `supervise` returns still decides,
+            // and its failure still revokes the group.
+            let _ = heartbeat.deliver(b'C', timing.heartbeat);
+        }
+        copy(&bytes);
+        Ok(())
+    }
+
     fn failure_receipts(
         invocation: &Invocation,
         failure: &Failure,
@@ -1748,17 +1781,14 @@ mod unix {
                 usage["wait_v1"] = json!(wait);
             }
             let receipts = vec![(format!("{}_DISK_USAGE:", invocation.prefix()), Some(usage))];
-            if receipt_owned {
-                persist_finished_receipt(
-                    invocation.receipt.as_ref().expect("owned receipt"),
-                    &receipts,
-                    timing.receipt,
-                    heartbeat,
-                    signals,
-                    File::sync_all,
-                )?;
-            }
-            diagnostic(&diagnostic_receipt(&receipts)?);
+            finish_receipt(
+                receipt_owned.then(|| invocation.receipt.as_deref().expect("owned receipt")),
+                &receipts,
+                &timing,
+                heartbeat,
+                signals,
+                diagnostic,
+            )?;
             Ok(code)
         })();
         match operation {
@@ -2460,6 +2490,54 @@ mod unix {
             .unwrap_err();
             drop(release);
             assert_eq!(failure.detail, "disk receipt deadline reached");
+        }
+
+        /// The guardian hears C before a finished build's stored receipt is
+        /// copied to stderr, so a copy that waits for a stalled disk is not
+        /// held to the 3 s heartbeat (bd-moc3c). Without an owned receipt the
+        /// copy is the only record, so C still waits for it.
+        #[test]
+        fn the_guardian_hears_c_before_a_stored_receipt_is_copied() {
+            let fixture = tempfile::tempdir().unwrap();
+            let receipts = vec![(
+                "RCH_TEST_DISK_USAGE:".into(),
+                Some(json!({"complete": true, "exit_code": 0})),
+            )];
+            let timing = Timing::from_environment().unwrap();
+            let signals = SignalState::new().unwrap();
+            for owned in [true, false] {
+                let (reader, writer) = crate::pipe_cloexec(true).unwrap();
+                let mut guardian_end = File::from(reader);
+                let heartbeat = Heartbeat {
+                    writer: Arc::new(File::from(writer)),
+                    guardian: rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32,
+                    group: own_group().unwrap(),
+                };
+                let receipt = fixture.path().join(format!("receipt-{owned}"));
+                let mut copied = None;
+                finish_receipt(
+                    owned.then_some(receipt.as_path()),
+                    &receipts,
+                    &timing,
+                    &heartbeat,
+                    &signals,
+                    |bytes| {
+                        let mut heard = Vec::new();
+                        let mut chunk = [0; 4096];
+                        while let Ok(count) = guardian_end.read(&mut chunk)
+                            && count > 0
+                        {
+                            heard.extend_from_slice(&chunk[..count]);
+                        }
+                        copied = Some((bytes.to_vec(), heard.contains(&b'C')));
+                    },
+                )
+                .unwrap();
+                let (bytes, heard_c) = copied.expect("the receipt is copied");
+                assert_eq!(bytes, diagnostic_receipt(&receipts).unwrap());
+                assert_eq!(heard_c, owned, "owned receipt: {owned}");
+                assert_eq!(receipt.exists(), owned);
+            }
         }
 
         /// bd-4sytm: a supervisor that has reported the end of its work may
