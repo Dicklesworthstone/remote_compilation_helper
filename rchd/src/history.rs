@@ -1744,7 +1744,9 @@ impl BuildHistory {
     /// it without a separate retained-pool condition. A project family with a
     /// full window of samples replaces a larger cold prior with its own
     /// high-water (bd-e4yxe), except for a command or package set the worker
-    /// stopped at its budget.
+    /// stopped at its budget. Stopped work gets at least twice that budget. The
+    /// project's heaviest run raises it further only if the command names no
+    /// package set (bd-r7stp).
     /// An unclassified job measured under its exact command is funded from
     /// that history, never below the cold prior: its family pools unrelated
     /// jobs. While its largest sample is the worker stopping it at its budget,
@@ -1777,7 +1779,8 @@ impl BuildHistory {
         // until the budget climbed past its need, one wasted run per step (a
         // gate row whose own history came from early-ended runs, mt-wqli70).
         // It takes the partial-evidence rule below instead: its own high-water
-        // raised to its family's, until a larger unstopped sample replaces it.
+        // raised to its family's and to the floor for stopped work, until a
+        // larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
         let package_key = package_family_footprint_key(project_id, command);
@@ -1786,7 +1789,6 @@ impl BuildHistory {
             .filter(|key| book.high_water_budget_stopped(key, now))
             .filter_map(|key| book.estimate_gib(key, now))
             .reduce(f64::max);
-        let stopped = stopped_at.is_some();
         // The cold prior guesses for a project nobody has measured. A narrow
         // `cargo test` reserved 30 GiB for builds that grew 1 to 2 GiB, because
         // on a busy worker no sample is ever complete. A stop is never replayed,
@@ -1806,12 +1808,15 @@ impl BuildHistory {
         let estimate = exact
             .filter(|_| !exact_stopped && book.has_complete_observation(&exact_key, now))
             .or_else(|| {
-                // Narrow Cargo requests use their own package set (bd-e4yxe)
-                // unless either high-water is a stop. The project's heaviest
-                // test says little about a set nobody has measured: it asked
-                // 49 GiB for the first test of a small crate (bd-xpan4.9).
+                // Narrow Cargo requests use their own package set (bd-e4yxe).
+                // The project's heaviest test says little about a set nobody
+                // has measured: it asked 49 GiB for the first test of a small
+                // crate (bd-xpan4.9). It says no more after a stop. With that
+                // figure no worker could take the set, so no run could end the
+                // stop (bd-r7stp). The floor above doubles the budget, and a
+                // build that needs more asks its worker while it runs.
                 let project_family = book.estimate_gib(&family_key, now);
-                let mut family = match package_key.filter(|_| !stopped) {
+                let mut family = match package_key {
                     Some(key) => book
                         .estimate_gib(&key, now)
                         .or_else(|| project_family.map(|largest| largest.min(cold))),
@@ -7128,7 +7133,12 @@ mod tests {
     #[test]
     fn footprint_stop_overrides_earlier_complete_evidence_until_growth_passes_it() {
         let now = 1_800_000_000;
-        for command in ["cargo test -p core --lib", "bash scripts/gate.sh"] {
+        // A package set goes back to its 10 GiB prior, which is more than 1.6
+        // times the stop. Other work also takes the family (bd-r7stp).
+        for (command, stopped) in [
+            ("cargo test -p core --lib", 10.0),
+            ("bash scripts/gate.sh", 32.0),
+        ] {
             let mut book = FootprintBook::default();
             let exact = footprint_key("p", command);
             let family = family_footprint_key("p", command);
@@ -7142,9 +7152,9 @@ mod tests {
             // The 4 GiB allowance from that success proved insufficient.
             // Even a later tie cannot tell us how far the stopped run would go.
             book.record_budget_stop(&exact, 5.0, now - 80);
-            assert_eq!(learned(&book), Some(32.0), "{command}");
+            assert_eq!(learned(&book), Some(stopped), "{command}");
             book.record(&exact, 5.0, now - 60, true);
-            assert_eq!(learned(&book), Some(32.0), "{command}");
+            assert_eq!(learned(&book), Some(stopped), "{command}");
             book.record(&exact, 7.0, now, true);
             assert_eq!(learned(&book), Some(7.0), "{command}");
         }
@@ -7340,30 +7350,31 @@ mod tests {
             "wide work never reads a package family"
         );
 
-        // The worker stops this command at its budget: back to the
-        // project-wide family, not its own stop or the package's 12.5.
+        // The worker stops this command at its budget: 1.6 times the stop, not
+        // the package's 12.5 and not the project's 30.45.
         let mut stopped = book.clone();
         stopped.record_budget_stop(&footprint_key(project, small), 13.0, now - 100);
-        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, small), Some(13.0 * STOPPED_GROWTH_FACTOR));
         assert_eq!(learned(&stopped, sibling), Some(12.5));
 
         // A stop at the package's high-water widens every command of the set
         // until a larger unstopped sample replaces it.
+        let raised = Some(15.6 * STOPPED_GROWTH_FACTOR);
         let mut stopped = book.clone();
         stopped.record_budget_stop(
             &package_family_footprint_key(project, sibling).unwrap(),
             15.6,
             now - 100,
         );
-        assert_eq!(learned(&stopped, small), Some(30.45));
-        assert_eq!(learned(&stopped, sibling), Some(30.45));
+        assert_eq!(learned(&stopped, small), raised);
+        assert_eq!(learned(&stopped, sibling), raised);
         stopped.record(
             &package_family_footprint_key(project, sibling).unwrap(),
             15.6,
             now - 75,
             false,
         );
-        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, small), raised);
         stopped.record(
             &package_family_footprint_key(project, sibling).unwrap(),
             22.0,
@@ -7371,6 +7382,53 @@ mod tests {
             false,
         );
         assert_eq!(learned(&stopped, small), Some(22.0));
+    }
+
+    /// On 2026-12-25 seven frankensim tests of `-p fs-cli` waited for 49 GiB,
+    /// more than any Linux worker could promise, and only a finished run could
+    /// have lowered that figure (bd-r7stp).
+    #[test]
+    fn a_stopped_package_set_is_not_raised_to_the_projects_heaviest_run() {
+        let project = "frankensim-e1cd886f";
+        let stopped_command = "cargo test -j 2 -p fs-cli --locked --lib --test acnet_cli";
+        let sibling = "cargo test --locked -j 2 -p fs-cli --test version_json";
+        let unscoped = "cargo test --test cli";
+        let now = Utc::now().timestamp();
+        let project_family = family_footprint_key(project, sibling);
+        let package = package_family_footprint_key(project, sibling).unwrap();
+        let learned = |book: &FootprintBook, command: &str| {
+            BuildHistory::learned_footprint_from_book(book, project, command, now)
+        };
+        let stopped_at = |stop: f64, heaviest: f64| {
+            let mut book = FootprintBook::default();
+            book.record(&project_family, heaviest, now - 900, false);
+            for (age, growth) in [6.0, 5.1, 1.0, 5.3, 3.0, 11.0, 3.0].into_iter().enumerate() {
+                book.record(&package, growth, now - 800 + age as i64, false);
+            }
+            book.record_budget_stop(&package, stop, now - 100);
+            book.record_budget_stop(&footprint_key(project, stopped_command), stop, now - 100);
+            book.record(&project_family, stop, now - 100, false);
+            book
+        };
+
+        let book = stopped_at(14.0, 39.08);
+        let raised = Some(14.0 * STOPPED_GROWTH_FACTOR);
+        assert_eq!(learned(&book, stopped_command), raised);
+        assert_eq!(learned(&book, sibling), raised);
+        // Without a package set the project's largest run is all there is.
+        assert_eq!(learned(&book, unscoped), Some(39.08));
+
+        // The raise is no cap: a large stop asks for more than any run so far.
+        let book = stopped_at(30.0, 20.0);
+        let raised = Some(30.0 * STOPPED_GROWTH_FACTOR);
+        assert_eq!(learned(&book, stopped_command), raised);
+        assert_eq!(learned(&book, sibling), raised);
+
+        // A larger finished run of the set counts for the stopped command too.
+        let mut book = stopped_at(14.0, 39.08);
+        book.record(&package, 26.0, now - 50, false);
+        assert_eq!(learned(&book, sibling), Some(26.0));
+        assert_eq!(learned(&book, stopped_command), Some(26.0));
     }
 
     /// bd-e4yxe: on 2026-12-22 every narrow frankenos test reserved 30 GiB (the
@@ -7513,8 +7571,8 @@ mod tests {
         );
         assert_eq!(
             learned(&loaded, "cargo test -p rch-wkr --test source_lock"),
-            Some(39.39),
-            "a seeded budget stop still widens to the project-wide family"
+            Some(13.0 * STOPPED_GROWTH_FACTOR),
+            "a seeded budget stop still raises every command of its package set"
         );
         assert_eq!(
             learned(&loaded, "cargo test -p rch-hook"),
