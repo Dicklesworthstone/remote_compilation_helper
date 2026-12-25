@@ -5359,6 +5359,8 @@ enum FallbackDaemonFixture {
     QueueTimeout,
     /// A restart ends the first wait after more than a second.
     QueueTimeoutAfterRestart,
+    /// The build stays queued until its client asks for the status, or for 60 s.
+    QueuedUntilAsked,
     TransferSkipped {
         completion_exit: Option<i32>,
     },
@@ -5408,6 +5410,73 @@ fn retire_fixture_listener(listener: std::os::unix::net::UnixListener) {
     #[cfg(target_os = "linux")]
     rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
     drop(listener);
+}
+
+/// Answer the next request, a status query, like a daemon in whose queue the
+/// build of `wrapper` waits behind another one. Nothing if none comes for 60 s.
+#[cfg(unix)]
+fn answer_status_of_queued_build(
+    listener: &std::os::unix::net::UnixListener,
+    wrapper: &str,
+) -> Option<String> {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept status query: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    assert_eq!(request.trim_end(), "GET /status");
+    let queued = |id: u64, wrapper: &str, blocked_by: serde_json::Value| {
+        json!({
+            "id": id, "local_wrapper_id": wrapper, "project_id": "app",
+            "command": "cargo check", "queued_at": "2026-12-25T00:00:00Z",
+            "position": id, "slots_needed": 1, "estimated_start": null,
+            "wait_time": "30s", "blocked_by": blocked_by,
+        })
+    };
+    let status = json!({
+        "daemon": {
+            "pid": 1, "uptime_secs": 120, "version": "2.1.51",
+            "socket_path": "unused", "started_at": "2026-12-25T00:00:00Z",
+            "workers_total": 2, "workers_healthy": 2,
+            "slots_total": 8, "slots_available": 0,
+        },
+        "workers": [], "active_builds": [], "recent_builds": [], "issues": [],
+        "queued_builds": [
+            queued(1, "rchw-00000000-0000-4000-8000-000000000000", json!([
+                {"cause": "slots.insufficient", "workers": ["one"]},
+            ])),
+            queued(2, wrapper, json!([
+                {"cause": "disk_headroom_reserved", "workers": ["one"]},
+                {"cause": "project.lanes_full", "workers": ["two"]},
+            ])),
+        ],
+        "stats": {
+            "total_builds": 0, "success_count": 0, "failure_count": 0,
+            "remote_count": 0, "local_count": 0, "avg_duration_ms": 0,
+        },
+    });
+    write!(
+        reader.get_mut(),
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{status}\n"
+    )
+    .unwrap();
+    Some(request.trim_end().to_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -5564,6 +5633,22 @@ impl FallbackDaemonServer {
                                 json!({
                                     "worker": null,
                                     "reason": {"selection_error": "restart_admission_barrier_active"},
+                                })
+                            }
+                            FallbackDaemonFixture::QueuedUntilAsked => {
+                                let wrapper = route
+                                    .split('&')
+                                    .find_map(|pair| pair.strip_prefix("local_wrapper_id="))
+                                    .unwrap();
+                                if let Some(asked) = answer_status_of_queued_build(active, wrapper)
+                                {
+                                    requests.push(asked);
+                                    // Let the client read that first.
+                                    std::thread::sleep(Duration::from_secs(2));
+                                }
+                                json!({
+                                    "worker": null,
+                                    "reason": {"selection_error":"queue_timeout"},
                                 })
                             }
                             FallbackDaemonFixture::QueueTimeout
@@ -6381,6 +6466,53 @@ fn exec_queue_timeout_reports_no_reservation_and_no_payload() {
     ] {
         assert!(result.get(field).is_none(), "{field}: {result}");
     }
+    assert!(!run.stderr.contains("still waiting"), "{}", run.stderr);
+}
+
+/// bd-edorx: an agent cannot tell a queued build from a hung command.
+#[cfg(unix)]
+#[test]
+fn exec_says_what_a_queued_build_waits_for() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::QueuedUntilAsked,
+    );
+    assert_eq!(run.status.code(), Some(103), "{}", run.stderr);
+    let notices: Vec<_> = run
+        .stderr
+        .lines()
+        .filter(|line| line.contains("still waiting"))
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "[RCH] still waiting for a worker, for up to 5 more min; blocked by: \
+             disk_headroom_reserved (one), project.lanes_full (two); \
+             `rch queue` shows all waiting builds"
+        ],
+        "{}",
+        run.stderr
+    );
+    // Standard output holds the receipt and nothing else.
+    let result: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(result["outcome"], "refused");
+    let routes: Vec<_> = run
+        .daemon_requests
+        .iter()
+        .map(|request| request.split('?').next().unwrap())
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "GET /restart-admission",
+            "GET /select-worker",
+            "GET /status"
+        ]
+    );
 }
 
 /// bd-qk7wt: a build that a restart sends back asks again as the same build. It

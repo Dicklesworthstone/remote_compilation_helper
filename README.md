@@ -3884,6 +3884,8 @@ minutes in the queue it also takes a free smaller worker and runs there with
 fewer slots, unless `RCH_WORKER` names the worker.
 Asking again after a `queue_timeout` refusal starts at the back of the queue, so
 prefer one long wait to many short ones.
+A build that still has no worker after 30 seconds says so once on standard
+error, with the causes that `rch queue` lists for it. It is not hung.
 A valid `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` overrides the wait-specific
 setting, including for queued requests, and does not opt a compilation into
 the extended wait. Both the client and daemon must support batch queue waits.

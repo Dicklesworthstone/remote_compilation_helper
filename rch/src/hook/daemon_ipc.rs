@@ -828,6 +828,51 @@ async fn ask_while_queue_is_full(
     }
 }
 
+/// A build that waits longer for a worker looks hung to its caller (bd-edorx).
+const WORKER_WAIT_NOTICE: Duration = Duration::from_secs(30);
+
+/// Finish `selection`, which may wait for up to `budget`. If it is still
+/// waiting after [`WORKER_WAIT_NOTICE`], `say` once what holds the build up.
+/// Reading that from `blocked_by` never holds up a worker that is found.
+async fn say_if_queued<T>(
+    selection: impl Future<Output = T>,
+    budget: Duration,
+    blocked_by: impl Future<Output = Option<String>>,
+    say: impl FnOnce(String),
+) -> T {
+    let mut selection = std::pin::pin!(selection);
+    let left = budget.saturating_sub(WORKER_WAIT_NOTICE);
+    if left.is_zero() {
+        return selection.await;
+    }
+    if let Ok(answer) = timeout(WORKER_WAIT_NOTICE, selection.as_mut()).await {
+        return answer;
+    }
+    tokio::select! {
+        biased;
+        answer = selection.as_mut() => return answer,
+        causes = blocked_by => say(format!(
+            "[RCH] still waiting for a worker, for up to {} more min{}; `rch queue` shows all waiting builds",
+            left.as_secs().div_ceil(60),
+            causes.map_or_else(String::new, |causes| format!("; blocked by: {causes}")),
+        )),
+    }
+    selection.await
+}
+
+/// What the daemon says holds up the queued build of `wrapper_id`.
+async fn queued_build_blockers(socket_path: &str, wrapper_id: &str) -> Option<String> {
+    let status = crate::status_display::query_daemon_full_status_at_socket(socket_path)
+        .await
+        .inspect_err(|error| debug!("Could not read what holds the build up: {error:#}"))
+        .ok()?;
+    let queued = status
+        .queued_builds
+        .iter()
+        .find(|build| build.local_wrapper_id.as_deref() == Some(wrapper_id))?;
+    rch_common::SelectionBlocker::describe(&queued.blocked_by)
+}
+
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
 async fn query_daemon_with_mode_excluding(
     socket_path: &str,
@@ -1098,7 +1143,16 @@ async fn query_daemon_with_mode_excluding(
         // 10 to 15 seconds, so that builds turned away together do not come
         // back together.
         let pause = Duration::from_millis(10_000 + u64::from(std::process::id() % 5_000));
-        ask_while_queue_is_full(budget, pause, ask).await?
+        say_if_queued(
+            ask_while_queue_is_full(budget, pause, ask),
+            budget,
+            async { queued_build_blockers(socket_path, local_wrapper_id?).await },
+            // Whatever the output visibility is, like the notice of bd-qt900.
+            |notice| {
+                let _ = writeln!(io::stderr().lock(), "{notice}");
+            },
+        )
+        .await?
     } else {
         ask(budget).await?
     };
@@ -1979,6 +2033,49 @@ mod daemon_io_timeout_tests {
 #[cfg(test)]
 mod bounded_ipc_tests {
     use super::*;
+
+    /// bd-edorx: a build in the queue says once why it waits, and asking for
+    /// the reason costs it no time.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_build_says_once_what_it_waits_for() {
+        const LONG: u64 = 330;
+        const CAUSED: &str = "[RCH] still waiting for a worker, for up to 5 more min; blocked by: \
+                              project.lanes_full (one); `rch queue` shows all waiting builds";
+        const BARE: &str = "[RCH] still waiting for a worker, for up to 5 more min; \
+                            `rch queue` shows all waiting builds";
+        // The wait's bound, when the worker comes, how long the daemon takes
+        // to name the cause, and the cause.
+        for (budget, answered, naming, cause, expected) in [
+            (LONG, 29, 0, Some("project.lanes_full (one)"), None),
+            (LONG, 90, 0, Some("project.lanes_full (one)"), Some(CAUSED)),
+            (LONG, 90, 5, Some("project.lanes_full (one)"), Some(CAUSED)),
+            (LONG, 90, 0, None, Some(BARE)),
+            // The worker comes while the daemon is still looking.
+            (LONG, 31, 60, Some("project.lanes_full (one)"), None),
+            // This wait ends when the notice would be due.
+            (30, 30, 0, Some("project.lanes_full (one)"), None),
+        ] {
+            let started = tokio::time::Instant::now();
+            let mut said = Vec::new();
+            let answer = say_if_queued(
+                async {
+                    sleep(Duration::from_secs(answered)).await;
+                    "worker"
+                },
+                Duration::from_secs(budget),
+                async {
+                    sleep(Duration::from_secs(naming)).await;
+                    cause.map(str::to_owned)
+                },
+                |notice| said.push((started.elapsed().as_secs(), notice)),
+            )
+            .await;
+            assert_eq!(answer, "worker");
+            assert_eq!(started.elapsed().as_secs(), answered, "{expected:?}");
+            let expected = expected.map(|notice| (30 + naming, notice.to_owned()));
+            assert_eq!(said, Vec::from_iter(expected), "{answered} s, {naming} s");
+        }
+    }
 
     #[tokio::test]
     async fn telemetry_requires_a_complete_ingestion_acknowledgement() {
