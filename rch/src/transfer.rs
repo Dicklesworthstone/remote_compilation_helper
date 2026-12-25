@@ -12294,14 +12294,24 @@ rch_unmount_tree() {
         // retry. find enters a directory right after its tests, so one that
         // cannot be entered needs its chmod at once; a batch would run too
         // late. The thousands of a Go cache can be entered and share a chmod.
-        // `-xdev` keeps that out of another disk mounted here since the check.
+        //
+        // On an NFS share, macOS asks the server who may remove a file, but
+        // decides itself for a pipe or socket, by the folder's mode and its own
+        // uid. The server keeps the files under another uid, so `rm` got
+        // "Permission denied" for good (bd-p1pes). Such a folder must be open to
+        // everyone, without a sticky bit. Where the pipe is our own, nothing
+        // more is opened.
+        //
+        // `-xdev` keeps both out of another disk mounted here since the check.
         format!(
             "{mounted_in}{UNMOUNT_TREE}\
              if [ -e {root} ] || [ -L {root} ] || rch_mounted_in {root}; then rch_unmount_tree {root} && \
              {{ rm -rf -- {root} 2>/dev/null || \
-             {{ [ -L {root} ] || find {root} -xdev -type d \
+             {{ [ -L {root} ] || {{ find {root} -xdev -type d \
              \\( ! -perm -u=rx -exec chmod u+rwx -- {{}} ';' \
              -o ! -perm -u=w -exec chmod u+w -- {{}} + \\); \
+             find {root} -xdev \\( -type p -o -type s \\) ! -user \"$(id -u)\" \
+             -exec sh -c 'for f do chmod 777 \"${{f%/*}}\"; done' sh {{}} +; }}; \
              rm -rf -- {root}; }}; }}; fi"
         )
     }
@@ -28394,6 +28404,93 @@ func main() {
         assert_eq!(mode, 0o555);
         assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"foreign");
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// On mac-mini-max the temporary folder lies on the NFS share, so there the
+    /// last removal is the real case; elsewhere it shows what gets opened.
+    #[cfg(unix)]
+    #[test]
+    fn tree_retirement_opens_only_the_folders_of_foreign_pipes_and_sockets() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A pipe left on the share would keep this very job's folder there, so
+        // open the folders again before the temporary one goes, also on failure.
+        struct Reopen([PathBuf; 3]);
+        impl Drop for Reopen {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let everyone = std::fs::Permissions::from_mode(0o777);
+                    let _ = std::fs::set_permissions(path, everyone);
+                }
+            }
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let evidence = temporary.path();
+        let root = evidence.join("container with ' quotes");
+        let _reopen = Reopen([
+            root.join("tests/pipes"),
+            root.join("tests/sockets"),
+            evidence.join("outside"),
+        ]);
+        let folder = |path: std::path::PathBuf, mode| {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let pipe = |path: std::path::PathBuf| {
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            path
+        };
+        folder(root.clone(), 0o755);
+        folder(root.join("tests"), 0o755);
+        let plain = folder(root.join("tests/plain"), 0o755);
+        std::fs::write(plain.join("left"), "by a test").unwrap();
+        // A sticky folder keeps others from removing anything even at 1777.
+        let pipes = folder(root.join("tests/pipes"), 0o1755);
+        let own = std::fs::metadata(pipe(pipes.join("left.pipe"))).unwrap();
+        let sockets = folder(root.join("tests/sockets"), 0o755);
+        // A socket's address must be short; the temporary folder's is not.
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        std::os::unix::fs::symlink(&sockets, short.path().join("s")).unwrap();
+        let address = short.path().join("s/left.sock");
+        drop(std::os::unix::net::UnixListener::bind(address).unwrap());
+        let outside = folder(evidence.join("outside"), 0o755);
+        let kept = pipe(outside.join("keep.pipe"));
+        std::os::unix::fs::symlink(&outside, root.join("tests/link")).unwrap();
+
+        // The first `rm` fails; the second names the folders open to everyone.
+        let retire = |uid: u32, then: &str| {
+            let stubs = format!(
+                "id() {{ echo {uid}; }}; \
+                 rm() {{ if [ -z \"$tried\" ]; then tried=1; return 1; fi; \
+                 find \"$3\" -type d -perm -o=w ! -perm -1000; {then}; }}; "
+            );
+            let retirement =
+                TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap());
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{stubs}{retirement}")])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let mut opened: Vec<_> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(std::path::PathBuf::from)
+                .collect();
+            opened.sort();
+            opened
+        };
+        assert_eq!(retire(own.uid(), "return 0"), Vec::<PathBuf>::new());
+        assert!(root.join("tests/pipes/left.pipe").exists());
+        assert_eq!(retire(own.uid() + 1, "command rm \"$@\""), [pipes, sockets]);
+        assert!(!root.exists());
+        // Nothing behind a link is opened or removed.
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+        assert!(kept.exists());
     }
 
     #[cfg(target_os = "linux")]
