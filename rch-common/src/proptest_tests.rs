@@ -563,7 +563,7 @@ mod tests {
 
     mod json_roundtrip {
         use super::*;
-        use crate::types::{BuildCpuReservation, BuildDiskReservation};
+        use crate::types::{BuildCpuReservation, BuildDiskReservation, SeparateStagingDisk};
         use crate::{
             CircuitState, CommandPriority, RequiredRuntime, WorkerCapabilities, WorkerConfig,
             WorkerId, WorkerStatus,
@@ -709,6 +709,9 @@ mod tests {
                                 .collect(),
                             build_disk_growth_version,
                             staging_disk: None,
+                            separate_staging_disk_v1: cpu.map(|(row, _)| SeparateStagingDisk {
+                                reservation_row: (row % 2 == 0).then_some(row as usize),
+                            }),
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
                             disk_mounts_v1: Default::default(),

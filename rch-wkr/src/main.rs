@@ -1851,19 +1851,19 @@ async fn probe_capabilities(
     }
     #[cfg(unix)]
     if capabilities.measured_build_disk_gb().is_some() {
-        let mut roots: Vec<_> = [&canonical_root, &alias_root]
-            .into_iter()
-            .filter(|root| root.is_dir())
-            .cloned()
-            .collect();
-        if let Some(root) = staging_root
-            && let Some(directory) = staging_probe_directory(std::path::Path::new(root))
-        {
-            roots.push(directory);
-        }
+        let roots = disk_supervisor::BuildRoots {
+            projects: [&canonical_root, &alias_root]
+                .into_iter()
+                .filter(|root| root.is_dir())
+                .cloned()
+                .collect(),
+            staging: staging_root
+                .and_then(|root| staging_probe_directory(std::path::Path::new(root))),
+        };
         match disk_supervisor::probe_build_reservations(&roots) {
             Ok(held) => {
                 capabilities.build_disk_reservations_v1 = held.disk;
+                capabilities.separate_staging_disk_v1 = held.separate_staging;
                 capabilities.build_cpu_reservation_v1 = held.cpu;
                 capabilities.build_overlay_pools_v1 = held.overlay_pools;
             }

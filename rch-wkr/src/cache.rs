@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
+pub(crate) use sizes::on_network;
 use std::path::Path;
 
 /// Native cache discovery and observation, before logging or Tokio.
@@ -923,13 +925,14 @@ mod sizes {
         Ok(unfinished)
     }
 
+    /// Whether the path is known to lie on a share, so another host holds it.
     #[cfg(target_os = "linux")]
-    fn on_network(path: &str) -> bool {
+    pub(crate) fn on_network(path: &Path) -> bool {
         rustix::fs::statfs(path).is_ok_and(|fs| fs.f_type == rustix::fs::NFS_SUPER_MAGIC)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn on_network(path: &str) -> bool {
+    pub(crate) fn on_network(path: &Path) -> bool {
         const MNT_LOCAL: u32 = 0x1000;
         rustix::fs::statfs(path).is_ok_and(|fs| fs.f_flags & MNT_LOCAL == 0)
     }
@@ -960,7 +963,7 @@ mod sizes {
                 Path::new(&path).is_absolute(),
                 "folder to measure is not an absolute path"
             );
-            let lane = if on_network(&path) {
+            let lane = if on_network(Path::new(&path)) {
                 &mut network
             } else {
                 &mut local

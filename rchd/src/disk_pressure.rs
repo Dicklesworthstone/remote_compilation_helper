@@ -11,7 +11,7 @@ use anyhow::Context;
 use rch_common::WorkerCapabilities;
 use rch_telemetry::collect::disk::DiskTelemetry;
 use rch_telemetry::protocol::ReceivedTelemetry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,12 +194,63 @@ impl PressureAssessment {
     }
 }
 
+/// The disk a build writes to, on a worker whose staging root has free space of
+/// its own ([`rch_common::types::SeparateStagingDisk`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BuildDisk {
+    Projects,
+    Staging,
+}
+
+impl BuildDisk {
+    /// An isolated build has the staging root as its whole namespace. Every
+    /// other build uses the mirrored project roots.
+    pub(crate) fn of(
+        topology: &rch_common::SourceTopology,
+        worker: &rch_common::WorkerConfig,
+    ) -> Self {
+        let staging = worker
+            .remote_base
+            .as_deref()
+            .and_then(|root| rch_common::types::validate_worker_remote_base(root, None).ok());
+        if staging
+            .is_some_and(|root| root == topology.canonical_root && root == topology.alias_root)
+        {
+            Self::Staging
+        } else {
+            Self::Projects
+        }
+    }
+
+    /// Whether builds on these disks take room from each other. They do unless
+    /// both disks are known and differ.
+    pub(crate) fn may_share(one: Option<Self>, other: Option<Self>) -> bool {
+        one.zip(other).is_none_or(|(one, other)| one == other)
+    }
+}
+
+/// The two halves of a report from a worker with two build disks.
+#[derive(Debug, Clone, Copy)]
+struct SeparateDisks {
+    staging_gib: u64,
+    /// Which of the ledger's rows belongs to the staging disk.
+    staging_row: Option<usize>,
+}
+
 /// A live capability probe's capacity sample. This is never serialized or
 /// refreshed by CPU telemetry, pressure reevaluation, or daemon restoration.
 #[derive(Debug, Clone)]
 pub struct DiskCapacityObservation {
     worker_id: String,
+    /// On `disk` if that is set, otherwise the least of all build disks.
     free_gib: u64,
+    projects_gib: u64,
+    /// Present until the sample is reduced to one of the two disks.
+    separate: Option<SeparateDisks>,
+    /// The one disk that `free_gib` and `ledger` describe, if they do not
+    /// describe the whole worker.
+    disk: Option<BuildDisk>,
     observed_at: Instant,
     generation: u64,
     current_generation: Arc<AtomicU64>,
@@ -212,6 +263,8 @@ pub struct DiskCapacityObservation {
     /// Only admission charges it; footprint learning and pressure use the
     /// measured `free_gib`.
     withheld_gib: u64,
+    /// The one disk of the refused build, if it was judged on one.
+    withheld_on: Option<BuildDisk>,
     /// Advisory per-filesystem limits from the same probe and endpoint.
     /// Includes this daemon's running jobs as well as other dispatchers'.
     ledger: Vec<rch_common::types::BuildDiskReservation>,
@@ -249,17 +302,29 @@ impl DiskCapacityObservation {
         // without an explicit complete build-root sample cannot prove this
         // build budget, even if their generic disk report looks healthy.
         let (free, _) = capabilities.measured_build_disk_gb()?;
+        // Worker df probes divide KiB by 1024²: these legacy *_gb fields
+        // carry GiB. Round down rather than granting fractional headroom.
+        let whole = |gib: f64| gib.floor() as u64;
         Some(Self {
             worker_id,
-            // Worker df probes divide KiB by 1024²: these legacy *_gb fields
-            // carry GiB. Round down rather than granting fractional headroom.
-            free_gib: free.floor() as u64,
+            free_gib: whole(free),
+            projects_gib: whole(capabilities.build_disk_free_gb.unwrap_or(free)),
+            separate: (capabilities.separate_staging_disk_v1)
+                .zip(capabilities.staging_disk.as_ref())
+                .and_then(|(separate, staging)| {
+                    Some(SeparateDisks {
+                        staging_gib: whole(staging.measured_gb()?.0),
+                        staging_row: separate.reservation_row,
+                    })
+                }),
+            disk: None,
             observed_at,
             generation,
             current_generation,
             transport_generation,
             current_transport_generation,
             withheld_gib: 0,
+            withheld_on: None,
             ledger: capabilities.build_disk_reservations_v1.clone(),
             cpu: capabilities
                 .build_cpu_reservation_v1
@@ -315,24 +380,57 @@ impl DiskCapacityObservation {
         Some(u32::try_from(others).unwrap_or(u32::MAX))
     }
 
-    /// The admission view of this sample while its worker holds space for
-    /// builds this daemon does not own (see `WorkerState::admission_disk_capacity`).
-    pub(crate) fn withholding(mut self, withheld_gib: u64) -> Self {
+    /// This sample for a build that writes to `disk`. It stays whole if that is
+    /// not known, or if the worker did not report its disks apart: such a build
+    /// needs its room on the smaller one, beside everybody's reservations.
+    pub(crate) fn on(mut self, disk: Option<BuildDisk>) -> Self {
+        let Some((separate, disk)) = self.separate.zip(disk) else {
+            return self;
+        };
+        self.separate = None;
+        self.disk = Some(disk);
+        self.free_gib = match disk {
+            BuildDisk::Projects => self.projects_gib,
+            BuildDisk::Staging => separate.staging_gib,
+        };
+        if !BuildDisk::may_share(self.withheld_on, self.disk) {
+            self.withheld_gib = 0;
+        }
+        let mut row = 0;
+        self.ledger.retain(|_| {
+            let on_staging = separate.staging_row == Some(row);
+            row += 1;
+            on_staging == (disk == BuildDisk::Staging)
+        });
+        self
+    }
+
+    /// The one disk this sample was reduced to.
+    pub(crate) fn disk(&self) -> Option<BuildDisk> {
+        self.disk
+    }
+
+    /// The admission view of this sample while its worker holds space on `disk`
+    /// for builds this daemon does not own (see
+    /// `WorkerState::admission_disk_capacity`).
+    pub(crate) fn withholding(mut self, withheld_gib: u64, disk: Option<BuildDisk>) -> Self {
         self.withheld_gib = withheld_gib;
+        self.withheld_on = disk;
         self
     }
 
     /// Whether the worker's ledger, which lists every dispatcher's live builds,
-    /// leaves room for one more of this size. The worker's own disk admission
-    /// does the same sums. `None` if this report cannot tell: its probe did not
-    /// start after `instant`, it is no longer current, or it has neither a CPU
-    /// count nor a reservation. An idle ledger without a CPU count looks like a
-    /// worker that reports none.
+    /// leaves room on `disk` for one more of this size. The worker's own disk
+    /// admission does the same sums. `None` if this report cannot tell: its
+    /// probe did not start after `instant`, it is no longer current, or it has
+    /// neither a CPU count nor a reservation. An idle ledger without a CPU count
+    /// looks like a worker that reports none.
     pub(crate) fn ledger_has_room_since(
         &self,
         instant: Instant,
         growth_gib: u32,
         floor_gib: u64,
+        disk: Option<BuildDisk>,
     ) -> Option<bool> {
         if self.cpu.is_none() && self.ledger.is_empty() {
             return None;
@@ -340,7 +438,7 @@ impl DiskCapacityObservation {
         let build = DiskHeadroomAdmission {
             requested_gib: growth_gib,
             floor_gib,
-            capacity: Some(self.clone()),
+            capacity: Some(self.clone().on(disk)),
             warm_policy: None,
         };
         match build.check_after_completion(&self.worker_id, 0, 0, Some(instant)) {
@@ -368,6 +466,22 @@ impl DiskCapacityObservation {
     /// unexpired probe. Footprint learning must not start from stale space.
     pub(crate) fn current_free_gib(&self, worker_id: &str) -> Option<u64> {
         self.is_current(worker_id).then_some(self.free_gib)
+    }
+
+    /// Free GiB now, to compare with what a build's admission sample gave for
+    /// `measured_on`. Nothing for a share: other hosts write there too, so less
+    /// free space says nothing about one build's growth.
+    pub(crate) fn current_free_gib_like(
+        &self,
+        worker_id: &str,
+        measured_on: Option<BuildDisk>,
+    ) -> Option<u64> {
+        let whole = self.current_free_gib(worker_id)?;
+        match measured_on {
+            None => Some(whole),
+            Some(BuildDisk::Projects) => Some(self.projects_gib),
+            Some(BuildDisk::Staging) => None,
+        }
     }
 
     pub(crate) fn observed_at(&self) -> Instant {
@@ -447,6 +561,22 @@ impl DiskHeadroomAvailability {
         matches!(self, Self::Reserved(_))
             || (existing_waiter && matches!(self, Self::AwaitingProbe(_)))
     }
+
+    /// This verdict for one disk, or that for another if a build gets room
+    /// there sooner.
+    pub(crate) fn or_sooner(self, other: Self) -> Self {
+        let distance = |verdict: Self| match verdict {
+            Self::Available => 0,
+            Self::AwaitingProbe(_) => 1,
+            Self::Reserved(_) => 2,
+            Self::Unavailable(_) => 3,
+        };
+        if distance(other) < distance(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 impl DiskHeadroomRejection {
@@ -493,6 +623,11 @@ impl DiskHeadroomAdmission {
                     .checked_add(self.floor_gib)
                     .is_some_and(|required| required <= sample.admission_free_gib())
             })
+    }
+
+    /// The one disk this request is judged on, if not on the whole worker.
+    pub(crate) fn disk(&self) -> Option<BuildDisk> {
+        self.capacity.as_ref()?.disk()
     }
 
     /// Whether this request's sample is charged with room the worker holds
@@ -1060,9 +1195,8 @@ impl DiskPressureMonitor {
         let worker_id = endpoint.config.id.to_string();
         if let Some(history) = &self.history
             && let Some(sample) = worker.disk_capacity_observation().await
-            && let Some(free_gib) = sample.current_free_gib(&worker_id)
         {
-            history.observe_build_disk(&worker_id, free_gib, sample.observed_at());
+            history.observe_build_sample(&worker_id, &sample);
         }
         let capabilities = worker.capabilities().await;
         let telemetry = self.telemetry.latest_for_endpoint(&endpoint);
@@ -1856,7 +1990,7 @@ mod tests {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
 
         let mut sample =
-            DiskCapacityObservation::fixture("worker", 42.0, Duration::ZERO).withholding(12);
+            DiskCapacityObservation::fixture("worker", 42.0, Duration::ZERO).withholding(12, None);
         sample.ledger = vec![
             BuildDiskReservation {
                 free_bytes: 42 * GIB,
@@ -1908,6 +2042,27 @@ mod tests {
         assert!(request(&sample).check("worker", 0).is_ok());
         // A legacy probe must still charge the inferred hold in full.
         assert!(request(&sample).check("worker", 1).is_err());
+    }
+
+    #[test]
+    fn the_sooner_of_two_disks_decides_whether_a_worker_can_take_a_build() {
+        use DiskHeadroomAvailability::{Available, AwaitingProbe, Reserved, Unavailable};
+        let full = DiskHeadroomRejection::Insufficient {
+            free_gib: 1,
+            required_gib: 11,
+        };
+        let from_soonest = [
+            Available,
+            AwaitingProbe(DiskHeadroomRejection::Stale),
+            Reserved(full),
+            Unavailable(full),
+        ];
+        for (at, sooner) in from_soonest.into_iter().enumerate() {
+            for later in &from_soonest[at..] {
+                assert_eq!(sooner.or_sooner(*later), sooner);
+                assert_eq!(later.or_sooner(sooner), sooner);
+            }
+        }
     }
 
     /// bd-xpan4.1: a running build with 20 GiB has written 15 of them, so

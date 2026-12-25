@@ -6773,6 +6773,7 @@ async fn handle_release_worker_from(
                 crate::workers::RefusedDiskPlacement {
                     growth_gib: state.disk_headroom_gib,
                     floor_gib: state.disk_floor_gib,
+                    disk: state.disk_measured,
                     placed_at: state.started_at_mono,
                 },
             )
@@ -6968,8 +6969,7 @@ async fn handle_release_worker_from(
                 let withheld_gib = ctx.history.unseen_disk_reservation_gib(
                     release_worker_id.as_str(),
                     free_gib,
-                    u64::from(refused.growth_gib),
-                    refused.floor_gib,
+                    &refused,
                 );
                 if worker
                     .hold_foreign_disk_reservations(endpoint, withheld_gib, refused)
@@ -28207,6 +28207,7 @@ mod tests {
             let refused = RefusedDiskPlacement {
                 growth_gib: 20,
                 floor_gib: 10,
+                disk: None,
                 placed_at,
             };
             assert!(

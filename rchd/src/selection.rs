@@ -18,7 +18,8 @@ use crate::admission::{
     rustup_component_capability_mismatch, toolchain_from_command_text,
 };
 use crate::disk_pressure::{
-    DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection, PressureState,
+    BuildDisk, DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection,
+    PressureState,
 };
 #[cfg(test)]
 use crate::metrics::selection_reason_label;
@@ -902,7 +903,8 @@ impl WorkerSelector {
     }
 
     /// Whether this worker has disk for a build with the smallest budget there
-    /// is. No other build can fit where that one does not (bd-8u95x).
+    /// is, on either of its disks if it reports two. No other build can fit
+    /// where that one does not (bd-8u95x).
     pub(crate) async fn smallest_build_disk(
         &self,
         worker: &WorkerState,
@@ -916,8 +918,9 @@ impl WorkerSelector {
             min_free_bytes: self.disk_floor_gib().saturating_mul(gib),
             warm_policy: None,
         };
-        self.budget_disk_availability(worker, worker_id, budget)
-            .await
+        let on = |disk| self.budget_disk_availability(worker, worker_id, budget, Some(disk));
+        let projects = on(BuildDisk::Projects).await;
+        projects.or_sooner(on(BuildDisk::Staging).await)
     }
 
     /// A warm allowance is specific to this endpoint and remains conditional
@@ -1023,7 +1026,11 @@ impl WorkerSelector {
         let Some(budget) = self.build_disk_budget_for_endpoint(request, &endpoint) else {
             return DiskHeadroomAvailability::Available;
         };
-        self.budget_disk_availability(worker, worker_id, budget)
+        let disk = self
+            .source_topology_for_worker(request, &endpoint.config)
+            .ok()
+            .map(|topology| BuildDisk::of(&topology, &endpoint.config));
+        self.budget_disk_availability(worker, worker_id, budget, disk)
             .await
     }
 
@@ -1032,6 +1039,7 @@ impl WorkerSelector {
         worker: &WorkerState,
         worker_id: &str,
         budget: rch_common::BuildDiskBudget,
+        disk: Option<BuildDisk>,
     ) -> DiskHeadroomAvailability {
         let Some(history) = &self.build_history else {
             return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
@@ -1048,7 +1056,10 @@ impl WorkerSelector {
                 floor_gib: budget
                     .min_free_bytes
                     .div_ceil(rch_common::BuildDiskBudget::GIB),
-                capacity: worker.admission_disk_capacity().await,
+                capacity: worker
+                    .admission_disk_capacity()
+                    .await
+                    .map(|sample| sample.on(disk)),
                 warm_policy: budget.warm_policy,
             },
         )
@@ -10492,6 +10503,78 @@ printf 'cargo 1.99.0\n'
             SelectionReason::SourceTopologyIncompatible,
             "restoring a configured root must not erase its existing refusal"
         );
+    }
+
+    /// bd-m4cd8: the Mac mini's share had 450 GiB free, but its isolated builds
+    /// waited because its own disk was short of room.
+    #[tokio::test]
+    async fn a_build_is_placed_by_the_disk_it_writes_to() {
+        let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+        selector.set_build_history(Arc::new(crate::history::BuildHistory::new(10)));
+        request.estimated_cores = 1;
+        request.command = None;
+        request.disk_headroom_gib = 64;
+        request.preferred_workers = vec![WorkerId::new("active-project")];
+        request.source_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        });
+        let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        worker.config.write().await.remote_base = Some("/mnt/staging/rch".into());
+        for (projects_gb, staging_gb, told_apart, mirrored, isolated) in [
+            (51.0, 450.0, true, false, true),
+            (450.0, 51.0, true, true, false),
+            (51.0, 51.0, true, false, false),
+            (450.0, 450.0, true, true, true),
+            // One pool of free space, or a worker that does not say.
+            (51.0, 450.0, false, false, false),
+            (450.0, 51.0, false, false, false),
+            (450.0, 450.0, false, true, true),
+        ] {
+            let case = format!("{projects_gb} and {staging_gb} GiB, told apart: {told_apart}");
+            let mut caps = worker.capabilities().await;
+            caps.build_disk_free_gb = Some(projects_gb);
+            caps.build_disk_total_gb = Some(1000.0);
+            caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                root: "/mnt/staging/rch".into(),
+                free_gb: Some(staging_gb),
+                total_gb: Some(1000.0),
+            });
+            caps.separate_staging_disk_v1 =
+                told_apart.then(rch_common::types::SeparateStagingDisk::default);
+            worker.set_capabilities(caps).await;
+            for (isolated_source, fits) in [(false, mirrored), (true, isolated)] {
+                request.isolated_source = isolated_source;
+                let selected = selector.select(&pool, &request).await;
+                assert_eq!(
+                    selected.worker.is_some(),
+                    fits,
+                    "{case}, isolated: {isolated_source}, {:?}",
+                    selected.reason
+                );
+            }
+        }
+
+        // The worker counts as full only if neither disk has room for anything.
+        for (projects_gb, staging_gb, available) in [
+            (10.0, 450.0, true),
+            (450.0, 10.0, true),
+            (10.0, 10.0, false),
+        ] {
+            let mut caps = worker.capabilities().await;
+            caps.build_disk_free_gb = Some(projects_gb);
+            caps.staging_disk.as_mut().unwrap().free_gb = Some(staging_gb);
+            caps.separate_staging_disk_v1 = Some(Default::default());
+            worker.set_capabilities(caps).await;
+            let smallest = selector
+                .smallest_build_disk(&worker, "active-project")
+                .await;
+            assert_eq!(
+                smallest == DiskHeadroomAvailability::Available,
+                available,
+                "{projects_gb} and {staging_gb} GiB: {smallest:?}"
+            );
+        }
     }
 
     #[tokio::test]

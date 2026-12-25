@@ -11,7 +11,7 @@ use std::ffi::OsString;
 #[cfg(unix)]
 mod ledger;
 #[cfg(unix)]
-pub(super) use ledger::{probe_build_reservations, slot_limit};
+pub(super) use ledger::{BuildRoots, probe_build_reservations, slot_limit};
 #[cfg(unix)]
 mod scan;
 

@@ -442,6 +442,26 @@ since the probe began count toward that limit too. For example, 42 GiB free
 with 15 GiB reserved and a 10 GiB floor leaves 17 GiB for growth. A 20 GiB
 request can wait or use another worker.
 
+A worker whose `remote_base` lies on a network share has two build disks:
+isolated and clean-overlay builds write to the share, mirrored builds to the
+projects disk. Such a worker adds `separate_staging_disk_v1` to its report. Its
+`reservation_row` is the index of the share's row and is left out when no live
+build reserves space there. The daemon then judges a build by the disk it writes
+to: its free space, that disk's row, and its own builds and any refusal hold
+there. For example, a worker with 40 GiB free on the projects disk and 450 GiB
+on the share takes isolated builds that do not fit on the projects disk. A build
+whose disk is not known, for example one recovered from an older record, counts
+on both. What a build writes to a share does not train its disk estimate,
+because other hosts write there too; its supervisor's own measurement still
+does.
+
+Without that field every build is held to the smaller of the two disks and to
+the reservations on both. This is the case with an older `rch-wkr`, and on
+purpose when both folders are on local disks or both on shares: ZFS datasets,
+Btrfs subvolumes and APFS volumes look like separate devices but share one pool
+of free space. The pressure levels still follow whichever disk is tighter, so a
+nearly full projects disk takes the whole worker out of the pool.
+
 The same snapshot reports CPU slots as `build_cpu_reservation_v1`: the capacity
 the worker admits builds against and the slots its live builds hold, for every
 dispatcher. The daemon subtracts its own builds that ran there when the probe
@@ -479,7 +499,7 @@ With older workers or an unavailable snapshot, the daemon still uses raw
 capacity and its own accounting. After a confirmed refusal before launch,
 the daemon holds the least space the ledger must have held beyond its own
 reservations: the sampled free space plus 1 GiB, less its remaining
-reservations on that worker, the refused growth and the largest floor. Admission
+reservations on that disk, the refused growth and the largest floor. Admission
 charges that hold like an active reservation. A build of the
 refused size goes to another worker or waits, a smaller one can still use the
 worker, and pressure and cleanup keep the measured free space. The daemon logs

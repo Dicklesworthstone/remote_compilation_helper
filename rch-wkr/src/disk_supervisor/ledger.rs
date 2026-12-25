@@ -10,7 +10,9 @@
 //! it holds no live record and counts as empty.
 
 use super::{Failure, Result};
-use rch_common::types::{BuildCpuReservation, BuildDiskBudget, BuildDiskReservation};
+use rch_common::types::{
+    BuildCpuReservation, BuildDiskBudget, BuildDiskReservation, SeparateStagingDisk,
+};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -19,9 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroU32;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -923,14 +923,38 @@ pub(crate) struct BuildReservations {
     pub cpu: Option<BuildCpuReservation>,
     /// The target pools that clean-overlay builds use, each once.
     pub overlay_pools: Vec<String>,
+    /// Set if the staging root has free space of its own.
+    pub separate_staging: Option<SeparateStagingDisk>,
+}
+
+/// Where builds put their files on this worker.
+#[derive(Debug, Default)]
+pub(crate) struct BuildRoots {
+    pub projects: Vec<PathBuf>,
+    pub staging: Option<PathBuf>,
+}
+
+impl BuildRoots {
+    /// The staging root, if filling it takes nothing from a project root and
+    /// the other way round. Different device numbers do not show that: ZFS
+    /// datasets, Btrfs subvolumes and APFS volumes have their own and share
+    /// one pool. Only a share is known to have its space on another host.
+    fn separate_staging(&self, on_share: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+        self.staging.as_ref().filter(|staging| {
+            !self.projects.is_empty()
+                && on_share(staging)
+                && !self.projects.iter().any(|root| on_share(root))
+        })
+    }
 }
 
 /// Advisory only. Never create a registry, contend with an admission lock,
 /// or publish the census. The supervisor still admits under its own lock.
-pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReservations> {
+pub(crate) fn probe_build_reservations(roots: &BuildRoots) -> Result<BuildReservations> {
     probe_at(
         Registry::root_path(),
-        paths,
+        roots,
+        crate::cache::on_network,
         // The same count CPU admission uses. Without it, report disk alone.
         build_slots().ok(),
         Instant::now() + Duration::from_millis(250),
@@ -939,10 +963,12 @@ pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReserva
 
 fn probe_at(
     root: PathBuf,
-    paths: &[PathBuf],
+    roots: &BuildRoots,
+    on_share: impl Fn(&Path) -> bool,
     cpu_capacity: Option<u32>,
     deadline: Instant,
 ) -> Result<BuildReservations> {
+    let separate = roots.separate_staging(on_share);
     let cpu = |entries: &[Entry]| {
         cpu_capacity.map(|capacity| {
             let (capacity_slots, reserved_slots) = cpu_charges(entries, capacity);
@@ -954,6 +980,7 @@ fn probe_at(
     };
     let idle = || BuildReservations {
         cpu: cpu(&[]),
+        separate_staging: separate.map(|_| SeparateStagingDisk::default()),
         ..Default::default()
     };
     let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
@@ -973,14 +1000,29 @@ fn probe_at(
     let boot = boot_identity()?;
     retain_live(&mut entries, &boot, &process_snapshot(&mut heartbeat)?);
     heartbeat()?;
-    let free = super::scan::filesystem_sample(paths)?;
+    let mut disk = Vec::new();
+    let mut separate_staging = None;
+    if let Some(staging) = separate {
+        let free = super::scan::filesystem_sample(std::slice::from_ref(staging))?;
+        disk = reservation_rows(&entries, free);
+        separate_staging = Some(SeparateStagingDisk {
+            reservation_row: (!disk.is_empty()).then_some(0),
+        });
+    }
+    let shared: Vec<_> = (roots.projects.iter())
+        .chain(roots.staging.as_ref().filter(|_| separate.is_none()))
+        .cloned()
+        .collect();
+    let free = super::scan::filesystem_sample(&shared)?;
+    disk.extend(reservation_rows(&entries, free));
     // Admission atomically replaces the ledger. Discard an observation that
     // raced a writer rather than combining two different snapshots.
     registry.check_ledger(previous.as_ref())?;
     heartbeat()?;
     Ok(BuildReservations {
         cpu: cpu(&entries),
-        disk: reservation_rows(&entries, free),
+        disk,
+        separate_staging,
         overlay_pools: (entries.into_iter())
             .filter_map(|entry| entry.overlay_pool)
             .collect::<BTreeSet<_>>()
@@ -1719,9 +1761,19 @@ mod tests {
         let fixture = Fixture::new();
         let missing = fixture.root.join("absent");
         let deadline = Instant::now() + Duration::from_secs(5);
+        let probe = |root: PathBuf, cpu_capacity, deadline| {
+            probe_at(
+                root,
+                &BuildRoots::default(),
+                |_| false,
+                cpu_capacity,
+                deadline,
+            )
+        };
         let idle = |root: PathBuf| {
-            let report = probe_at(root, &[], Some(6), deadline).unwrap();
+            let report = probe(root, Some(6), deadline).unwrap();
             assert!(report.disk.is_empty());
+            assert_eq!(report.separate_staging, None);
             assert_eq!(
                 report.cpu,
                 Some(BuildCpuReservation {
@@ -1736,20 +1788,94 @@ mod tests {
         idle(root.clone());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
         fixture.write_bytes(b"corrupt");
-        assert!(probe_at(root.clone(), &[], Some(6), deadline).is_err());
+        assert!(probe(root.clone(), Some(6), deadline).is_err());
         assert_eq!(fixture.bytes(), b"corrupt");
         let before = fixture.write_entries(vec![Entry::from(&request(GIB, 0, &[7]))]);
-        let error = probe_at(root.clone(), &[], Some(6), Instant::now()).unwrap_err();
+        let error = probe(root.clone(), Some(6), Instant::now()).unwrap_err();
         assert!(error.detail.contains("deadline"));
         assert_eq!(fixture.bytes(), before);
         assert!(!root.join("lock").exists());
         // An unreadable CPU count leaves the disk report intact.
-        let report = probe_at(root.clone(), &[], None, deadline).unwrap();
+        let report = probe(root.clone(), None, deadline).unwrap();
         assert!(report.disk.is_empty());
         assert_eq!(report.cpu, None);
         // A build from another boot holds no slots.
         fixture.write_entries(vec![Entry::from(&cpu_request(3, 6, &[7]))]);
         idle(root.clone());
+    }
+
+    /// A build reports its room on one disk. The daemon can hold it to that
+    /// disk only if it knows which row belongs to the staging root (bd-m4cd8).
+    #[test]
+    fn a_staging_share_is_reported_apart_from_the_projects_disk() {
+        let fixture = Fixture::new();
+        let folder = |name: &str| {
+            let path = fixture.root.join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let both = BuildRoots {
+            projects: vec![folder("projects")],
+            staging: Some(folder("staging")),
+        };
+        let probe = |roots: &BuildRoots, shares: &[&str]| {
+            let on_share = |path: &Path| shares.iter().any(|share| path.ends_with(share));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            probe_at(
+                fixture.registry.root.clone(),
+                roots,
+                on_share,
+                Some(6),
+                deadline,
+            )
+            .unwrap()
+        };
+        let row = |reservation_row| Some(SeparateStagingDisk { reservation_row });
+        // Known before the first build, or that one is held to the wrong disk.
+        let idle = probe(&both, &["staging"]);
+        assert_eq!((idle.disk.len(), idle.separate_staging), (0, row(None)));
+
+        let samples = super::super::scan::filesystem_sample(&both.projects).unwrap();
+        let device = *samples.keys().next().unwrap();
+        let mut live = Entry::from(&request(3 * GIB, 2 * GIB, &[device]));
+        live.boot = boot_identity().unwrap();
+        live.group = rustix::process::getpgrp().as_raw_nonzero().get() as u64;
+        fixture.write_entries(vec![live.clone()]);
+        // The test's two folders are on one device, so both rows show the build.
+        let apart = probe(&both, &["staging"]);
+        assert_eq!(
+            (apart.disk.len(), apart.separate_staging),
+            (2, row(Some(0)))
+        );
+        let none: &[&str] = &[];
+        for shares in [none, &["projects"], &["projects", "staging"]] {
+            let report = probe(&both, shares);
+            assert_eq!(report.separate_staging, None, "{shares:?}");
+            assert_eq!(report.disk.len(), 1, "{shares:?}");
+            assert_eq!(report.disk[0].reserved_bytes, 3 * GIB, "{shares:?}");
+        }
+        for roots in [
+            BuildRoots {
+                staging: None,
+                projects: both.projects.clone(),
+            },
+            BuildRoots {
+                staging: both.staging.clone(),
+                projects: Vec::new(),
+            },
+        ] {
+            let report = probe(&roots, &["staging"]);
+            assert_eq!(report.separate_staging, None, "{roots:?}");
+            assert_eq!(report.disk.len(), 1, "{roots:?}");
+        }
+        // A build elsewhere leaves both disks without a row.
+        live.devices = vec![device + 1];
+        fixture.write_entries(vec![live]);
+        let elsewhere = probe(&both, &["staging"]);
+        assert_eq!(
+            (elsewhere.disk.len(), elsewhere.separate_staging),
+            (0, row(None))
+        );
     }
 
     #[test]
