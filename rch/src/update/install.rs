@@ -637,7 +637,10 @@ fn extract_zip_archive(archive_file: fs::File, dest: &Path) -> Result<(), Update
         let mut entry = zip
             .by_index(index)
             .map_err(|e| UpdateError::InstallFailed(format!("Invalid zip archive entry: {}", e)))?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .map_err(|e| UpdateError::InstallFailed(format!("Invalid zip archive entry: {}", e)))?
+            .into_owned();
         let relative_path = safe_archive_entry_path(Path::new(&entry_name))?;
         let destination = dest.join(&relative_path);
 
@@ -1812,6 +1815,28 @@ mod tests {
         let result = extract_archive(&archive_path, &dest);
 
         assert!(matches!(result, Err(UpdateError::InstallFailed(_))));
+    }
+
+    #[test]
+    fn test_extract_archive_rejects_unsafe_zip_paths() {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside-rch");
+        for (index, path) in ["../outside-rch", outside.to_str().unwrap(), "nested\\rch"]
+            .into_iter()
+            .enumerate()
+        {
+            let archive_path = temp.path().join(format!("rch-{index}.zip"));
+            let dest = temp.path().join(format!("extract-{index}"));
+            create_zip_with_entries(&archive_path, &[(path, b"escape")]).unwrap();
+
+            let error = extract_archive(&archive_path, &dest).unwrap_err();
+
+            assert!(
+                error.to_string().contains("Unsafe archive entry path"),
+                "{path}: {error}"
+            );
+            assert!(!outside.exists(), "{path} was written outside the folder");
+        }
     }
 
     #[test]

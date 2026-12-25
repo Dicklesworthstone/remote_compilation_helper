@@ -1,5 +1,52 @@
 # Dependency Upgrade Log
 
+## 2026-12-24 — security updates after 2.1.51 (bd-5j505)
+
+`cargo deny check advisories` (RustSec database of 2026-12-24) goes from 36
+findings to 6.
+
+| Library | From | To | Why |
+|---|---|---|---|
+| rustls | 0.23.45 | 0.23.47 | RUSTSEC-2026-0346 to 0349 |
+| rustls-webpki | 0.103.15 | 0.103.17 | RUSTSEC-2026-0382 |
+| webpki-roots, webpki-root-certs | 1.0.9 | 1.0.12 | RUSTSEC-2026-0381, 0383 |
+| serde_json | 1.0.151 | 1.0.157 | RUSTSEC-2026-0649, 0650, 0659 |
+| url | 2.5.8 | 2.5.9 | RUSTSEC-2026-0592 |
+| rusqlite (libsqlite3-sys) | 0.40.2 (0.38.2) | 0.43.0 (0.40.0) | RUSTSEC-2026-0459 |
+| zip | 8.6.0 | 9.9.0 | eight advisories; `rch update` was not exposed to most of them |
+| pulldown-cmark | 0.13.4 | 0.13.6 | RUSTSEC-2026-0414, 0433 |
+| ctutils | 0.4.2 | 0.4.9 | RUSTSEC-2026-0385 |
+| rustix | 1.1.5 | 1.1.7 | RUSTSEC-2026-0486 |
+| quinn-proto, quinn-udp | 0.11.18, 0.5.15 | 0.11.19, 0.5.16 | not in the shipped programs |
+| serde, pin-project-lite, yoke-derive | 1.0.229, 0.2.17, 0.8.3 | 1.0.230, 0.2.19, 0.8.4 | the old versions were yanked |
+| libc, form_urlencoded, typed-path, rsqlite-vfs, sqlite-wasm-rs, constant_time_eq 0.6.2 (new) | | | required by the versions above |
+
+Held back on purpose:
+- **rustls 0.23.48 and later** deprecate `ring::default_provider()`, and 0.23.49
+  the config builders that `rabs-asupersync/src/worker_transport.rs` uses.
+  0.23.47 has all the fixes above.
+- **tokio stays at 1.53.1** (RUSTSEC-2026-0386). 1.53.3 deprecates `AsyncFd::new`
+  in favour of an `unsafe` constructor, and this workspace forbids `unsafe`. The one
+  use, in `rch-common/src/ssh/master_guardian.rs`, passes an `OwnedFd`, which
+  the advisory does not concern.
+
+Other remaining findings: chrono, chrono-tz, humantime and unsafe-libyaml are
+unmaintained, and curve25519-dalek 4.1.3 (RUSTSEC-2026-0620) comes in through
+asupersync and is not in the shipped programs.
+
+zip 9 returns file names as a `Result`. `rch update` refuses an archive whose
+names cannot be read, and has a test for unsafe paths in zip archives now.
+
+Tested on Linux workers with these versions:
+- Clippy for the whole workspace, all targets: clean.
+- `rchd`, `rch`, `rch-wkr`, `rch-common`, `rch-hook`: 13,183 passed, 2 failed.
+  The two are in `rch-wkr --test staging_gc`, which fails now and then on that
+  worker. The same snapshot passed 36 of 36 there later, and on another worker.
+- `rabs-cas`, `rabs-asupersync`, `rabs-protocol`, `rch-telemetry`: 1,817 passed.
+
+Not run: macOS and Windows builds, `--all-features`, FrankenSQLite's crash
+tests, and the tests of the other `rabs-*` crates.
+
 ## 2026-09-17 — FrankenSQLite 0.4.4 and compatible Cargo refresh (bd-p6i41)
 
 User-directed update: FrankenSQLite v0.4.4 (tagged; all 15 `fsqlite*` crates
