@@ -647,6 +647,84 @@ fn spend(fixture: &Fixture) {
         .unwrap();
 }
 
+/// One candidate of a sweep, sent as rch and rchd send it. It prints the
+/// reserve's mode and whether the registry lock was free while the candidate
+/// was claimed.
+#[cfg(target_os = "linux")]
+fn claimed_candidate_sweep(fixture: &Fixture, before: &str) -> String {
+    use rch_common::stale_target_reap::{
+        source_claim_gc_guard_fragment_with_registry, with_gc_recovery_reserve,
+    };
+
+    let candidate = fixture._root.path().join("project/.rch-target-idle");
+    std::fs::create_dir_all(&candidate).unwrap();
+    let payload = format!(
+        "{}\nset -eu\n{before}\n\
+         __gc_source_begin {}\n\
+         claim=$__gc_reservation\n\
+         __gc_source_yield\n\
+         [ -f \"$claim\" ]\n\
+         if flock -n -E 73 \"$__gc_source_registry/metadata.lock\" true; then lock=free;\n\
+         else [ \"$?\" -eq 73 ]; lock=held; fi\n\
+         __gc_source_end\n\
+         [ ! -e \"$claim\" ] && [ -f \"$__gc_source_registry/released/${{claim##*/}}\" ]\n\
+         flock -n \"$__gc_source_registry/metadata.lock\" true\n\
+         printf '%s %s' \"$RCH_RECOVERY_RESERVE_MODE\" \"$lock\"\n",
+        source_claim_gc_guard_fragment_with_registry(fixture.registry()),
+        candidate.display(),
+    );
+    with_gc_recovery_reserve(fixture.registry(), &payload)
+}
+
+/// rch and rchd send every sweep through this wrapper, so every sweep has a
+/// reserve descriptor. Only one that has spent the reserve must keep the
+/// registry lock while it works under its claim; the others made each new
+/// build on the worker wait for the whole check and removal (bd-g5rxk).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sweep_keeps_the_registry_lock_only_after_spending_the_reserve() {
+    let fixture = Fixture::new();
+    let ready = run(&readiness_command(fixture.registry()), b"");
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    let sweep = claimed_candidate_sweep(&fixture, "");
+    for expected in ["shared free", "exclusive held"] {
+        if expected.starts_with("exclusive") {
+            spend(&fixture);
+        }
+        let output = run(&sweep, b"");
+        assert!(output.status.success(), "{expected}: {}", stderr(&output));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+/// A sweep publishes and retires its claim under the registry lock. It may
+/// flush only its own records there: `sync` waits for the output of every
+/// other build on the file system (bd-g5rxk).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sweep_never_flushes_the_whole_file_system_under_the_registry_lock() {
+    let fixture = Fixture::new();
+    let bin = fixture._root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let sync = bin.join("sync");
+    let called = fixture._root.path().join("sync-called");
+    std::fs::write(
+        &sync,
+        format!("#!/bin/sh\necho \"$*\" >> {}\n", called.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sync, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let first_on_path = format!("PATH={}:$PATH", bin.display());
+    let output = run(&claimed_candidate_sweep(&fixture, &first_on_path), b"");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"shared free");
+    assert!(
+        !called.exists(),
+        "{}",
+        std::fs::read_to_string(&called).unwrap_or_default()
+    );
+}
+
 fn bind_payload(fixture: &Fixture, descriptor: &Path, name: &str) -> String {
     format!(
         "__gc_source_registry={registry}; test \"$RCH_RECOVERY_RESERVE_MODE\" = exclusive || exit 9; \

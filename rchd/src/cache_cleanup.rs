@@ -131,45 +131,15 @@ use rch_common::stale_target_reap::RETAINED_SOURCE_GC_GUARD;
 /// snapshot as authority. Return 0 only for known idle, 1 for observed activity,
 /// and 2 for unknown inspection. No scratch file or filesystem mutation here.
 const CLEANUP_SOURCE_ACTIVITY_GUARD: &str = r#"
-rch_cleanup_process_cwd() {
-    # stdin holds this exact proc directory; PID reuse cannot retarget it.
-    if rch_process_cwd=$(readlink /proc/self/fd/0/cwd); then
-        case "$rch_process_cwd" in "$2"|"$2"/*) return 1;; esac
-        return 0
-    fi
-    if rch_process_state=$(awk '/^State:[[:space:]]/ { print $2; n++ } END { exit n != 1 }' /proc/self/fd/0/status); then
-        case "$rch_process_state" in Z|X) return 0;; esac
-    else
-        if rch_process_identity=$(readlink /proc/self/fd/0) &&
-           [ "$rch_process_identity" = "$1 (deleted)" ]; then
-            return 0
-        fi
-    fi
-    return 2
-}
-rch_cleanup_bound_process_cwd() {
-    rch_process_opened=0
-    if {
-        rch_process_opened=1
-        rch_cleanup_process_cwd "$1" "$2"
-    } < "$1"; then
-        return 0
-    else
-        rch_process_status=$?
-    fi
-    # A failed directory open never entered the group. Its shell status is
-    # not the helper's typed result and cannot prove observed CWD activity.
-    if [ "$rch_process_opened" -eq 1 ]; then return "$rch_process_status"; fi
-    return 2
-}
-# A non-root ssh user cannot read the CWD of another user's process, and on a
-# shared worker nearly every process is one. Rescan every process as root: 0 only
-# for a completed scan, 3 for an observed CWD. Anything else, including sudo
-# refusing or being absent, proves nothing. One find, because this runs per
-# candidate against a 300 s command budget: a readlink per process cost 3 s on a
-# worker with 900 processes. An unreadable CWD prints an empty link.
-rch_cleanup_cwds_as_root() {
-    sudo -n sh -c '
+# Scan the CWD of every process for $1, through the command in the remaining
+# arguments (none, or sudo): 0 only for a completed scan, 3 for an observed CWD.
+# Anything else, including sudo refusing or being absent, proves nothing. One
+# find, because this runs per candidate against a 300 s command budget: a
+# readlink per process cost 3 s on a worker with 900 processes. An unreadable
+# CWD prints an empty link.
+rch_cleanup_cwds() {
+    rch_cwds_candidate=$1; shift
+    "$@" sh -c '
         find /proc/[0-9]*/cwd -maxdepth 0 -printf "%h %l\n" 2>/dev/null | {
             rch_seen_process=0
             while read -r rch_proc_dir rch_process_cwd; do
@@ -185,7 +155,7 @@ rch_cleanup_cwds_as_root() {
             done
             [ "$rch_seen_process" -eq 1 ] || exit 4
         }
-    ' rch-cleanup-cwds "$1" 2>/dev/null
+    ' rch-cleanup-cwds "$rch_cwds_candidate" 2>/dev/null
 }
 rch_cleanup_source_activity() {
     if rch_recent_active=$(find "$1" -type f -mmin -"$2" -print -quit); then
@@ -201,43 +171,31 @@ rch_cleanup_source_activity() {
         printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=proc\n' "$1" >&2
         return 2
     fi
-    rch_seen_process=0
-    for rch_proc_dir in /proc/[0-9]*; do
-        [ -d "$rch_proc_dir" ] || continue
-        rch_seen_process=1
-        if rch_cleanup_bound_process_cwd "$rch_proc_dir" "$1"; then
-            :
-        else
-            rch_process_status=$?
-            if [ "$rch_process_status" -eq 1 ]; then
-                printf 'RCH_CLEANUP_ACTIVITY_HOLD dir=%s reason=cwd\n' "$1" >&2
-                return 1
-            fi
-            [ -d "$rch_proc_dir" ] || continue
-            if rch_cleanup_cwds_as_root "$1"; then return 0; else rch_process_status=$?; fi
-            if [ "$rch_process_status" -eq 3 ]; then
-                printf 'RCH_CLEANUP_ACTIVITY_HOLD dir=%s reason=cwd\n' "$1" >&2
-                return 1
-            fi
-            printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=cwds\n' "$1" >&2
-            return 2
-        fi
-    done
-    if [ "$rch_seen_process" -eq 0 ]; then
-        printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=empty-cwds\n' "$1" >&2
-        return 2
+    if rch_cleanup_cwds "$1"; then return 0; else rch_cwds_status=$?; fi
+    if [ "$rch_cwds_status" -ne 3 ]; then
+        # A non-root ssh user cannot read the CWD of another user's process,
+        # and on a shared worker nearly every process is one.
+        if rch_cleanup_cwds "$1" sudo -n; then return 0; else rch_cwds_status=$?; fi
     fi
-    return 0
+    if [ "$rch_cwds_status" -eq 3 ]; then
+        printf 'RCH_CLEANUP_ACTIVITY_HOLD dir=%s reason=cwd\n' "$1" >&2
+        return 1
+    fi
+    printf 'RCH_CLEANUP_ACTIVITY_UNKNOWN dir=%s reason=cwds\n' "$1" >&2
+    return 2
 }
 "#;
 
 /// Admit a cleanup candidate under the same durable registry transaction as
 /// source admission, then recheck retention before any mutation. Return 0 with
-/// the transaction held, 1 for a retained, claimed or active candidate, 2 for
+/// the candidate claimed, 1 for a retained, claimed or active candidate, 2 for
 /// unavailable ownership or inspection, and 3 if retirement failed (the caller
 /// must stop the sweep). With 1, `rch_cleanup_held` is 1 if a marker or a
 /// build's claim keeps the candidate: age alone will not free it.
-/// Every successful admission requires a checked end after the mutation.
+/// Every successful admission requires a checked end after the mutation. The
+/// registry lock is given up as soon as the claim fences the candidate: the
+/// activity check and the removal can take longer than the nine seconds every
+/// other admission on the worker waits for it (bd-mi576, bd-g5rxk).
 const CLEANUP_SOURCE_TRANSACTION: &str = r#"
 rch_cleanup_source_candidate_end() {
     if __gc_source_end; then return 0; fi;
@@ -272,6 +230,7 @@ rch_cleanup_source_candidate_begin() {
         rch_retention_status=$?
     fi
     if [ "$rch_retention_status" -eq 1 ]; then
+        __gc_source_yield
         if rch_cleanup_source_activity "$__gc_candidate" "${2:-5}"; then
             return 0
         else
@@ -501,7 +460,6 @@ fn build_cleanup_command_with_source_guard(
              continue; \
            fi; \
            dir=$__gc_candidate; \
-           __gc_source_yield; \
            size_kb=$(du -sk \"$dir\" 2>/dev/null | awk '{{print $1}}'); \
            if [ -z \"$size_kb\" ]; then size_kb=0; fi; \
          if rm -rf \"$dir\" 2>/dev/null; then \
@@ -2147,16 +2105,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn cleanup_source_transaction_holds_real_lock_until_checked_retirement() {
+    fn cleanup_source_transaction_checks_activity_under_its_claim_without_the_registry_lock() {
         let _guard = test_guard!();
         let (output, directory) = source_transaction_fixture(
             r#"
+checked=0;
+rch_cleanup_source_activity() {
+    flock -n "$__gc_source_registry/metadata.lock" true || exit 10;
+    rch_claim_record_valid "$__gc_reservation" || exit 11;
+    [ "$1" = "$candidate" ] || exit 12;
+    checked=1;
+};
 rch_cleanup_source_candidate_begin "$candidate";
+[ "$checked" -eq 1 ];
 claim=$__gc_reservation;
 rch_claim_record_valid "$claim";
 [ "$(cat "$claim")" = "$candidate" ];
-if flock -n -E 73 "$__gc_source_registry/metadata.lock" true; then exit 10;
-else [ "$?" -eq 73 ]; fi;
+flock -n "$__gc_source_registry/metadata.lock" true;
 rch_cleanup_source_candidate_end "$candidate";
 [ ! -e "$claim" ];
 rch_claim_record_valid "$__gc_source_registry/released/${claim##*/}";
@@ -2384,20 +2349,26 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .unwrap()
             .write_all(b"original process input")
             .unwrap();
-        let script =
-            format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_bound_process_cwd \"$1\" \"$2\"");
-
-        // Actual redirection failure must remain unknown under both shells,
-        // independent of the shell's own redirection-error exit code.
-        for shell in ["sh", "bash"] {
-            let output = Command::new(shell)
-                .args(["-c", &script, "missing-process-directory"])
-                .arg(directory.join("missing-process-directory"))
+        let script = format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_cwds \"$1\"");
+        // The real scan, narrowed to one process: this test's user may not be
+        // able to read the others.
+        let scan = |shell: &str, pid: u32| {
+            let (_, path) = activity_guard_stubs(&[(
+                "find",
+                &format!("shift\nexec /usr/bin/find /proc/{pid}/cwd \"$@\""),
+            )]);
+            Command::new(shell)
+                .args(["-c", &script, "one-process-scan"])
                 .arg(&directory)
+                .env("PATH", path)
                 .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(2), "{shell}: {output:?}");
-            assert!(!output.stderr.is_empty());
+                .unwrap()
+        };
+
+        // A process that is not there proves nothing, under both shells.
+        for shell in ["sh", "bash"] {
+            let output = scan(shell, u32::MAX);
+            assert_eq!(output.status.code(), Some(4), "{shell}: {output:?}");
         }
 
         // Do not reap before inspection: the kernel must actually report Z.
@@ -2414,12 +2385,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let output = Command::new("sh")
-            .args(["-c", &script, "zombie-cwd"])
-            .arg(&proc)
-            .arg(&directory)
-            .output()
-            .unwrap();
+        let output = scan("sh", zombie.id());
         assert!(zombie.wait().unwrap().success());
         assert!(observed_zombie, "the real kernel zombie was not observed");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -2439,13 +2405,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         std::io::BufReader::new(live.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
-        let proc = std::path::PathBuf::from(format!("/proc/{}", live.id()));
-        let output = Command::new("sh")
-            .args(["-c", &script, "live-cwd"])
-            .arg(&proc)
-            .arg(&directory)
-            .output()
-            .unwrap();
+        let output = scan("sh", live.id());
         live.stdin
             .as_mut()
             .unwrap()
@@ -2453,12 +2413,12 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .unwrap();
         assert!(live.wait().unwrap().success());
         assert_eq!(ready, "ready\n");
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert_eq!(std::fs::read(&original).unwrap(), b"original process input");
     }
 
     /// Put stub executables first on PATH, so the guard meets the sudo (and
-    /// readlink) of a worker where the ssh user is not root, on any test host.
+    /// find) of a worker where the ssh user is not root, on any test host.
     #[cfg(target_os = "linux")]
     fn activity_guard_stubs(stubs: &[(&str, &str)]) -> (std::path::PathBuf, String) {
         use std::os::unix::fs::PermissionsExt;
@@ -2493,12 +2453,14 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .keep()
             .canonicalize()
             .unwrap();
-        // Every process reads as another user's, whatever user runs this test.
-        let script = format!(
-            "{CLEANUP_SOURCE_ACTIVITY_GUARD}\n\
-             rch_cleanup_bound_process_cwd() {{ return 2; }}\n\
-             rch_cleanup_source_activity \"$1\" 5"
-        );
+        let script =
+            format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_source_activity \"$1\" 5");
+        // The first process reads as another user's, whatever user runs this
+        // test. The other use of find looks for recent files.
+        let unreadable = "case \"$1\" in\n\
+             /proc/*) echo '/proc/1 ';;\n\
+             *) exec /usr/bin/find \"$@\";;\n\
+             esac";
         for (sudo_status, expected, diagnostic) in [
             (0, 0, None),
             (3, 1, Some("RCH_CLEANUP_ACTIVITY_HOLD")),
@@ -2507,12 +2469,15 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             (127, 2, Some("RCH_CLEANUP_ACTIVITY_UNKNOWN")),
             (4, 2, Some("RCH_CLEANUP_ACTIVITY_UNKNOWN")),
         ] {
-            let (bin, path) = activity_guard_stubs(&[(
-                "sudo",
-                &format!(
-                    "printf '%s\\n' \"$1\" \"$#\" \"${{6}}\" >> \"$(dirname \"$0\")/calls\"\nexit {sudo_status}"
+            let (bin, path) = activity_guard_stubs(&[
+                ("find", unreadable),
+                (
+                    "sudo",
+                    &format!(
+                        "printf '%s\\n' \"$1\" \"$#\" \"${{6}}\" >> \"$(dirname \"$0\")/calls\"\nexit {sudo_status}"
+                    ),
                 ),
-            )]);
+            ]);
             let output = std::process::Command::new("sh")
                 .args(["-c", &script, "activity-guard"])
                 .arg(&candidate)
@@ -2553,16 +2518,22 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         let neighbour = parent.join("mirror [a] *-next");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(&neighbour).unwrap();
-        let script = format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_cwds_as_root \"$1\"");
+        let script = format!("{CLEANUP_SOURCE_ACTIVITY_GUARD}\nrch_cleanup_cwds \"$@\"");
+        // The ssh user's own scan and the one through sudo give one verdict.
         let scan = |path: &str| {
-            Command::new("sh")
-                .args(["-c", &script, "root-scan"])
-                .arg(&candidate)
-                .env("PATH", path)
-                .output()
-                .unwrap()
-                .status
-                .code()
+            let [own, as_root] = [&[][..], &["sudo", "-n"]].map(|through: &[&str]| {
+                Command::new("sh")
+                    .args(["-c", &script, "root-scan"])
+                    .arg(&candidate)
+                    .args(through)
+                    .env("PATH", path)
+                    .output()
+                    .unwrap()
+                    .status
+                    .code()
+            });
+            assert_eq!(own, as_root);
+            as_root
         };
         let sleeper = |cwd: &std::path::Path| {
             Command::new("sleep")
@@ -2963,16 +2934,21 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     fn test_build_cleanup_command_releases_the_registry_lock_only_while_claimed() {
         let _guard = test_guard!();
         let command = build_cleanup_command("'/tmp/rch'", REMOTE_RUN_ROOT, 72, 10);
-        // bd-mi576: the claim fences the candidate while it is sized and
-        // removed. Holding the registry lock that long refused every other
-        // admission on the worker.
+        // bd-mi576: the claim fences the candidate while it is checked, sized
+        // and removed. Holding the registry lock that long refused every other
+        // admission on the worker. The transaction gives the lock up itself
+        // (bd-g5rxk), so nothing may come between it and the removal's end.
+        let yielded = command.find("__gc_source_yield\n").unwrap();
+        let checked = command
+            .find("if rch_cleanup_source_activity \"$__gc_candidate\"")
+            .unwrap();
         let claimed = command.find("dir=$__gc_candidate; ").unwrap();
-        let yielded = command.find("__gc_source_yield; ").unwrap();
         let removal = command.find("if rm -rf \"$dir\"").unwrap();
         let retired = command
             .find("if ! rch_cleanup_source_candidate_end \"$dir\"")
             .unwrap();
-        assert!(claimed < yielded && yielded < removal && removal < retired);
+        assert!(yielded < checked && checked < claimed);
+        assert!(claimed < removal && removal < retired);
     }
 
     /// Backdate a fixture directory so the sweep's `-mmin +max_age` filter

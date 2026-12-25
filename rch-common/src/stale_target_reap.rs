@@ -565,6 +565,17 @@ pub fn source_claim_gc_guard_fragment_with_registry(registry: &str) -> String {
 fn source_claim_gate_fragment(registry: &str) -> String {
     const GATE: &str = r#"
 trap '' HUP;
+sync() {
+    # GNU `sync -f` waits for everything unwritten on the file system, which is
+    # mostly other builds' output, while every admission on the worker waits
+    # for the registry lock (bd-g5rxk). Flush only the named record or folder.
+    # The recovery reserve's wrapper names the rch-wkr that runs this sweep,
+    # and all that have the reserve have file-sync too.
+    if [ -n "${RCH_RECOVERY_RESERVE_WKR-}" ] && [ "$#" -eq 2 ] && [ "$1" = -f ]; then
+        "$RCH_RECOVERY_RESERVE_WKR" file-sync sync "$2"; return $?;
+    fi;
+    command sync "$@";
+};
 __gc_source_recent_activity() {
     if __gc_recent_path=$(find "$1" -mmin -"$2" -print -quit); then
         if [ -n "$__gc_recent_path" ]; then return 0; fi;
@@ -698,9 +709,12 @@ __gc_source_yield() {
     # the walk and removal that follow can outlast the nine seconds every
     # other admission on the worker waits for it (bd-mi576). Concurrent
     # sweeps stop waiting for each other's removal too, so a pressure sweep
-    # may measure before another's removal lands. force-resync and
-    # reserve-funded sweeps keep FD8: their native callbacks verify it.
-    [ -n "${__gc_reservation-}" ] && [ -z "${RCH_RECOVERY_RESERVE_FD-}" ] || return 0;
+    # may measure before another's removal lands. force-resync keeps FD8, and
+    # so does a sweep that has spent the reserve (mode exclusive): its native
+    # callbacks verify it. Every other production sweep has a shared lease on
+    # the reserve, whose callbacks never look at FD8 (bd-g5rxk).
+    [ -n "${__gc_reservation-}" ] || return 0;
+    [ -z "${RCH_RECOVERY_RESERVE_FD-}" ] || [ "${RCH_RECOVERY_RESERVE_MODE-}" = shared ] || return 0;
     exec 8>&-; __gc_unlocked=1;
 };
 __gc_source_end() {
@@ -6968,10 +6982,14 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
 lock="$__gc_source_registry/metadata.lock";
 __gc_source_begin "$candidate";
 claim=$__gc_reservation;
-RCH_RECOVERY_RESERVE_FD=9; __gc_source_yield; unset RCH_RECOVERY_RESERVE_FD;
-if flock -n -E 73 "$lock" true; then exit 11; else [ "$?" -eq 73 ]; fi;
-__gc_source_yield;
+RCH_RECOVERY_RESERVE_FD=64;
+for mode in exclusive unknown ""; do
+    RCH_RECOVERY_RESERVE_MODE=$mode; __gc_source_yield;
+    if flock -n -E 73 "$lock" true; then exit 11; else [ "$?" -eq 73 ]; fi;
+done;
+RCH_RECOVERY_RESERVE_MODE=shared; __gc_source_yield;
 flock -n "$lock" true;
+unset RCH_RECOVERY_RESERVE_FD RCH_RECOVERY_RESERVE_MODE;
 rch_claim_record_valid "$claim";
 [ "$(cat "$claim")" = "$candidate" ];
 flock -x "$lock" sh -c ': > "$1"; sleep 1; [ -f "$2" ]' holder "$ready" "$claim" &
