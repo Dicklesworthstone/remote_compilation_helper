@@ -3139,7 +3139,8 @@ pub fn with_gc_recovery_reserve(registry: &str, command: &str) -> String {
 /// the registry's metadata lock, all of these hold:
 /// - it is at least `min_age_minutes` old;
 /// - its record is intact (regular file, digest matches);
-/// - no process has its cwd, root or an open descriptor at or under the path;
+/// - no process has its cwd, root or an open descriptor at or under the path
+///   (from `/proc`, on macOS from the `lsof` listing the sweeps use);
 /// - no process's argv names the path.
 ///
 /// Release is the move to `released/` that `__gc_source_end` performs.
@@ -3170,14 +3171,19 @@ if [ -L "$r/metadata.lock" ]; then printf 'RCH_GC_CLAIMS unsafe-lock\n'; exit 0;
 if ! command -v flock >/dev/null 2>&1; then printf 'RCH_GC_CLAIMS no-flock\n'; exit 0; fi;
 exec 8>"$r/metadata.lock" || exit 1;
 if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
-if [ ! -d /proc/self/fd ]; then printf 'RCH_GC_CLAIMS no-proc\n'; exit 0; fi;
+census=linux;
+if [ ! -d /proc/self/fd ]; then
+  if [ "$(uname -s 2>/dev/null)" = Darwin ]; then census=lsof;
+  else printf 'RCH_GC_CLAIMS no-proc\n'; exit 0; fi;
+fi;
 refs=$(rch_gc_mktemp) && args=$(rch_gc_mktemp) || exit 1;
 trap 'rm -f -- "$refs" "$args"' EXIT;
 # A nonempty prefix is not a complete inventory. Avoid pipelines that mask
 # producer errors and refuse retirement if either capture could be partial.
-if ! __gc_linux_references "$refs" claims; then
+if [ "$census" = lsof ]; then __gc_capture "$refs" lsof -w -n -P -F n && [ -s "$refs" ];
+else __gc_linux_references "$refs" claims; fi || {{
   printf 'RCH_GC_CLAIMS incomplete-handles\n'; exit 0;
-fi;
+}};
 if __gc_capture "$args" ps -ww -eo pid=,args= && [ -s "$args" ]; then :;
 else printf 'RCH_GC_CLAIMS incomplete-processes\n'; exit 0; fi;
 printf 'RCH_GC_CLAIMS ok\n';
@@ -3190,11 +3196,13 @@ for c in "$r"/fc-*.claim; do
   if [ -n "${{RCH_RECOVERY_GC_CLAIM-}}" ] && [ "$n" != "$RCH_RECOVERY_GC_CLAIM" ]; then continue; fi;
   if [ -L "$c" ] || [ ! -f "$c" ]; then why=unsafe-record;
   else
-    m=$(stat -c %Y -- "$c" 2>/dev/null) || m=$now; age=$(( (now - m) / 60 ));
+    # GNU first, then BSD. A time neither can read counts as now, so as young.
+    m=$(stat -c %Y -- "$c" 2>/dev/null || stat -f %m -- "$c" 2>/dev/null) || m=$now;
+    age=$(( (now - m) / 60 ));
     p=$(head -n 1 -- "$c"); d=${{n#*.}}; d=${{d%%.*}}; a=$(sha256sum -- "$c");
     if [ "${{a%% *}}" != "$d" ] || [ -z "$p" ]; then why=unsafe-record;
     elif [ "$age" -lt "$min" ]; then why=young;
-    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{q=ENVIRON["RCH_GC_MATCH_PATH"]; p=q "/"}} index($0,p)==1 || $0==q {{f=1; exit}} END{{print(f?"held":"free")}}' "$refs"); then why=unreadable-handles;
+    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk -v census="$census" 'BEGIN {{q=ENVIRON["RCH_GC_MATCH_PATH"]; p=q "/"}} census=="lsof" {{if (substr($0,1,1)!="n") next; $0=substr($0,2)}} index($0,p)==1 || $0==q {{f=1; exit}} END{{print(f?"held":"free")}}' "$refs"); then why=unreadable-handles;
     elif [ "$h" != free ]; then why=open-handle;
     elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{p=ENVIRON["RCH_GC_MATCH_PATH"]}} index($0,p)>0 {{f=1; exit}} END{{print(f?"held":"free")}}' "$args"); then why=unreadable-processes;
     elif [ "$h" != free ]; then why=live-process;
@@ -8261,14 +8269,127 @@ esac
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "legacy\nargs\n");
     }
 
-    #[cfg(target_os = "linux")]
+    /// bd-mxp3v: a macOS worker has no `/proc` and a BSD `stat`. The sweep left
+    /// every claim of an interrupted removal there, and each fenced its tree
+    /// for good. Stand-ins for `uname`, `stat` and the snapshot worker let this
+    /// run anywhere; the test below runs the real tools on Linux and macOS.
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_claims_are_released_on_a_worker_without_proc() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("claims");
+        std::fs::create_dir(&registry).unwrap();
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let tool = |name: &str, body: &str| {
+            let path = tools.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        tool("uname", "#!/bin/sh\nprintf '%s\\n' \"$RCH_TEST_OS\"\n");
+        tool(
+            "stat",
+            r#"#!/bin/sh
+[ "$1 $2 $3" = '-f %m --' ] || { echo 'stat: illegal option -- c' >&2; exit 1; }
+printf '%s\n' "$RCH_TEST_MTIME"
+"#,
+        );
+        let worker = tool(
+            "rch-wkr",
+            r#"#!/bin/sh
+case "$2" in
+snapshot-probe) printf 'rch-wkr control-capture snapshot v1\n' ;;
+snapshot)
+    out=$4; shift 4
+    case "$*" in
+    'lsof -w -n -P -F n')
+        printf 'p7\nfcwd\nn/unrelated\n%s\n' "$RCH_TEST_HANDLE" > "$out"
+        [ "$RCH_TEST_LSOF" = complete ] ;;
+    ps\ *) printf '123 sleep\n' > "$out" ;;
+    *) exit 125 ;;
+    esac ;;
+*) exit 125 ;;
+esac
+"#,
+        );
+        let record = tmp.path().join("record");
+        std::fs::write(&record, b"/fixture-owned-target\n").unwrap();
+        let digest = Command::new("sha256sum").arg(&record).output().unwrap();
+        assert!(digest.status.success());
+        let digest = String::from_utf8(digest.stdout).unwrap();
+        let digest = digest.split_whitespace().next().unwrap();
+        let name = format!("fc-00000000-0000-4000-8000-000000000001.{digest}.claim");
+        let claim = registry.join(&name);
+        std::fs::rename(record, &claim).unwrap();
+        let command =
+            abandoned_gc_claims_command_with_registry(true, registry.to_str().unwrap(), 360)
+                .replace("/proc/self/fd", "/nonexistent/proc/self/fd");
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let run = |os: &str, lsof: &str, handle: &str, age_minutes: u64| {
+            let output = Command::new("sh")
+                .args(["-c", &command])
+                .env("PATH", &path)
+                .env("RCH_WKR_BIN", &worker)
+                .env("RCH_GC_SCRATCH", tmp.path())
+                .env_remove("RCH_RECOVERY_GC_CLAIM")
+                .env("RCH_TEST_OS", os)
+                .env("RCH_TEST_LSOF", lsof)
+                .env("RCH_TEST_HANDLE", handle)
+                .env("RCH_TEST_MTIME", (now - age_minutes * 60).to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let (status, claims) =
+                parse_gc_claim_reports(&String::from_utf8(output.stdout).unwrap());
+            let verdict = claims
+                .first()
+                .map(|claim| format!("{} {}", claim.verdict, claim.reason));
+            (status.unwrap(), verdict)
+        };
+        let keep = |reason: &str| ("ok".to_string(), Some(format!("keep {reason}")));
+        let free = "n/fixture-owned-target-of-another-build";
+
+        // No census at all, or only the start of one, proves nothing.
+        assert_eq!(
+            run("FreeBSD", "complete", free, 420),
+            ("no-proc".into(), None)
+        );
+        assert_eq!(
+            run("Darwin", "failed", free, 420),
+            ("incomplete-handles".into(), None)
+        );
+        assert_eq!(run("Darwin", "complete", free, 300), keep("young"));
+        for held in ["n/fixture-owned-target", "n/fixture-owned-target/debug"] {
+            assert_eq!(run("Darwin", "complete", held, 420), keep("open-handle"));
+        }
+        assert!(claim.is_file());
+
+        assert_eq!(
+            run("Darwin", "complete", free, 420),
+            ("ok".into(), Some("released abandoned".into()))
+        );
+        assert!(!claim.exists());
+        assert!(registry.join("released").join(name).is_file());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn abandoned_gc_claims_respect_age_integrity_and_live_references() {
         use std::process::{Command, Stdio};
 
         let tmp = tempfile::tempdir().unwrap();
-        let registry = tmp.path().join("claims");
-        let tree = tmp.path().join(".rch-target-w-pool-stranded");
+        // macOS keeps its temporary folder behind a link; lsof prints the real path.
+        let root = tmp.path().canonicalize().unwrap();
+        let registry = root.join("claims");
+        let tree = root.join(".rch-target-w-pool-stranded");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&registry).unwrap();
         let record = format!("{}\n", tree.display());
