@@ -446,13 +446,13 @@ const engineDir = join(repoRoot, "site/engine/pkg");
 function stale(what: string): never {
   throw new Error(`facts: ${what}; run \`bun run wasm\``);
 }
+const sha = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
 /**
  * engine/build.sh's digest of the engine's own code: the SHA-256 of `sha256sum`'s listing ("<hex>  <path>" lines) of
  * site/engine's src/**.rs, Cargo.toml, Cargo.lock and build.rs, in byte order.
  */
 const engineCode = (() => {
   const dir = join(repoRoot, "site/engine");
-  const sha = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
   const files = [
     ...readdirSync(join(dir, "src"), { recursive: true, encoding: "utf8" })
       .filter((f) => f.endsWith(".rs") && statSync(join(dir, "src", f)).isFile())
@@ -477,19 +477,29 @@ export function verifyHookModule(module: WebAssembly.Module) {
     if (!functions.includes(required)) stale(`hook_bg.wasm does not export ${required}`);
 }
 
+/** An older hook can export the same functions while answering commands differently. */
+export function verifyEngineOutputs(name: string, js: Uint8Array, wasm: Uint8Array, jsSha?: string, wasmSha?: string) {
+  if (sha(js) !== jsSha) stale(`${name}.js does not match the engine build record`);
+  if (sha(wasm) !== wasmSha) stale(`${name}_bg.wasm does not match the engine build record`);
+}
+
 /**
  * A package's provenance (engine/build.sh writes it): the newest commit that touched the RCH sources it
- * compiles or models, the commit date, those sources' paths and the digest of the engine's own code.
+ * compiles or models, the date and paths, and SHA-256 digests of the engine code, JS and final WASM.
  */
-function provenance(name: string, file: string, outputs: string[]) {
-  if (![file, ...outputs].every((f) => existsSync(join(engineDir, f)))) stale(`the ${name} engine package is not built`);
-  const [line = "", list = "", code = ""] = readFileSync(join(engineDir, file), "utf8").trim().split("\n");
+function provenance(name: string, file: string) {
+  const jsPath = join(engineDir, `${name}.js`);
+  const wasmPath = join(engineDir, `${name}_bg.wasm`);
+  if (![join(engineDir, file), jsPath, wasmPath].every((f) => existsSync(f))) stale(`the ${name} engine package is not built`);
+  const [line = "", list = "", code = "", jsSha, wasmSha] = readFileSync(join(engineDir, file), "utf8").trim().split("\n");
   const [built = "", date = ""] = line.split(" ");
   const sources = list.split(" ").filter(Boolean);
   if (!/^[0-9a-f]{40}(\+dirty)?$/.test(built) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !sources.length || !/^[0-9a-f]{64}$/.test(code))
     stale(`engine/pkg/${file} is not "<commit> <date>", a line of source paths and the engine code's digest`);
   verifyEngineSource(name, sources, code);
-  if (name === "hook") verifyHookModule(new WebAssembly.Module(readFileSync(join(engineDir, "hook_bg.wasm"))));
+  const wasm = readFileSync(wasmPath);
+  verifyEngineOutputs(name, readFileSync(jsPath), wasm, jsSha, wasmSha);
+  if (name === "hook") verifyHookModule(new WebAssembly.Module(wasm));
   const commit = built.replace(/\+dirty$/, "");
   const now = git("log", "-1", "--format=%H %cs", "--", ...sources);
   if (!now) {
@@ -502,7 +512,7 @@ function provenance(name: string, file: string, outputs: string[]) {
   if (built.endsWith("+dirty")) console.warn(`facts: the ${name} engine was built with uncommitted changes to ${sources.join(" ")} (ALLOW_DIRTY=1); the page names ${commit.slice(0, 8)}.`);
   return { commit, date };
 }
-export const engine = { dir: engineDir, ...provenance("classifier", "source.txt", ["classifier.js", "classifier_bg.wasm"]) };
+export const engine = { dir: engineDir, ...provenance("classifier", "source.txt") };
 
 /**
  * The other packages engine/build.sh makes from the same crate, one per Cargo feature, each fetched only by the
@@ -512,7 +522,7 @@ export const engine = { dir: engineDir, ...provenance("classifier", "source.txt"
 export const ENGINE_PACKAGES = ["hook", "catalog", "rabs", "storm"] as const;
 export type EnginePackage = (typeof ENGINE_PACKAGES)[number];
 export const enginePackages = Object.fromEntries(
-  ENGINE_PACKAGES.map((name) => [name, { wasm: join(engineDir, `${name}_bg.wasm`), ...provenance(name, `${name}.source.txt`, [`${name}.js`, `${name}_bg.wasm`]) }]),
+  ENGINE_PACKAGES.map((name) => [name, { wasm: join(engineDir, `${name}_bg.wasm`), ...provenance(name, `${name}.source.txt`) }]),
 ) as Record<EnginePackage, { wasm: string; commit: string; date: string }>;
 
 /* ---------- The rabs package follows one step of rabsd's live edge ---------- */

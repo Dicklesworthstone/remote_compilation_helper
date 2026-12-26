@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import browserCommands from "../../rch-hook/tests/browser-commands.json";
 import { DOCS } from "./docs";
 import * as F from "./facts";
 import type { Answer } from "./figures/classifier";
@@ -41,6 +42,21 @@ describe("hook source and browser provenance", () => {
   test("a real classifier binary cannot stand in for the hook package", () => {
     const classifierOnly = new WebAssembly.Module(readFileSync(join(F.engine.dir, "classifier_bg.wasm")));
     expect(() => F.verifyHookModule(classifierOnly)).toThrow("hook_bg.wasm does not export hook");
+  });
+  test("the build record binds the JavaScript and WASM even when exports match", () => {
+    const [, , , jsSha, wasmSha] = readFileSync(join(F.engine.dir, "hook.source.txt"), "utf8").split("\n");
+    const js = readFileSync(join(F.engine.dir, "hook.js"));
+    const wasm = readFileSync(F.enginePackages.hook.wasm);
+    F.verifyEngineOutputs("hook", js, wasm, jsSha, wasmSha);
+    expect(() => F.verifyEngineOutputs("hook", js, wasm)).toThrow("hook.js does not match");
+    expect(() => F.verifyEngineOutputs("hook", js, wasm, jsSha)).toThrow("hook_bg.wasm does not match");
+    expect(() => F.verifyEngineOutputs("hook", js.subarray(1), wasm, jsSha, wasmSha)).toThrow("hook.js does not match");
+    // A valid empty custom section changes the bytes without changing the module's interface.
+    const other = new Uint8Array(wasm.length + 3);
+    other.set(wasm);
+    other.set([0, 1, 0], wasm.length);
+    F.verifyHookModule(new WebAssembly.Module(other));
+    expect(() => F.verifyEngineOutputs("hook", js, other, jsSha, wasmSha)).toThrow("hook_bg.wasm does not match");
   });
 });
 
@@ -117,16 +133,38 @@ describe("hook: what Claude Code receives", () => {
       const stdout = result.stdout.toString();
       return stdout ? JSON.parse(stdout) : null;
     };
+    // Send the same requests as rch-hook/tests/protocol.rs to the real binaries and the built WASM.
+    const shared = browserCommands.map((command) =>
+      JSON.stringify({ tool_name: "Bash", tool_input: { command }, session_id: "hook-subprocess-contract", hook_event_name: "PreToolUse" }),
+    );
     const job = "cargo mutants --workspace";
-    for (const command of [
+    const withOptions = [
       "git status", job, "cargo test", "cargo test 2>&1 | tail -40", 'bash -c "cargo check"', "cargo build | xargs echo", "  cargo fmt && cargo test  ",
       // These distinguish the whole shell line from the first build in it.
       "cargo test; echo done", "cargo test || true", "\n\n  cargo build\n", "\ncd app\n\ncargo build\n",
       "cd app\ncargo build > log 2>&1\ntail -3 log", "cargo build | sh; cargo test",
+    ].map((command) => event(command, { timeout: 12345, run_in_background: false }));
+    for (const request of [
+      ...shared,
+      event("cargo test", { timeout: 600000, run_in_background: true, description: "tests", future_field: [1, null] }),
+      JSON.stringify({ tool_name: "Read", tool_input: { command: "cargo build" } }),
+      "",
+      "{not JSON",
+      ...withOptions,
     ]) {
-      const request = event(command, { timeout: 12345, run_in_background: false });
       const demo = reply(request);
-      expect(installed(request, demo.stderr), command).toEqual(demo.stdout ? JSON.parse(demo.stdout) : null);
+      if (request.includes("RCH_REQUIRE_REMOTE")) {
+        expect(demo.outcome, request).toBe("unmodelled");
+        const answer = installed(request).hookSpecificOutput;
+        if (request.includes("cargo build | sh; cargo test")) {
+          expect(answer).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("RCH-E301") });
+        } else {
+          expect(answer).toMatchObject({ permissionDecision: "allow", updatedInput: { command: "rch exec -- RCH_REQUIRE_REMOTE=1 cargo test" } });
+        }
+        continue;
+      }
+      expect(demo.outcome, request).not.toBe("unmodelled");
+      expect(installed(request, demo.stderr), request).toEqual(demo.stdout ? JSON.parse(demo.stdout) : null);
     }
     const supported = event("RCH_REQUIRE_REMOTE=1 cargo test");
     expect(installed(supported).hookSpecificOutput).toMatchObject({

@@ -4798,7 +4798,7 @@ Operational recommendations:
 - Tooling assumptions are strongest for Rust and selected build/test commands.
 - Remote performance gains depend on network + worker capacity + project shape.
 - The fleet dashboard (`dashboard/`) needs Node and a static host (Vercel/Pages); its live path needs a Vercel Blob store and `rchd`'s `[api]` listener on a tailnet.
-- The public documentation / marketing site source lives in `site/` (published at `rch-tool.com`).
+- The [public site](https://rch-tool.com) runs RCH’s classifier and hook preview in the browser. The [site build](site/README.md) checks the source revision and the JavaScript and WebAssembly digests for each demo before rendering.
 
 ---
 

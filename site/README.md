@@ -14,7 +14,9 @@ bun run wasm        # engine/pkg/: RCH's code as WebAssembly (classifier, hook, 
 bun run dev         # build, then preview at http://127.0.0.1:8787
 ```
 
-`bun run build` writes the static site to `out/`, indexes the docs with Pagefind, and checks every internal link, anchor, asset and share card. It stops when the engine in `engine/pkg/` was built from older RCH source, or from older engine code (`engine/src/`, `Cargo.toml`, `Cargo.lock`, `build.rs`), than the checkout now holds (run `bun run wasm`); `bun run wasm` itself refuses RCH sources with uncommitted changes unless `ALLOW_DIRTY=1`.
+`bun run wasm` pins one Git revision for all five packages. It refuses uncommitted RCH sources unless you set `ALLOW_DIRTY=1` for a local preview. Each package records its RCH source revision and SHA-256 digests of the engine code (`engine/src/`, `Cargo.toml`, `Cargo.lock`, `build.rs`), generated JavaScript and final WebAssembly.
+
+`bun run build` checks those records before rendering. If the sources have moved or the JavaScript and WebAssembly come from different builds, run `bun run wasm` again. The build writes the static site to `out/`, indexes the docs with Pagefind, and checks every internal link, anchor, asset and share card.
 
 Git tracks the share cards in `media/share/` and their design digests in `cards.json`. If the build reports stale cards, photograph the affected pages between builds. For example, a release and an error catalog change can affect the home and troubleshooting pages.
 
