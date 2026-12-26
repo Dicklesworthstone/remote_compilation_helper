@@ -1820,7 +1820,8 @@ async fn probe_capabilities(
         capabilities.load_avg_15 = Some(load15);
     }
     let (canonical_root, alias_root) = resolved_topology_roots();
-    let (disk, mounts) = probe_disk_space(&canonical_root, &alias_root);
+    let (disk, mounts, warning) = probe_disk_space(&canonical_root, &alias_root);
+    capabilities.probe_warnings.extend(warning);
     capabilities.disk_mounts_v1 = mounts;
     if let Some((free_gb, total_gb)) = disk.tightest {
         capabilities.disk_free_gb = Some(free_gb);
@@ -4291,13 +4292,27 @@ fn probe_load_average() -> Option<(f64, f64, f64)> {
 /// size "how many concurrent builds fit?". Otherwise a nearly empty 16 GB
 /// tmpfs whose free ratio sits just below a roomy data disk's derates a worker
 /// with terabytes free to zero slots.
+///
+/// The third value is a warning about `/tmp` for the report.
 fn probe_disk_space(
     canonical: &std::path::Path,
     alias: &std::path::Path,
-) -> (DiskSamples, WorkerDiskMounts) {
+) -> (DiskSamples, WorkerDiskMounts, Option<String>) {
     use std::path::Path;
     let roots = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
     let tmp = probe_disk_space_for(Path::new("/tmp"));
+    #[cfg(target_os = "linux")]
+    let (tmp, warning) = match tmp {
+        Some(reading) => {
+            let (reading, warning) = withhold_refused_room(reading, || {
+                reserve_unnamed(Path::new("/tmp"), TEMP_ROOM_CHECK_BYTES)
+            });
+            (Some(reading), warning)
+        }
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let warning = None;
     let build_samples = roots.each_ref().map(|root| root.as_ref().map(|r| r.space));
     let disk = summarize_disk_samples(&build_samples, tmp.as_ref().map(|r| r.space));
     // The reducer keeps the first project root on ties, including identical
@@ -4312,7 +4327,56 @@ fn probe_disk_space(
         tmp: tmp.and_then(|r| r.mount),
         staging: None,
     };
-    (disk, mounts)
+    (disk, mounts, warning)
+}
+
+/// Room that a report checks for in a `/tmp` kept in memory.
+#[cfg(target_os = "linux")]
+const TEMP_ROOM_CHECK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `df` shows what is free on a memory disk, not what this user may still
+/// write there: systemd limits every user of a tmpfs `/tmp` to 80 % of it. A
+/// worker at that limit kept getting builds, and each one was transferred
+/// before its receipt was refused (bd-tq80u). When a small reservation is
+/// refused for want of room, report none as free. Any other error keeps the
+/// reading, and only memory disks are tried: on a drive the reservation could
+/// wait for a stalled device.
+#[cfg(target_os = "linux")]
+fn withhold_refused_room(
+    mut reading: DiskReading,
+    reserve: impl FnOnce() -> rustix::io::Result<()>,
+) -> (DiskReading, Option<String>) {
+    use rustix::io::Errno;
+
+    let in_memory = reading
+        .mount
+        .as_ref()
+        .is_some_and(|mount| mount.fs_type.as_deref() == Some("tmpfs"));
+    let reason = match in_memory.then(reserve) {
+        Some(Err(Errno::DQUOT)) => "this user's limit there is used up",
+        Some(Err(Errno::NOSPC)) => "the memory disk has no room left",
+        _ => return (reading, None),
+    };
+    let shown = std::mem::replace(&mut reading.space.0, 0.0);
+    let warning = format!(
+        "nothing can be written to /tmp: {reason}, although df shows {shown:.1} GB free; \
+         builds stay away until files there are removed"
+    );
+    (reading, Some(warning))
+}
+
+/// Reserve `bytes` in a file without a name. The kernel takes the room back
+/// when the file is closed, so even a killed probe leaves nothing behind.
+#[cfg(target_os = "linux")]
+fn reserve_unnamed(folder: &std::path::Path, bytes: u64) -> rustix::io::Result<()> {
+    use rustix::fs::{FallocateFlags, Mode, OFlags};
+
+    let file = rustix::fs::open(
+        folder,
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::fallocate(&file, FallocateFlags::empty(), 0, bytes)
 }
 
 /// `(free_gb, total_gb)` disk samples reported by the capabilities probe.
@@ -5318,12 +5382,63 @@ mod tests {
     #[test]
     fn disk_mount_probe_reads_real_filesystems() {
         let root = std::path::Path::new("/");
-        let (samples, mounts) = probe_disk_space(root, root);
+        let (samples, mounts, _) = probe_disk_space(root, root);
         assert!(samples.tmp.is_some() && samples.build.is_some());
         assert_eq!(mounts.projects.unwrap().mount_point, "/");
         let tmp = mounts.tmp.unwrap();
         let resolved = std::path::Path::new("/tmp").canonicalize().unwrap();
         assert!(resolved.starts_with(&tmp.mount_point));
+    }
+
+    /// hz2 on 2026-12-26: 3.1 GiB free for `df`, none for the user (bd-tq80u).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_temp_folder_at_the_users_limit_reports_no_free_space() {
+        use rustix::io::Errno;
+
+        let read = |kind: &str| {
+            let row = format!(
+                "Type 1K-blocks Used Avail Use% Mounted on\n{kind} 16039144 12831312 3207832 80% /tmp\n"
+            );
+            parse_df_kb(&row, true).unwrap()
+        };
+        let shown = read("tmpfs").space;
+        for refusal in [Errno::DQUOT, Errno::NOSPC] {
+            let (reading, warning) = withhold_refused_room(read("tmpfs"), || Err(refusal));
+            assert_eq!(reading.space, (0.0, shown.1), "{refusal:?}");
+            assert_eq!(reading.mount.unwrap().mount_point, "/tmp");
+            assert!(warning.unwrap().contains("df shows 3.1 GB free"));
+        }
+        // A worker with room, and one where the check itself does not work.
+        for answer in [Ok(()), Err(Errno::OPNOTSUPP), Err(Errno::ACCESS)] {
+            let (reading, warning) = withhold_refused_room(read("tmpfs"), || answer);
+            assert_eq!((reading.space, warning), (shown, None), "{answer:?}");
+        }
+        // A drive is never asked: the reservation could wait for it.
+        let (reading, warning) = withhold_refused_room(read("ext4"), || panic!("asked a drive"));
+        assert_eq!((reading.space, warning), (shown, None));
+    }
+
+    /// The kernel refuses at once what is larger than the whole memory disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_memory_disk_refuses_a_reservation_larger_than_itself() {
+        let folder = std::path::Path::new("/dev/shm");
+        let Some(reading) = probe_disk_space_for(folder) else {
+            println!("SKIP: no /dev/shm here");
+            return;
+        };
+        let size = rustix::fs::statvfs(folder).unwrap();
+        let bytes = size.f_blocks * size.f_frsize;
+        let kind = reading.mount.as_ref().and_then(|m| m.fs_type.clone());
+        if kind.as_deref() != Some("tmpfs") || bytes == 0 {
+            println!("SKIP: /dev/shm is no memory disk with a size");
+            return;
+        }
+        let (reading, warning) =
+            withhold_refused_room(reading, || reserve_unnamed(folder, bytes + size.f_frsize));
+        assert_eq!(reading.space.0, 0.0);
+        assert!(warning.unwrap().contains("no room left"));
     }
 
     #[cfg(target_os = "linux")]

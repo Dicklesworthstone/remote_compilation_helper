@@ -328,6 +328,17 @@ only 2 GB, the same as for new builds, unless the worker was bypassed because
 keep a worker with a small tmpfs out until space is freed there or you run
 `rch workers enable <worker-id>`.
 
+**`/tmp` in memory with a limit per user:** systemd lets each user fill at most
+80 % of a tmpfs `/tmp`. At that limit nothing can be written there, although `df`
+still shows free space. Workers newer than 2.1.52 try a 16 MB reservation in such a
+`/tmp` for every report. When it is refused they report 0 GB free, builds stay
+away, and `rch workers probe <worker-id>` shows the reason as a warning. The worker
+takes builds again by itself once files there are gone. To see who holds the room:
+
+```bash
+ssh worker 'du -xsk /tmp/* 2>/dev/null | sort -rn | head'
+```
+
 The recovery inventory also queries every installed Rust toolchain. A manual
 worker probe can succeed while the daemon's shorter recovery probe times out.
 If logs show that timeout, measure the complete inventory and give it enough
