@@ -1991,6 +1991,7 @@ where
     let mut predecessor_deadline = None;
     let mut holder = Some(holder);
     let mut found = None;
+    let mut last_refusal = None;
     loop {
         // A recovery or competing claimant may take the flock between
         // probes. Do not give that second lock wait the full build timeout.
@@ -1998,8 +1999,9 @@ where
             .unwrap_or(deadline)
             .saturating_duration_since(tokio::time::Instant::now());
         let error = match claim(remaining).await {
+            Ok(guard) => return Ok(guard),
             Err(error) if error.is::<crate::transfer::SourcePairOccupied>() => error,
-            result => return result,
+            Err(error) => refusal_before_timeout(error, last_refusal.take())?,
         };
         // A dispatcher can keep tens of thousands of journals, so the search
         // runs beside the wait and must never prolong it by much.
@@ -2029,6 +2031,26 @@ where
                  retirement within the wait{holder}"
             ))));
         }
+        last_refusal = Some(error);
+    }
+}
+
+/// The end of a wait can cut its last probe off. That timeout says less than
+/// the refusal before it, which named an unfinished owner, so go on with that
+/// refusal and add the timeout to it. Any other error stands, and so does a
+/// timeout that carries a storage fault of the worker.
+pub(super) fn refusal_before_timeout(
+    error: anyhow::Error,
+    last_refusal: Option<anyhow::Error>,
+) -> anyhow::Result<anyhow::Error> {
+    match last_refusal {
+        Some(refusal)
+            if error.is::<crate::transfer::SourceAuthorityBusy>()
+                && crate::transfer::find_remote_upload_disk_full(&error).is_none() =>
+        {
+            Ok(refusal.context(format!("{error:#}")))
+        }
+        _ => Err(error),
     }
 }
 
@@ -7778,6 +7800,70 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 |job| format!("within the wait. {job}: "),
             );
             assert!(error.contains(&named), "{error}");
+        }
+    }
+
+    /// Seen in a trial with real programs: the last probe had 105 ms left, and
+    /// its timeout hid the unfinished owner, the job and the way out.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_off_last_probe_does_not_hide_the_unfinished_owner() {
+        use crate::transfer::{RemoteUploadDiskFull, SourceAuthorityBusy, SourcePairOccupied};
+        for (case, unfinished_first, keeps_owner) in [
+            ("timeout", true, true),
+            // Nobody named an owner, so the lock was held all the time.
+            ("timeout", false, false),
+            ("storage fault", true, false),
+            ("lost connection", true, false),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut probes = 0;
+            let error = wait_for_source_pair_predecessor(
+                &WorkerId::new("pair-wait"),
+                Duration::from_secs(600),
+                Duration::from_secs(60),
+                || Some("Job rchw-1 holds the folder".to_owned()),
+                |remaining| {
+                    probes += 1;
+                    let refused = unfinished_first && probes == 1;
+                    async move {
+                        if refused {
+                            return Err(anyhow::Error::new(SourcePairOccupied(
+                                SOURCE_PAIR_UNFINISHED_OWNER.to_owned(),
+                            )));
+                        }
+                        tokio::time::sleep(remaining).await;
+                        let late = anyhow::Error::new(SourceAuthorityBusy(
+                            "timed out waiting for source-authority locks".to_owned(),
+                        ));
+                        Err(match case {
+                            "timeout" => late,
+                            "storage fault" => late.context(RemoteUploadDiskFull {
+                                worker_id: "pair-wait".to_owned(),
+                                roots: vec!["/var/tmp".to_owned()],
+                            }),
+                            _ => anyhow::anyhow!("lost connection"),
+                        })
+                    }
+                },
+            )
+            .await
+            .err()
+            .expect("no probe grants the lock");
+            assert_eq!(error.is::<SourcePairOccupied>(), keeps_owner, "{error:#}");
+            assert_eq!(
+                crate::transfer::find_remote_upload_disk_full(&error).is_some(),
+                case == "storage fault",
+                "{error:#}"
+            );
+            let text = format!("{error:#}");
+            assert_eq!(
+                text.contains("within the wait. Job rchw-1 holds the folder: timed out waiting"),
+                keeps_owner,
+                "{text}"
+            );
+            assert_eq!(text.contains(SOURCE_PAIR_UNFINISHED_OWNER), keeps_owner);
+            let waited = if unfinished_first { 60 } else { 600 };
+            assert_eq!(start.elapsed(), Duration::from_secs(waited), "{case}");
         }
     }
 
