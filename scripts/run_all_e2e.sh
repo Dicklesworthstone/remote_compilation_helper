@@ -36,7 +36,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PROJECT_ROOT
 
-# shellcheck disable=SC1091
+# shellcheck source=lib/e2e_common.sh
 source "$SCRIPT_DIR/lib/e2e_common.sh"
 
 FILTER='*'
@@ -62,13 +62,13 @@ done
 OS_LABEL="$(printf '%s' "${RUNNER_OS:-$(uname -s)}" | tr '[:upper:]' '[:lower:]')"
 TEST_LOGS_DIR="$PROJECT_ROOT/target/test-logs"
 
-# Discover e2e scripts (sorted, deterministic), excluding the top-level wrapper
-# `e2e_test.sh` which delegates to `e2e_pipeline.sh` and would duplicate it.
-mapfile -t ALL_SCRIPTS < <(find "$PROJECT_ROOT/scripts" -maxdepth 1 -name 'e2e_*.sh' ! -name 'e2e_test.sh' -printf '%f\n' | sort)
-
-# Apply the filter (glob match on basename).
+# The shell glob lists scripts in order even on Bash 3 and BSD find hosts.
+# Exclude the wrapper that would duplicate e2e_pipeline.sh.
 SELECTED=()
-for s in "${ALL_SCRIPTS[@]}"; do
+for path in "$SCRIPT_DIR"/e2e_*.sh; do
+    [[ -f "$path" && ! -L "$path" ]] || continue
+    s=${path##*/}
+    [[ "$s" != e2e_test.sh ]] || continue
     # shellcheck disable=SC2053
     if [[ "$s" == $FILTER ]]; then
         SELECTED+=("$s")
@@ -86,6 +86,9 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
 fi
 
 mkdir -p "$OUT_DIR" "$TEST_LOGS_DIR"
+# The child runs in the project root even when the caller supplied a
+# relative --out from another directory.
+OUT_DIR="$(CDPATH='' cd -- "$OUT_DIR" && pwd)"
 
 # JSON string escaper (small, dependency-free).
 json_str() {
@@ -107,14 +110,15 @@ for script in "${SELECTED[@]}"; do
 
     e2e_log "running ${script} (os=${OS_LABEL})"
 
-    # Marker so we can attribute target/test-logs JSONL produced by this run
-    # (scripts using test_lib.sh / remediation_e2e.sh write there, not RCH_E2E_LOG).
-    marker="$(mktemp)"
+    # Invalidate any previous pass before launch. The running status also
+    # timestamps the start for suites writing into target/test-logs.
+    printf '{"script":"%s","os":"%s","status":"running"}\n' \
+        "$(json_str "$script")" "$(json_str "$OS_LABEL")" >"$status_file"
 
     start_ms="$(e2e_now_ms)"
     set +e
     (
-        cd "$PROJECT_ROOT"
+        cd "$PROJECT_ROOT" || exit 1
         RCH_E2E_LOG="$log_jsonl" RCH_E2E_VERBOSE="${RCH_E2E_VERBOSE:-0}" \
             bash "scripts/${script}"
     ) >"$build_log" 2>&1
@@ -127,9 +131,8 @@ for script in "${SELECTED[@]}"; do
     if [[ -d "$TEST_LOGS_DIR" ]]; then
         while IFS= read -r -d '' produced; do
             cp -f "$produced" "$OUT_DIR/${slug}.$(basename "$produced")" 2>/dev/null || true
-        done < <(find "$TEST_LOGS_DIR" -name '*.jsonl' -newer "$marker" -print0 2>/dev/null)
+        done < <(find "$TEST_LOGS_DIR" -name '*.jsonl' -newer "$status_file" -print0 2>/dev/null)
     fi
-    rm -f "$marker"
 
     case "$exit_code" in
         0) status="pass"; pass_count=$(( pass_count + 1 )) ;;

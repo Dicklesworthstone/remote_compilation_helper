@@ -34,7 +34,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PROJECT_ROOT
 
-E2E_SKIP_EXIT=4
+# shellcheck source=lib/e2e_common.sh
+source "$SCRIPT_DIR/lib/e2e_common.sh"
 BEAD_ID="bd-session-history-remediation-ocv9i.13.4"
 RUN_ID="run-$(date -u '+%Y%m%d%H%M%S')-$$-${RANDOM}"
 for arg in "$@"; do
@@ -82,18 +83,6 @@ emit() {
     esac
 }
 
-now_ms() {
-    local ms seconds fraction
-    # A clock adjustment between admission and execution can otherwise
-    # make a phase negative. Linux exposes elapsed seconds and hundredths.
-    if [[ -r /proc/uptime ]] && IFS='. ' read -r seconds fraction _ </proc/uptime; then
-        printf '%s\n' "$((10#$seconds * 1000 + 10#$fraction * 10))"
-        return
-    fi
-    ms=$(date +%s%3N)
-    if [[ "$ms" =~ ^[0-9]+$ ]]; then printf '%s\n' "$ms"; else printf '%s000\n' "$(date +%s)"; fi
-}
-
 command -v jq >/dev/null 2>&1 || {
     echo "jq unavailable; skipping" >&2
     exit "$E2E_SKIP_EXIT"
@@ -133,9 +122,9 @@ envelope() {
 }
 
 # --- capabilities: reason-code families + policies -------------------------
-t0=$(now_ms)
+t0=$(e2e_now_ms)
 json="$(discovery capabilities --json | envelope capabilities)" || json=""
-dur=$(($(now_ms) - t0))
+dur=$(($(e2e_now_ms) - t0))
 if [[ -n "$json" ]]; then
     verdict="$(printf '%s' "$json" | jq -r '
         (.data // {}) as $data
@@ -158,9 +147,9 @@ else
 fi
 
 # --- robot-docs guide: remediation workflows -------------------------------
-t0=$(now_ms)
+t0=$(e2e_now_ms)
 json="$(discovery robot-docs guide --json | envelope "robot-docs guide")" || json=""
-dur=$(($(now_ms) - t0))
+dur=$(($(e2e_now_ms) - t0))
 if [[ -n "$json" ]]; then
     verdict="$(printf '%s' "$json" | jq -r '
         ((.data.remediation_workflows // []) | map(.id // empty)) as $ids
@@ -188,14 +177,14 @@ check_help_json() {
     shift
     local path_label="${*}"
     local t0 dur got
-    t0=$(now_ms)
+    t0=$(e2e_now_ms)
     got="$(discovery --help-json "$@" | jq -ser '
         select(length == 1) | .[0] |
         select((.version | type == "string") and
                ([.arguments,.global_flags,.subcommands] | all(type == "array"))) |
         .name // empty
     ' 2>/dev/null)" || got=""
-    dur=$(($(now_ms) - t0))
+    dur=$(($(e2e_now_ms) - t0))
     if [[ "$got" == "$leaf" ]]; then
         emit "$path_label" "help-json" "pass" "" "$dur" "resolved leaf=$got"
     else
@@ -210,10 +199,10 @@ check_help_json "status" "fleet" "status"
 check_help_json "self-test" "self-test"
 
 # --- check: degraded and not_ready are valid answers with nonzero exits ----
-t0=$(now_ms)
+t0=$(e2e_now_ms)
 check_exit=0
 json="$(discovery check --json)" || check_exit=$?
-dur=$(($(now_ms) - t0))
+dur=$(($(e2e_now_ms) - t0))
 if printf '%s' "$json" | envelope check | jq -e --argjson rc "$check_exit" '
     .data.exit_code == $rc and $rc <= 2 and .data.status == ["ready","degraded","not_ready"][$rc]
 ' >/dev/null; then
@@ -272,16 +261,16 @@ check_literal() {
     local -a client=(env -i "HOME=$dir" "XDG_RUNTIME_DIR=$dir" "TMPDIR=$dir"
         "RCH_SOCKET_PATH=$dir/unused.sock" PATH=/usr/bin:/bin NO_COLOR=1 RUST_LOG=off
         "RCH_REQUIRE_REMOTE=$require" "RCH_FORCE_REMOTE=$force" "$RCH_BIN" --no-self-healing --json)
-    start=$(now_ms)
+    start=$(e2e_now_ms)
     (cd "$dir" && "${client[@]}" admit "$@" -- "$program" "${args[@]}") \
         >"$dir/preview" 2>"$dir/preview.stderr" || preview_rc=$?
-    preview_end=$(now_ms)
+    preview_end=$(e2e_now_ms)
     if [[ "$preview_rc" != 0 || -e "$dir/report-$nonce" ]] || grep -Fq "$nonce" "$dir/preview.stderr"; then
         reason=preview
     fi
     (cd "$dir" && "${client[@]}" exec "$@" -- "$program" "${args[@]}") \
         >"$dir/receipt" 2>"$dir/stderr" || rc=$?
-    elapsed=$(($(now_ms) - start))
+    elapsed=$(($(e2e_now_ms) - start))
     # Count whole marker lines. The probe also echoes the nonce inside argv.
     preview_markers=$(grep -Fxc "$marker" "$dir/preview.stderr" || true)
     exec_markers=$(grep -Fxc "$marker" "$dir/stderr" || true)

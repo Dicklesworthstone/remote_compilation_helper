@@ -11,13 +11,19 @@ e2e_timestamp() {
 }
 
 e2e_now_ms() {
-    if date +%s%3N >/dev/null 2>&1; then
-        date +%s%3N
+    # For elapsed durations only. Linux exposes monotonic seconds and
+    # hundredths, unaffected by adjustments to the wall clock.
+    local ms seconds fraction
+    if [[ -r /proc/uptime ]] && IFS='. ' read -r seconds fraction _ </proc/uptime; then
+        printf '%s\n' "$((10#$seconds * 1000 + 10#$fraction * 10))"
         return
     fi
-    local seconds
-    seconds="$(date +%s)"
-    printf '%s000' "$seconds"
+    # Some BSD dates exit successfully but print the unsupported directive.
+    if ms=$(date +%s%3N 2>/dev/null) && [[ "$ms" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$ms"
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
 }
 
 e2e_log() {
