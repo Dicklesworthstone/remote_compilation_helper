@@ -381,7 +381,14 @@ USAGE:
     Check,
 
     /// Inspect, follow, cancel or retrieve an existing durable job (never replay it)
+    ///
+    /// Without a subcommand: every job that is not settled, and the settled
+    /// jobs of the last 24 hours, without their recovery data.
     Jobs {
+        /// List every job ever kept, with its recovery data (can be hundreds of megabytes)
+        #[arg(long)]
+        all: bool,
+
         #[command(subcommand)]
         action: Option<commands::jobs::JobsAction>,
     },
@@ -2850,7 +2857,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
             } => handle_status(workers, jobs, fleet, remediation, &ctx).await,
             Commands::Check => commands::check(&ctx).await,
             Commands::Queue { watch, follow } => commands::queue_status(watch, follow, &ctx).await,
-            Commands::Jobs { action } => commands::jobs::run(action, &ctx).await,
+            Commands::Jobs { all, action } => commands::jobs::run(action, all, &ctx).await,
             Commands::Cancel {
                 build_id,
                 all,
@@ -3631,6 +3638,7 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             "queue_depth":{"type":"integer"}, "workers_total":{"type":"integer"},
             "slots_available":{"type":"integer"}, "slots_total":{"type":"integer"}
         }),
+        // The counts are not required: `jobs --all` has every job instead.
         "jobs" | "jobs pending" => json!({
             "complete":{"type":"boolean"}, "jobs":{"type":"array"}, "journal_errors":{"type":"array"}
         }),

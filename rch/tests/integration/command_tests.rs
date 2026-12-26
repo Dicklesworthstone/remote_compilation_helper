@@ -2510,7 +2510,14 @@ fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Re
         journals.push((id, lease.identity.local_wrapper_id, path, snapshot, bytes));
     }
     for format in ["json", "toon"] {
+        // These jobs were settled long ago: the plain listing only counts them.
         let (listing, data) = run(format, &[])?;
+        assert_eq!(data["complete"], true, "{listing}");
+        assert!(data["jobs"].as_array().context("missing jobs")?.is_empty());
+        for key in ["older_settled_count", "retained_evidence_count"] {
+            assert_eq!(data[key].as_f64(), Some(7.0), "{key} {listing}");
+        }
+        let (listing, data) = run(format, &["--all"])?;
         assert_eq!(data["complete"], true, "{listing}");
         for (id, wrapper, path, snapshot, bytes) in &journals {
             let digits = id.to_string();
