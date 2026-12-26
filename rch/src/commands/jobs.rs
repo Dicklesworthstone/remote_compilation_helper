@@ -100,6 +100,11 @@ pub enum JobsAction {
         /// Emit the original opt-in invocation's retained Cargo JSON on stdout
         #[arg(long)]
         cargo_json: bool,
+        /// Give up outstanding results when the original --result-dest has
+        /// disappeared or changed device. Records failed delivery (102) and
+        /// releases the completed worker attempt. This cannot be undone.
+        #[arg(long, conflicts_with_all = ["cargo_json", "daemon_managed"])]
+        abandon_lost_results: bool,
         /// Internal daemon admission: stdin lifetime and SSH foreground support.
         #[arg(long, hide = true, action = clap::ArgAction::Set)]
         daemon_managed: Option<bool>,
@@ -1554,6 +1559,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             // Report the recorded identity even for an unfinished attempt.
             // Only attach/recover can supply a reconciled terminal report.
             let mut report = job_observation(&lease);
+            if let Some(reason) = crate::hook::abandoned_result_destination(&lease) {
+                report["abandoned_result_destination"] = reason.into();
+            }
             report["job_result"] = json!(crate::hook::retained_job_result(&lease));
             report["daemon_exit_code"] = json!(crate::hook::recorded_daemon_exit(&lease));
             report["cancelled"] = crate::hook::cancelled_build(&lease).into();
@@ -1576,7 +1584,31 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         JobsAction::Recover {
             wrapper_id,
             timeout_secs,
+            abandon_lost_results: true,
+            ..
+        } => {
+            // Never route this request through a live wrapper's .recover
+            // mailbox or an unrelated no-recipe cancellation/settlement.
+            let writer = DurableLeaseWriter::load(&wrapper_id)?;
+            validate_automatic_recovery_owner(&writer.snapshot())?;
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(86400));
+            let (code, recovered) = within_job_deadline(
+                deadline,
+                "lost result destination settlement",
+                crate::hook::recover_job(&writer, true),
+            )
+            .await?;
+            return emit(
+                ctx,
+                "jobs recover",
+                &recovered.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
+            );
+        }
+        JobsAction::Recover {
+            wrapper_id,
+            timeout_secs,
             cargo_json,
+            abandon_lost_results: false,
             daemon_managed: _,
             daemon_local_only,
             daemon_pre_admission,
@@ -1717,7 +1749,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 let (code, recovered_writer) = within_job_deadline(
                     deadline,
                     "terminal source cancellation reconciliation (retry the same journal)",
-                    crate::hook::recover_job(&writer),
+                    crate::hook::recover_job(&writer, false),
                 )
                 .await?;
                 emit(
@@ -1989,7 +2021,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let (code, recovered_writer) = within_job_deadline(
                 deadline,
                 "artifact recovery (use the retained journal for same-id retry)",
-                crate::hook::recover_job(&writer),
+                crate::hook::recover_job(&writer, false),
             )
             .await?;
             emit(
@@ -2384,6 +2416,25 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn abandoning_lost_results_requires_manual_recovery_without_cargo_json() {
+        use clap::Parser;
+        let command = [
+            "rch",
+            "jobs",
+            "recover",
+            "wrapper",
+            "--abandon-lost-results",
+        ];
+        assert!(crate::Cli::try_parse_from(command).is_ok());
+        for conflict in [&["--cargo-json"][..], &["--daemon-managed", "false"]] {
+            assert!(
+                crate::Cli::try_parse_from(command.into_iter().chain(conflict.iter().copied()))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -3953,6 +4004,7 @@ mod tests {
                     wrapper_id: std::env::var(CHILD_WRAPPER).unwrap(),
                     timeout_secs: if case == "timeout" { 1 } else { 5 },
                     cargo_json: false,
+                    abandon_lost_results: false,
                     daemon_managed: None,
                     daemon_local_only: false,
                     daemon_pre_admission: false,
@@ -4178,6 +4230,7 @@ mod tests {
                     wrapper_id,
                     timeout_secs: 5,
                     cargo_json: false,
+                    abandon_lost_results: false,
                     daemon_managed: Some(false),
                     daemon_local_only: true,
                     daemon_pre_admission: false,

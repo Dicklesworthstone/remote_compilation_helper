@@ -1688,6 +1688,7 @@ mod tests {
             let recovered = reopen(&lease, &wrapper).await;
             let exit = Box::pin(recover_owned_job_with_daemon(
                 &recovered.writer,
+                false,
                 async |request: &str| {
                     requests.push(request.to_owned());
                     Ok(format!("HTTP/1.1 200 OK\r\n\r\n{completed}"))

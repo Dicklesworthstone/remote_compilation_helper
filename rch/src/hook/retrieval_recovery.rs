@@ -123,6 +123,10 @@ pub(crate) struct RecoveryRecipe {
     /// may deliver only into that same directory, never a replacement at its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result_destination: Option<JobResultDestination>,
+    /// Optional receipt, recorded atomically with failed delivery. It is never
+    /// permission to skip a worker probe, publish elsewhere or repeat a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    abandoned_result_destination_v1: Option<LostDestination>,
     /// Declared before worker mutation. A complete, same-plan receipt is
     /// required before execution; recovery never repeats output preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,7 +276,48 @@ pub(crate) struct JobResultDestination {
     owner: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LostDestination {
+    Missing,
+    DeviceChanged,
+}
+
 impl JobResultDestination {
+    #[cfg(not(unix))]
+    fn loss(&self) -> Option<LostDestination> {
+        None
+    }
+
+    /// Diagnose only the two cases in which an operator may elect to give up
+    /// delivery. This is deliberately separate from publication verification.
+    /// A missing ancestor, symlink, permission problem or an inconclusive
+    /// observation must never be treated as evidence of a lost destination.
+    #[cfg(unix)]
+    fn loss(&self) -> Option<LostDestination> {
+        use std::os::unix::fs::MetadataExt;
+        if self.owner != rustix::process::geteuid().as_raw() {
+            return None;
+        }
+        match std::fs::symlink_metadata(&self.root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = self.root.parent()?;
+                let metadata = std::fs::symlink_metadata(parent).ok()?;
+                (metadata.is_dir()
+                    && metadata.dev() == self.device
+                    && parent.canonicalize().ok()? == parent)
+                    .then_some(LostDestination::Missing)
+            }
+            Ok(metadata) if metadata.dev() != self.device => (metadata.is_dir()
+                && metadata.ino() == self.inode
+                && metadata.uid() == self.owner
+                && metadata.mode() & 0o022 == 0
+                && self.root.canonicalize().ok()? == self.root)
+                .then_some(LostDestination::DeviceChanged),
+            _ => None,
+        }
+    }
+
     pub(crate) fn resolve(root: &Path) -> anyhow::Result<Self> {
         anyhow::ensure!(
             root.is_absolute()
@@ -689,6 +734,37 @@ struct InitialJobDelivery<'a> {
     terminal: bool,
 }
 
+/// A dead wrapper need not have written an initial job result. Show the
+/// separate decision only on its own acknowledged, failed delivery.
+pub(crate) fn abandoned_result_destination(lease: &DurableJobLease) -> Option<&'static str> {
+    let recipe = lease.recovery.as_ref()?;
+    let reason =
+        LostDestination::deserialize(recipe.get("abandoned_result_destination_v1")?).ok()?;
+    if !lease.has_supported_schema()
+        || !lease.terminal_acknowledged
+        || lease.state != rch_common::job_identity::JobLifecycleState::Finished
+        || lease.exit_code != Some(EXIT_ARTIFACT_TRANSFER_FAILED)
+        || recipe["version"] != 2
+        || recipe["kind"] != "job"
+        || recipe["wrapper_id"].as_str()? != lease.identity.local_wrapper_id
+        || recipe["build_id"].as_u64()? != lease.identity.remote_build_id?
+        || recipe["worker"]["id"].as_str()? != lease.worker_id.as_deref()?
+        || recipe["returned"] != EXIT_ARTIFACT_TRANSFER_FAILED
+        || recipe["retired"] != true
+        || !recipe["result_destination"].is_object()
+        || !recipe["phases"]
+            .as_array()?
+            .iter()
+            .any(|phase| phase["complete"] == false)
+    {
+        return None;
+    }
+    Some(match reason {
+        LostDestination::Missing => "missing",
+        LostDestination::DeviceChanged => "device_changed",
+    })
+}
+
 /// Read only the small decision and existing phase checkpoints. In particular
 /// this never opens a publication journal, reads outputs, or grants recovery.
 /// Missing or contradictory observations remain unknown, including old 102s.
@@ -816,7 +892,38 @@ pub(crate) fn retained_job_result(lease: &DurableJobLease) -> Option<serde_json:
 }
 
 impl RecoveryRecipe {
+    fn lost_result_destination(&self) -> Option<LostDestination> {
+        if !self.prepared
+            || !self.execution_started
+            || self.preparation_cancelled
+            || self.source_cancellation_settled.is_some()
+            || self.sources_released
+            || self.retired
+            || self.returned.is_some()
+            || !self
+                .phases
+                .iter()
+                .any(|phase| !phase.complete && phase.missing_result.is_none())
+        {
+            return None;
+        }
+        self.validate_result_destination_contract().ok()?;
+        self.result_destination.as_ref()?.loss()
+    }
+
     fn validate_operation(&self) -> anyhow::Result<()> {
+        if self.abandoned_result_destination_v1.is_some() {
+            anyhow::ensure!(
+                self.result_destination.is_some()
+                    && self.kind == Some(CompilationKind::Job)
+                    && self.execution_started
+                    && !self.preparation_cancelled
+                    && self.exit_code.is_some()
+                    && self.returned == Some(EXIT_ARTIFACT_TRANSFER_FAILED)
+                    && self.phases.iter().any(|phase| !phase.complete),
+                "abandoned destination contradicts the recorded job delivery"
+            );
+        }
         let Some(sync) = &self.source_sync else {
             anyhow::ensure!(self.version == 2, "unsupported recovery operation version");
             return Ok(());
@@ -1223,7 +1330,8 @@ impl RecoveryRecipe {
     }
 
     fn retain_failed_delivery_evidence(&self) -> bool {
-        result_recovery::has_missing_results(self)
+        self.abandoned_result_destination_v1.is_some()
+            || result_recovery::has_missing_results(self)
             || (self.go_coverage_capture.as_ref().is_some_and(|capture| {
                 capture.present() == Some(true) || capture.rejection().is_some()
             }) && self
@@ -2352,6 +2460,7 @@ impl RecoverySession {
             staging_released: false,
             project_root,
             result_destination: None,
+            abandoned_result_destination_v1: None,
             fresh_job_results: None,
             kind: None,
             expected_triple: String::new(),
@@ -2693,6 +2802,7 @@ impl RecoverySession {
             staging_released: false,
             project_root,
             result_destination: None,
+            abandoned_result_destination_v1: None,
             fresh_job_results: None,
             kind: delivery_kind,
             expected_triple: pinned_triple
@@ -4918,7 +5028,7 @@ impl RecoverySession {
             } else {
                 payload
             };
-            self.persist_returned(exit, Some(initial))
+            self.persist_returned(exit, Some(initial), None)
         } else {
             let mut next = recipe.clone();
             next.initial_job_delivery = Some(initial);
@@ -4927,13 +5037,23 @@ impl RecoverySession {
     }
 
     pub(crate) fn returned(&mut self, exit: i32) -> anyhow::Result<()> {
-        self.persist_returned(exit, None)
+        self.persist_returned(exit, None, None)
+    }
+
+    fn abandon_lost_results(&mut self, observed: LostDestination) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.exit_code.is_some()
+                && self.recipe.lost_result_destination() == Some(observed),
+            "job completion or destination loss is no longer confirmed; delivery retained"
+        );
+        self.persist_returned(EXIT_ARTIFACT_TRANSFER_FAILED, None, Some(observed))
     }
 
     fn persist_returned(
         &mut self,
         exit: i32,
         initial: Option<serde_json::Value>,
+        abandoned: Option<LostDestination>,
     ) -> anyhow::Result<()> {
         self.recipe.validate_go_delivery(Some(exit))?;
         anyhow::ensure!(
@@ -5003,6 +5123,9 @@ impl RecoverySession {
         );
         let mut next_recipe = self.recipe.clone();
         next_recipe.returned = Some(exit);
+        if let Some(reason) = abandoned {
+            next_recipe.abandoned_result_destination_v1 = Some(reason);
+        }
         if initial.is_some() {
             next_recipe.initial_job_delivery = initial;
         }
@@ -6383,9 +6506,14 @@ async fn cancel_source_grant(mut session: RecoverySession, exit: i32) -> anyhow:
 /// Recollect the admitted command's outputs; no execution path is reachable.
 pub(crate) async fn recover_job(
     writer: &DurableLeaseWriter,
+    abandon_lost_results: bool,
 ) -> anyhow::Result<(i32, DurableLeaseWriter)> {
-    let owned = recovery_owner::claim(writer).await?;
-    let exit = Box::pin(recover_owned_job(&owned)).await?;
+    let owned = if abandon_lost_results {
+        recovery_owner::claim_journal(writer).await?
+    } else {
+        recovery_owner::claim(writer).await?
+    };
+    let exit = Box::pin(recover_owned_job(&owned, abandon_lost_results)).await?;
     owned
         .recovery_ownership
         .as_ref()
@@ -6451,10 +6579,13 @@ async fn recover_owned_job_locally_with_daemon(
     Ok(exit)
 }
 
-async fn recover_owned_job(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
+async fn recover_owned_job(
+    writer: &DurableLeaseWriter,
+    abandon_lost_results: bool,
+) -> anyhow::Result<i32> {
     // The recipe is reloaded after claim. Persist extensions before collection
     // so a subsequent retry keeps them even without the invocation config.
-    if !writer.snapshot().terminal_acknowledged {
+    if !abandon_lost_results && !writer.snapshot().terminal_acknowledged {
         let config = crate::config::load_config()?;
         let mut session = RecoverySession {
             recipe: load_recipe(writer)?,
@@ -6470,6 +6601,7 @@ async fn recover_owned_job(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
     let mut socket = None;
     Box::pin(recover_owned_job_with_daemon(
         writer,
+        abandon_lost_results,
         async |command: &str| {
             if socket.is_none() {
                 socket = Some(crate::commands::jobs::job_daemon_socket(
@@ -6501,7 +6633,7 @@ pub(crate) async fn recover_job_cargo_json(
             "Cargo JSON recovery requires the original admitted opt-in named-binary invocation"
         );
     }
-    let exit = Box::pin(recover_owned_job(writer)).await?;
+    let exit = Box::pin(recover_owned_job(writer, false)).await?;
     // Keep the same namespace and lock through acknowledgement and readback.
     let recipe = load_recipe(writer)?;
     let lease = writer.snapshot();
@@ -6571,7 +6703,7 @@ async fn recover_job_with_daemon(
     daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<i32> {
     let owned = recovery_owner::claim(writer).await?;
-    let exit = Box::pin(recover_owned_job_with_daemon(&owned, daemon)).await?;
+    let exit = Box::pin(recover_owned_job_with_daemon(&owned, false, daemon)).await?;
     owned
         .recovery_ownership
         .as_ref()
@@ -6732,9 +6864,10 @@ fn publication_failure_is_terminal_in_recovery(error: &anyhow::Error) -> bool {
 
 async fn recover_owned_job_with_daemon(
     writer: &DurableLeaseWriter,
+    abandon_lost_results: bool,
     daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<i32> {
-    recover_owned_job_with_reconciliation(writer, daemon, async |session| {
+    recover_owned_job_with_reconciliation(writer, abandon_lost_results, daemon, async |session| {
         session.discover_terminal_source_cancellation().await?;
         session.reconcile_source_cancellation().await
     })
@@ -6743,10 +6876,15 @@ async fn recover_owned_job_with_daemon(
 
 async fn recover_owned_job_with_reconciliation(
     writer: &DurableLeaseWriter,
+    abandon_lost_results: bool,
     daemon: impl AsyncFnMut(&str) -> anyhow::Result<String>,
     reconcile: impl AsyncFnMut(&mut RecoverySession) -> anyhow::Result<()>,
 ) -> anyhow::Result<i32> {
-    let exit = Box::pin(recover_owned_job_until_retired(writer)).await?;
+    let exit = Box::pin(recover_owned_job_until_retired(
+        writer,
+        abandon_lost_results,
+    ))
+    .await?;
     finish_recovered_delivery_with(writer, exit, daemon, reconcile).await
 }
 
@@ -6826,7 +6964,10 @@ async fn read_dead_job_completion(
     read
 }
 
-async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
+async fn recover_owned_job_until_retired(
+    writer: &DurableLeaseWriter,
+    abandon_lost_results: bool,
+) -> anyhow::Result<i32> {
     // Hold one journal owner across the ENTIRE detached recovery, including
     // worker probes, source release and final daemon reservation reconciliation.
     // claim reloads the latest disk state after acquisition and never mistakes
@@ -6840,6 +6981,25 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
     let mut session = RecoverySession {
         recipe,
         writer: writer.clone(),
+    };
+    // Repeated automatic recovery cannot repair a lost local result root.
+    // Still obtain the first worker outcome and never hold up cancellation,
+    // retirement or daemon acknowledgement for a finished delivery.
+    let abandoned = if abandon_lost_results {
+        Some(session.recipe.lost_result_destination().context(
+            "--abandon-lost-results requires an unfinished mapped job with a confirmed lost destination",
+        )?)
+    } else {
+        if session.recipe.exit_code.is_some()
+            && let Some(loss) = session.recipe.lost_result_destination()
+        {
+            anyhow::bail!(
+                "mapped result destination lost ({loss:?}); restore the original directory or \
+                 give up outstanding results with rch jobs recover {} --abandon-lost-results",
+                session.recipe.wrapper_id
+            );
+        }
+        None
     };
     // Validate present producer custody before successful terminal
     // shortcut. These branches may only use local original evidence: a
@@ -6913,6 +7073,10 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
     );
     let base = session.completion_pipeline(base);
     let Some(mut exit) = read_dead_job_completion(&base, &worker).await? else {
+        anyhow::ensure!(
+            abandoned.is_none(),
+            "worker completion is unconfirmed; cannot abandon outstanding results"
+        );
         // A supervisor that died without its receipt (worker reboot, OOM,
         // kill) never writes one, and waiting for it kept the lease's source
         // claim fencing the worker forever. When the probe proves the
@@ -6990,6 +7154,15 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
     .await?;
     let base = base.with_source_authority_in(session.recipe.identity.clone(), namespace)?;
     session.completed(exit)?;
+    if let Some(loss) = abandoned {
+        sources.ensure_held()?;
+        if let Some(pair) = pair.as_mut() {
+            pair.ensure_held()?;
+        }
+        session.abandon_lost_results(loss)?;
+        session.retire_returned_holding(Some(sources), pair).await?;
+        return Ok(EXIT_ARTIFACT_TRANSFER_FAILED);
+    }
     let command_exit = exit;
     let mut rejected_go_coverage = false;
     let go_coverage_present = match session.collect_go_coverage(&base, &worker).await {
@@ -8339,6 +8512,7 @@ mod tests {
                 let events = std::cell::RefCell::new(Vec::new());
                 let error = recover_owned_job_with_reconciliation(
                     &owned,
+                    false,
                     async |_request: &str| {
                         panic!("daemon acknowledgement preceded exact worker settlement")
                     },
@@ -8402,6 +8576,7 @@ mod tests {
                 let owned = recovery_owner::claim(&reloaded).await.unwrap();
                 let exit = recover_owned_job_with_reconciliation(
                     &owned,
+                    false,
                     async |request: &str| {
                         assert!(request.starts_with("GET /builds/41?"));
                         let current = owned.snapshot();
@@ -8449,7 +8624,7 @@ mod tests {
                 assert_eq!(load_recipe(&owned).unwrap().exit_code, Some(137));
                 let finished = std::fs::read(&writer.path).unwrap();
                 assert_eq!(
-                    recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                    recover_owned_job_with_daemon(&owned, false, async |_request: &str| {
                         panic!("settled terminal retry reopened daemon accounting")
                     })
                     .await
@@ -8473,6 +8648,7 @@ mod tests {
             let daemon_calls = std::cell::Cell::new(0);
             let result = recover_owned_job_with_reconciliation(
                 &owned,
+                false,
                 async |_request: &str| {
                     assert!(
                         !unconfirmed,
@@ -8535,6 +8711,7 @@ mod tests {
         let owned = recovery_owner::claim(&writer).await.unwrap();
         let exit = recover_owned_job_with_reconciliation(
             &owned,
+            false,
             async |_request: &str| {
                 assert_eq!(owned.snapshot().exit_code, Some(0));
                 assert!(!owned.snapshot().terminal_acknowledged);
@@ -8662,7 +8839,7 @@ mod tests {
                 assert_eq!(owned.snapshot(), expected);
                 let settled = std::fs::read(&writer.path).unwrap();
                 assert_eq!(
-                    recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                    recover_owned_job_with_daemon(&owned, false, async |_request: &str| {
                         panic!("terminal settlement must not reopen daemon accounting")
                     })
                     .await
@@ -9864,7 +10041,7 @@ mod tests {
             };
             let owned = recovery_owner::claim(&reloaded).await.unwrap();
             assert_eq!(
-                recover_owned_job_with_daemon(&owned, async |_request: &str| {
+                recover_owned_job_with_daemon(&owned, false, async |_request: &str| {
                     panic!("settled cancellation must not reopen daemon accounting")
                 })
                 .await
@@ -13896,6 +14073,115 @@ func TestValue(t *testing.T) {{
                 std::fs::read(stage.join("reports/result.json")).unwrap(),
                 b"report"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_result_loss_requires_the_original_parent_or_matching_remount_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_source, _stage, output, mut session) = mapped_result_fixture();
+        session.starting_execution().unwrap();
+        let root = output.path().canonicalize().unwrap();
+        let mut destination = session.recipe.result_destination.clone().unwrap();
+        assert_eq!(destination.loss(), None);
+        // Model the recorded device changing independently of the inode.
+        destination.device ^= 1;
+        assert_eq!(destination.loss(), Some(LostDestination::DeviceChanged));
+        assert!(destination.verify().is_err());
+        destination.inode ^= 1;
+        assert_eq!(destination.loss(), None);
+        destination.inode ^= 1;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(destination.loss(), None);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let retained = root.with_extension("retained");
+        std::fs::rename(&root, &retained).unwrap();
+        assert_eq!(destination.loss(), None, "absent on a different device");
+        let loss = session.recipe.lost_result_destination().unwrap();
+        assert_eq!(loss, LostDestination::Missing);
+        assert!(session.abandon_lost_results(loss).is_err(), "no completion");
+        session.completed(0).unwrap();
+        let before = std::fs::read(&session.writer.path).unwrap();
+        destination.device ^= 1;
+        destination.root = root.join("missing-leaf");
+        assert_eq!(destination.loss(), None, "parent missing too");
+        std::os::unix::fs::symlink(&retained, &root).unwrap();
+        assert_eq!(destination.loss(), None, "parent replaced by symlink");
+        assert_eq!(session.recipe.lost_result_destination(), None);
+        std::fs::rename(&root, root.with_extension("alias")).unwrap();
+        std::fs::rename(&retained, &root).unwrap();
+        assert!(session.abandon_lost_results(loss).is_err());
+        assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+        session.verify_result_destination().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mapped_result_abandonment_seals_failure_and_preserves_partial_publication() {
+        for payload in [0, 17, 102] {
+            let (_source, _stage, output, mut session) = mapped_result_fixture();
+            session.starting_execution().unwrap();
+            session.completed(payload).unwrap();
+            session.record_job_delivery(payload, true, false).unwrap();
+            let staged = session.stage(0).join("reports");
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(staged.join("result"), b"retained").unwrap();
+            let root = output.path().canonicalize().unwrap();
+            let retained = root.with_extension("retained");
+            let (from, to) = (root.clone(), retained.clone());
+            session
+                .publish_with_observer("result:reports", move |point, _| {
+                    if point == PublicationPoint::PendingDurable {
+                        std::fs::rename(&from, &to)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            let mut session = reload_publication(&session);
+            assert!(session.recipe.phases[0].pending.is_some());
+            session
+                .abandon_lost_results(LostDestination::Missing)
+                .unwrap();
+            let mut session = reload_publication(&session);
+            assert_eq!(session.recipe.returned, Some(EXIT_ARTIFACT_TRANSFER_FAILED));
+            assert_eq!(session.recipe.exit_code, Some(payload));
+            assert!(session.recipe.retain_staging_evidence());
+            assert!(
+                session
+                    .abandon_lost_results(LostDestination::Missing)
+                    .is_err()
+            );
+            assert!(session.retired().is_err(), "unreleased source");
+            assert!(abandoned_result_destination(&session.writer.snapshot()).is_none());
+            // Exercise the journal boundary after a source release acknowledgement.
+            session.sources_released().unwrap();
+            session.retired().unwrap();
+            session
+                .writer
+                .record_exit(EXIT_ARTIFACT_TRANSFER_FAILED)
+                .unwrap();
+            session.writer.acknowledge_terminal().unwrap();
+            let report = session
+                .writer
+                .terminal_job_report(
+                    &session.writer.wrapper_id(),
+                    "recovered",
+                    Some(EXIT_ARTIFACT_TRANSFER_FAILED),
+                )
+                .unwrap();
+            assert_eq!(report["abandoned_result_destination"], "missing");
+            assert_eq!(report["job_result"]["payload_exit_code"], payload);
+            assert_eq!(report["job_result"]["delivery"], "collection_error");
+            assert!(!root.exists());
+            assert!(!retained.join("reports/result").exists());
+            assert_eq!(std::fs::read(staged.join("result")).unwrap(), b"retained");
+            let mut foreign = session.writer.snapshot();
+            foreign.identity.remote_build_id = Some(42);
+            assert!(abandoned_result_destination(&foreign).is_none());
         }
     }
 
@@ -20052,7 +20338,9 @@ esac
         }
         writer.persist().unwrap();
         let owned = recovery_owner::claim_journal(&writer).await.unwrap();
-        let recovered = recover_owned_job_until_retired(&owned).await.unwrap();
+        let recovered = recover_owned_job_until_retired(&owned, false)
+            .await
+            .unwrap();
         assert_eq!(recovered, exit);
         acknowledged(&owned);
     }
@@ -20204,6 +20492,41 @@ esac
             // another bounded attempt can inspect later worker settlement.
             drop(recovery_owner::claim_journal(&writer).await.unwrap());
         }
+
+        // The dead wrapper already recorded its payload. The default path
+        // must not contact the worker again until the root is restored. An
+        // explicit abandonment still requires a matching worker receipt.
+        let (_source, _stage, output, mut mapped) = mapped_result_fixture();
+        mapped.starting_execution().unwrap();
+        mapped.completed(17).unwrap();
+        {
+            let mut lease = mapped.writer.lease.lock().unwrap();
+            lease.wrapper_pid = pid;
+            lease.process_birth = Some(birth);
+        }
+        mapped.writer.persist().unwrap();
+        std::fs::rename(output.path(), output.path().with_extension("retained")).unwrap();
+        std::fs::write(root.join("mode"), "active").unwrap();
+        std::fs::write(root.join("calls"), b"").unwrap();
+        let owned = recovery_owner::claim_journal(&mapped.writer).await.unwrap();
+        let before = std::fs::read(&owned.path).unwrap();
+        let error = Box::pin(recover_owned_job_until_retired(&owned, false))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("--abandon-lost-results"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(root.join("calls")).unwrap(), b"");
+        let error = Box::pin(recover_owned_job_until_retired(&owned, true))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("completion is unconfirmed"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(root.join("calls")).unwrap(), b"completion\n");
+        assert_eq!(std::fs::read(&owned.path).unwrap(), before);
     }
 
     #[test]

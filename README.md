@@ -2263,6 +2263,24 @@ execution and guarded publication; it never falls back to a local job. An
 interrupted collection uses the same persisted destination with
 `rch jobs recover`.
 
+If a result directory goes missing, restore the original `--result-dest`
+directory and run `rch jobs recover WRAPPER_ID` on the original dispatcher.
+An empty replacement at the same path cannot receive the reports. Once RCH
+has recorded the program's exit, recovery checks for a lost destination
+locally before contacting the worker again.
+
+If you can give up **all outstanding reports** for that attempt, run
+`rch --json jobs recover WRAPPER_ID --abandon-lost-results`. This decision
+is irreversible. It requires a stopped wrapper and a missing destination
+whose parent is still on the recorded device, or a changed device number
+with the same directory inode, owner and safe permissions. RCH confirms
+the worker's completion, records delivery failure (exit 102), and releases
+the worker claim. It keeps staged evidence and leaves published files alone.
+The terminal report and `jobs show` identify the reason in
+`abandoned_result_destination` as `missing` or `device_changed`. If
+settlement is interrupted, use ordinary `rch jobs recover WRAPPER_ID`
+to finish a recorded decision.
+
 #### Starting a job with fresh result directories
 
 Add `--fresh-result-dirs` when each run must start with empty reports or

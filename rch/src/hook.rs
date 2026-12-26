@@ -3396,6 +3396,9 @@ impl DurableLeaseWriter {
             "admission": admission,
             "job_result": retained_job_result(&lease),
         });
+        if let Some(reason) = abandoned_result_destination(&lease) {
+            report["abandoned_result_destination"] = reason.into();
+        }
         if let Some(refusal) = ResourceRefusal::from_phase(&lease.phase) {
             anyhow::ensure!(admission.is_some(), "resource refusal without admission");
             report["status"] = "refused".into();
@@ -8881,8 +8884,8 @@ use transfer_orchestration::recovery::UploadedFile;
 #[cfg(unix)]
 pub(crate) use transfer_orchestration::recovery::inspect_result;
 pub(crate) use transfer_orchestration::recovery::{
-    daemon_absence_is_conclusive, recover_job, recover_job_cargo_json, recover_job_locally,
-    retained_job_result, unix_ms_now,
+    abandoned_result_destination, daemon_absence_is_conclusive, recover_job,
+    recover_job_cargo_json, recover_job_locally, retained_job_result, unix_ms_now,
 };
 
 // Exact source-byte manifest construction and worker-side re-verification for

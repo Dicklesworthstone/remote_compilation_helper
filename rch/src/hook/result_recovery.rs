@@ -917,7 +917,7 @@ printf '%s:absent\n' "$4"
             .unwrap();
         session.writer.acknowledge_terminal().unwrap();
         assert_eq!(
-            recover_job(&session.writer).await.unwrap().0,
+            recover_job(&session.writer, false).await.unwrap().0,
             EXIT_ARTIFACT_TRANSFER_FAILED
         );
         assert_eq!(
