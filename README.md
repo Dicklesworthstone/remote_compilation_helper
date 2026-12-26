@@ -1831,6 +1831,31 @@ usable outputs externally. Comparing it with a direct build on the same
 worker under matching conditions answers the overhead question. A local
 build answers a different question about how much time the user saves.
 
+#### Check what a client will execute
+
+Run the [discovery suite](scripts/e2e_discovery_surfaces.sh) with a prebuilt
+client and `jq`. It checks the CLI's machine-readable help and compares
+`rch admit` with `rch exec` in a private directory. No worker is required.
+
+```bash
+RCH_E2E_RCH_BIN=/opt/candidate/rch scripts/e2e_discovery_surfaces.sh
+```
+
+The payload is an ordinary `printf` command with an empty argument, a
+value containing a space and literal discovery flags after `--`. With
+`RCH_FORCE_REMOTE=1`, this unclassified command still runs locally.
+With `--require-remote` or `--require-tool cargo`, RCH must refuse it
+before it starts. The suite checks the exact output and the matching
+receipt, including when both environment policies are set.
+
+Set `RCH_E2E_PROBE_BIN` to the absolute path of the prebuilt
+[`hello_world` fixture](tests/true_e2e/fixtures/hello_world) to check a
+program that exits 120. It records each argument with a zero byte delimiter
+in a fresh directory. The suite prints the evidence directory and records
+the client, program and output fingerprints in its JSONL log, along with
+the number of start markers in each stream. To check a worker's
+execution and artifact delivery, use the live test below.
+
 #### Verify a delivery before timing a batch
 
 The [strict delivery test](tests/true_e2e/performance_tests.rs) exercises
@@ -4115,8 +4140,8 @@ plan for any command is shown by `rch diagnose <command> --json` under
 |---|---|---|
 | Requested worker | `RCH_WORKER` (`RCH_WORKERS`) | Request specific worker(s) by id. Still passes capability/admission checks; an inadmissible requested worker is **refused** with a stable `RCH-Innn` reason code and a next action — never silently swapped. |
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
-| Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE`; per call `rch exec --require-remote` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
-| Force remote (fail-open) | `RCH_FORCE_REMOTE` | Always attempt offload (bypass local-time/speedup gating) but still fail open to local. Distinct from `RCH_REQUIRE_REMOTE`. |
+| Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE` or `rch exec --require-remote` | Refuse local fallback. Takes precedence over `RCH_FORCE_REMOTE`. Use the per-call flag to override local settings such as `force_local` and `cargo_run_local`. |
+| Force remote | `RCH_FORCE_REMOTE` | Bypass the local-time and speedup checks for eligible commands. Classification, admission and local fallback policy still apply. |
 | Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. It also keeps its place while that worker is out of memory or its disk stalls, unless that has already lasted longer than ten minutes and longer than the build may wait. It does not wait like this for a worker without the free disk space it needs, and for a full `/tmp` only in the first ten minutes. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
