@@ -402,6 +402,18 @@ mod tests {
         let (output, directories) = valid().unwrap();
         assert_eq!(output, Path::new(OUT));
         assert!(directories.contains(Path::new(OUT)));
+        // A writable parent would expose the retained SDK and object, even
+        // though its pathname differs from each of the read-only backings.
+        assert!(matches!(
+            validate(
+                &invocation,
+                &backings.binds(),
+                &backings.sdk,
+                backings.owner.path(),
+                &backings.home,
+            ),
+            Err(IsolationError::InvalidSpec { reason }) if reason.contains("overlap retained inputs")
+        ));
         assert!(
             validate(
                 &invocation,
