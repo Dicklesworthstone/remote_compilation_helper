@@ -610,6 +610,11 @@ client available to drain the running one. The incoming client then checks
 that the replacement accepts work. See the [restart runbook](docs/runbooks/daemon-restart.md#after-rch-upgrade)
 for the order of operations and how to handle a timeout.
 
+If `rch status --json` fails, check `error.context.socket_path` and
+`error.context.socket_state`. A missing socket (`RCH-E502`) and a refused
+connection (`RCH-E500`) both warrant checking `rch daemon logs`. Confirm
+the socket path and use `rch daemon start` if the daemon has stopped.
+
 ### From Source
 
 For a dispatcher and its workers, build from the workspace root with the

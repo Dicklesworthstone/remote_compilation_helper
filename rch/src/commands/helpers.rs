@@ -1075,20 +1075,39 @@ pub async fn send_daemon_command(_command: &str) -> Result<String> {
 pub async fn send_daemon_command(command: &str) -> Result<String> {
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
-    let response = if socket_path.exists() {
-        send_daemon_command_to_socket(socket_path, command).await
-    } else {
-        Err(DaemonError::SocketNotFound {
-            socket_path: socket_path.display().to_string(),
-        }
-        .into())
-    };
-    response.map_err(
-        |error| match super::daemon::SocketStorageFull::inspect(socket_path) {
-            Some(full) => full.connection_error(error),
-            None => error,
-        },
-    )
+    // Use the actual connect error. An existence check can race a restart and
+    // also reports a missing socket when the directory is inaccessible.
+    send_daemon_command_to_socket(socket_path, command)
+        .await
+        .map_err(|error| {
+            use std::io::ErrorKind;
+            let storage = super::daemon::SocketStorageFull::inspect(socket_path);
+            let kind = error.downcast_ref::<std::io::Error>().map(|e| e.kind());
+            match kind {
+                Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                    let exists = kind == Some(ErrorKind::ConnectionRefused);
+                    let api = super::daemon::daemon_not_running_error(
+                        &socket_path_str,
+                        exists,
+                        storage.as_ref(),
+                    );
+                    // Keep the underlying transport and daemon errors available to recovery.
+                    if exists {
+                        error.context(api)
+                    } else {
+                        error
+                            .context(DaemonError::SocketNotFound {
+                                socket_path: socket_path_str,
+                            })
+                            .context(api)
+                    }
+                }
+                _ => match storage {
+                    Some(full) => full.connection_error(error),
+                    None => error,
+                },
+            }
+        })
 }
 
 #[cfg(unix)]

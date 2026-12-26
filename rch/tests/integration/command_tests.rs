@@ -2275,6 +2275,8 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
                 )
             });
         assert_attribution(warning);
+        assert_eq!(value["error"]["code"], "RCH-E502", "{value}");
+        assert_eq!(value["error"]["context"]["socket_state"], "missing");
         assert_eq!(value["error"]["context"]["commands_24h"], counted);
         assert!(!stderr.contains(counted), "{stderr}");
     }

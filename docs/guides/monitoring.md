@@ -147,6 +147,12 @@ value. The stats are not time-windowed: they cover the builds the daemon
 retains. If the daemon is not running, the command exits non-zero and prints
 an error envelope (`.success` is `false`, details under `.error`) instead.
 
+Check `.error.context.socket_path` first. A missing socket gives `RCH-E502`
+and `socket_state: "missing"`. A refused connection gives `RCH-E500` and
+`socket_state: "unresponsive"`. Confirm the configured path with
+`rch config get general.socket_path`, then check `rch daemon logs` and
+start a stopped daemon with `rch daemon start`.
+
 `rch status --fleet --json` and `rch status --remediation --json` print their
 own views (`command` is `status-fleet` or `status-remediation`).
 

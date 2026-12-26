@@ -574,11 +574,9 @@ impl<'a> SocketStorageFull<'a> {
     }
 }
 
-/// Why `rch daemon status` or `rch daemon reload` failed when no daemon
-/// answered on the configured socket. A missing socket means nothing is
-/// running; a socket that exists but does not answer is stale or belongs to a
-/// hung daemon.
-fn daemon_not_running_error(
+/// The same diagnosis for daemon management and clients of the configured socket.
+/// A missing endpoint and an existing endpoint that won't answer need distinct codes.
+pub(super) fn daemon_not_running_error(
     socket_path: &str,
     socket_exists: bool,
     storage: Option<&SocketStorageFull<'_>>,

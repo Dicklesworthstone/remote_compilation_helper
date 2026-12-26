@@ -458,6 +458,51 @@ fn test_daemon_status_stale_socket_exits_nonzero() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_status_views_diagnose_the_same_socket_as_daemon_status() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    require_binary!();
+    let isolated = rch_common::testing::short_socket_dir();
+    let socket = isolated.path().join("status.sock");
+    let path = socket.to_str().context("non-UTF-8 test socket path")?;
+    for (state, code) in [("missing", "RCH-E502"), ("unresponsive", "RCH-E500")] {
+        if state == "unresponsive" {
+            rch_common::testing::leave_refusing_socket(&socket);
+        }
+        for format in ["json", "toon"] {
+            for view in ["--workers", "--jobs", "--fleet", "--remediation"] {
+                let output = isolated_client(isolated.path())
+                    .env("RCH_SOCKET_PATH", &socket)
+                    .args(["--no-self-healing", "--format", format, "status", view])
+                    .output()?;
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let stdout = String::from_utf8(output.stdout)?;
+                let doc: serde_json::Value = if format == "toon" {
+                    assert_eq!(stdout.matches("api_version:").count(), 1);
+                    let json = toon_rust::toon_to_json(&stdout).context("invalid TOON")?;
+                    serde_json::from_str(&json)?
+                } else {
+                    serde_json::from_str(&stdout)?
+                };
+                assert_eq!(doc["success"], false, "{view} {format}: {stdout}");
+                let error = &doc["error"];
+                assert_eq!(error["code"], code, "{view} {format}: {stdout}");
+                assert_eq!(error["context"]["socket_state"], state);
+                assert_eq!(error["context"]["socket_path"], path);
+                let steps = error["remediation"].as_array().context("missing advice")?;
+                for command in ["rch daemon start", "rch daemon logs"] {
+                    let mut lines = steps.iter().filter_map(serde_json::Value::as_str);
+                    assert!(lines.any(|line| line.contains(command)), "{stdout}");
+                }
+                assert_eq!(socket.try_exists()?, state == "unresponsive");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `rch daemon reload && echo reloaded` must not report a reload when there is
 /// no daemon to reload (bd-evw3j).
 #[test]
