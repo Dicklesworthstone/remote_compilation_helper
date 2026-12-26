@@ -964,8 +964,10 @@ fn build_remote_source_authority_lock_cmd(
         .map(|lock| format!("{} {}", if lock.shared { "s" } else { "x" }, lock.path))
         .collect::<Vec<_>>()
         .join("\n");
+    // Owner-only, as the reserve creates it: under a login umask of 002 a plain
+    // mkdir leaves the folder group-writable, and the reserve then refuses it.
     Ok(format!(
-        "set -e\nmkdir -p -- {directory}\nexec 3<<'RCH_SOURCE_LOCK_PATHS'\n{paths}\nRCH_SOURCE_LOCK_PATHS\nexec sh -c {holder} {holder} {count} {ready}",
+        "set -e\n(umask 077; mkdir -p -- {directory})\nexec 3<<'RCH_SOURCE_LOCK_PATHS'\n{paths}\nRCH_SOURCE_LOCK_PATHS\nexec sh -c {holder} {holder} {count} {ready}",
         directory = shell_escape::escape(lock_dir.into()),
         paths = records,
         count = locks.len(),
@@ -2325,8 +2327,10 @@ fn clean_overlay_source_pair_lock_command(
         setup = source_registry_setup(REMOTE_SOURCE_CLAIM_REGISTRY),
         retire = source_pair_custody_command("release", lock_path, source_root, token),
     );
+    // Often the first command to need the folder; see
+    // `build_remote_source_authority_lock_cmd` for the umask.
     format!(
-        "mkdir -p {} && exec flock -x {} sh -c {}",
+        "(umask 077; mkdir -p -- {}) && exec flock -x {} sh -c {}",
         quote(REMOTE_SOURCE_AUTHORITY_LOCK_DIR),
         quote(lock_path),
         quote(&script),

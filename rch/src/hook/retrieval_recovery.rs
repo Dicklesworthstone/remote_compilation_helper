@@ -21287,18 +21287,19 @@ esac
                 // it would hold the whole mirror for good (bd-q7vsu).
                 let fixture = tempfile::tempdir().unwrap();
                 let root = fixture.path().to_owned();
-                // The reserve refuses a group-writable folder above the lock
-                // folder, which umask 002 gives a plain tempdir (bd-t19ig).
-                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
                 let bin = root.join("bin");
                 std::fs::create_dir(&bin).unwrap();
                 let ssh = bin.join("ssh");
+                // The umask is that of a login on many workers. The lock folder
+                // does not exist yet, so the first command creates it, and the
+                // reserve refuses one that is group-writable.
                 // sed passes the worker's lock session on line by line. It must not
                 // hold the session's stderr open after the remote command ended.
                 std::fs::write(
                     &ssh,
                     r#"#!/bin/sh
 set -eu
+umask 002
 root=$RCH_TEST_WITHOUT_OUTPUTS_ROOT
 while [ "$#" -gt 0 ]; do
     case $1 in fixture.invalid | worker@fixture.invalid) break ;; esac
