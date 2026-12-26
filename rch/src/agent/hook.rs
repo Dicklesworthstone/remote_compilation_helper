@@ -7,9 +7,10 @@ use crate::error::HookError;
 use crate::state::primitives::IdempotentResult;
 use anyhow::{Context, Result, ensure};
 use rch_common::hooks::{
-    HookSettings, hook_command_needs_lean_upgrade, is_plain_rch_hook_command, is_rch_hook_command,
-    preferred_hook_command,
+    HookSettings, duplicate_hook_error, hook_command_needs_lean_upgrade, is_plain_rch_hook_command,
+    is_rch_hook_command, preferred_hook_command,
 };
+use rch_common::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -330,7 +331,10 @@ fn gemini_registration(settings: &Value) -> Result<Option<GeminiRegistration<'_>
                     "Invalid Gemini command handler"
                 );
                 if is_rch_hook_command(command) {
-                    ensure!(found.is_none(), "Review duplicate Gemini RCH commands");
+                    ensure!(
+                        found.is_none(),
+                        duplicate_hook_error("Gemini settings.json")
+                    );
                     ensure!(
                         group["matcher"].as_str() == Some(GEMINI_SHELL),
                         "Review the existing Gemini RCH matcher before editing"
@@ -359,7 +363,10 @@ fn gemini_registration(settings: &Value) -> Result<Option<GeminiRegistration<'_>
                 .and_then(Value::as_str)
                 .context("Invalid Gemini pre_tool_use command")?;
             if is_rch_hook_command(cmd) {
-                ensure!(found.is_none(), "Review duplicate Gemini RCH commands");
+                ensure!(
+                    found.is_none(),
+                    duplicate_hook_error("Gemini settings.json")
+                );
                 ensure!(
                     entry.as_object().is_some_and(|fields| fields
                         .keys()
@@ -628,7 +635,7 @@ impl<'a> CodexSettings<'a> {
         let config = Self::read_all(path, json_path)?;
         ensure!(
             config.registrations.len() <= 1,
-            "Multiple RCH hooks. Review Codex config.toml and hooks.json before editing"
+            duplicate_hook_error("Codex config.toml or hooks.json")
         );
         Ok(config)
     }
@@ -637,8 +644,16 @@ impl<'a> CodexSettings<'a> {
         let toml = HookSettings::read(path)?;
         let json = HookSettings::read(json_path)?;
         let sidecar = json.json_object().context("Check Codex hooks.json")?;
-        let table = toml::from_str::<toml::Table>(toml.contents().unwrap_or_default())
-            .map_err(|_| anyhow::anyhow!("Check Codex config.toml for syntax or duplicate keys"))?;
+        let table =
+            toml::from_str::<toml::Table>(toml.contents().unwrap_or_default()).map_err(|_| {
+                ApiError {
+                    message: "Invalid Codex config.toml".into(),
+                    remediation: vec![
+                        "Check Codex config.toml for TOML syntax and duplicate keys".into(),
+                    ],
+                    ..ApiError::from_code(ErrorCode::ConfigParseError)
+                }
+            })?;
         let mut disabled = false;
         if let Some(features) = table.get("features") {
             ensure!(features.is_table(), "Expected a Codex features table");

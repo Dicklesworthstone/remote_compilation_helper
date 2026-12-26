@@ -4,6 +4,7 @@
 //! The daemon can call [`verify_and_install_claude_code_hook`] at startup to
 //! ensure the RCH hook is installed in Claude Code's settings.
 
+use crate::{ApiError, ErrorCode};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,6 +13,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 use uuid::Uuid;
+
+/// Report ambiguity without quoting a user's commands or guessing which one to keep.
+pub fn duplicate_hook_error(settings: &'static str) -> ApiError {
+    ApiError {
+        message: format!("Multiple RCH hooks in {settings}"),
+        remediation: vec![format!(
+            "Review {settings} and choose a single RCH registration before retrying"
+        )],
+        ..ApiError::from_code(ErrorCode::ConfigValidationError)
+    }
+}
 
 // Decoding into Value directly silently drops earlier copies of a duplicate
 // key, even in unrelated permission or environment subtrees.
@@ -137,15 +149,24 @@ impl<'a> HookSettings<'a> {
         let Some(text) = self.contents() else {
             return Ok(serde_json::json!({}));
         };
-        let Setting(value) = serde_json::from_str(text).map_err(|error| {
-            anyhow::anyhow!(
-                "Cannot edit agent settings. Check JSON syntax, duplicate keys and numeric range near line {}, column {}",
-                error.line(), error.column()
-            )
+        let Setting(value) = serde_json::from_str(text).map_err(|error| ApiError {
+            message: format!(
+                "Invalid agent settings JSON near line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+            remediation: vec![
+                "Check the agent settings for JSON syntax, duplicate keys and numeric range".into(),
+            ],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
         })?;
         ensure!(
             value.is_object(),
-            "Expected an object at the root of agent settings"
+            ApiError {
+                message: "Expected a JSON object in agent settings".into(),
+                remediation: vec!["Check the top-level type in the agent settings file".into()],
+                ..ApiError::from_code(ErrorCode::ConfigValidationError)
+            }
         );
         Ok(value)
     }
@@ -513,7 +534,7 @@ impl HookSettings<'_> {
                 if is_rch_hook_command(command) {
                     ensure!(
                         !owned,
-                        "Multiple RCH PreToolUse commands. Select one registration before editing"
+                        duplicate_hook_error("Claude Code PreToolUse settings")
                     );
                     ensure!(
                         entry_is_bash_matcher(entry) || (nested.is_none() && matcher.is_none()),

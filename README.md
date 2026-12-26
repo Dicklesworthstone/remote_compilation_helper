@@ -792,6 +792,11 @@ ignore the scalar form. `rch agents status codex` checks user settings only.
 its source, and its enablement in [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks)
 from the intended project. RCH never approves the hook on your behalf.
 
+If Claude Code, Codex or Gemini settings contain duplicate RCH commands,
+installation and removal stop with `RCH-E004`. Review the registrations and
+keep one before retrying. Dry runs use the same checks. Invalid Codex TOML
+returns `RCH-E003`. These errors omit the file contents.
+
 Run `rch agents status codex --verify` in that project to ask Codex CLI
 0.179.0 or 0.180.0 which user hooks it sees. This starts one local
 [app-server](https://learn.chatgpt.com/docs/app-server) session with a
