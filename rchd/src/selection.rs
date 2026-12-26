@@ -5202,10 +5202,11 @@ fn os_gate_admits(declared_os: Option<&str>, required_os: Option<&str>) -> bool 
     }
 }
 
-/// [`os_gate_admits`] for one worker of `request`, with one more case: a worker
-/// the caller named (`--worker`, `RCH_WORKER` or `[routing] preferred_workers`)
-/// that declares this dispatcher's own OS may also take a command that requires
-/// no OS. What it builds then runs on the machine that asked for it. Without
+/// [`os_gate_admits`] for one worker of `request`, with one more case: the one
+/// worker the caller pinned (`--worker`, or a single name in `RCH_WORKER` or
+/// `[routing] preferred_workers`) may also take a command that requires no OS
+/// if it declares this dispatcher's own OS. What it builds then runs on the
+/// machine that asked for it. Without
 /// this a Mac could build its own program only with `--target`: a pin of its
 /// Mac worker was refused as the wrong platform, and the program that a Linux
 /// worker built was refused when it came back (RCH-E327, bd-0586t).
@@ -5227,6 +5228,13 @@ fn os_gate_admits_worker(
 
 /// The pinned case of [`os_gate_admits_worker`]. Jobs and isolated sources keep
 /// the strict rule: a job's fresh result folders need Linux.
+///
+/// Only a list of exactly one name is a pin, as in `ExecutionRequirements::pins`.
+/// `rch` also names workers itself: a retry asks for one untried worker as
+/// `worker=X&preferred_workers=X` (two entries), and a queued wait names every
+/// worker. Those are not the caller's choice, so a Mac worker must not take an
+/// unpinned build that way. A caller's list of several workers is refused too,
+/// because rchd cannot tell it from a retry.
 fn pin_admits_native_worker(
     request: &SelectionRequest,
     worker_id: &str,
@@ -5238,10 +5246,7 @@ fn pin_admits_native_worker(
         && !request.job_mode
         && !request.isolated_source
         && declared_os.is_some_and(|declared| declared.eq_ignore_ascii_case(dispatcher_os))
-        && request
-            .preferred_workers
-            .iter()
-            .any(|id| id.as_str() == worker_id)
+        && matches!(request.preferred_workers.as_slice(), [pinned] if pinned.as_str() == worker_id)
 }
 
 /// This machine's OS, named the way a worker declares its own (`os = "darwin"`).
@@ -8849,6 +8854,14 @@ printf 'cargo 1.99.0\n'
         let mut isolated = request.clone();
         isolated.isolated_source = true;
         assert!(!on_darwin(&isolated, Some("darwin"), None));
+        // Only a single name is the caller's pin. A retry sends rch's own choice
+        // of one worker twice, and a list of several may be a queued wait.
+        let mut retried = request.clone();
+        retried.preferred_workers = vec![WorkerId::new("mac"), WorkerId::new("mac")];
+        assert!(!on_darwin(&retried, Some("darwin"), None));
+        let mut listed = request.clone();
+        listed.preferred_workers = vec![WorkerId::new("mac"), WorkerId::new("other-mac")];
+        assert!(!on_darwin(&listed, Some("darwin"), None));
         request.preferred_workers.clear();
         assert!(!on_darwin(&request, Some("darwin"), None));
     }
@@ -8887,6 +8900,39 @@ printf 'cargo 1.99.0\n'
             .expect("native worker present in diagnostics");
         assert!(
             !native
+                .reason_codes
+                .iter()
+                .any(|code| code == "os.declared_mismatch"),
+            "diagnostics must agree with selection: {:?}",
+            native.reason_codes
+        );
+
+        // A retry of an unpinned build names the worker twice. That is rch's
+        // own choice, so the native worker stays out (comment 4501, bd-0586t).
+        request.preferred_workers = vec![
+            WorkerId::new("native-worker"),
+            WorkerId::new("native-worker"),
+        ];
+        let result = selector.select(&pool, &request).await;
+        let chosen = match result.worker {
+            Some(worker) => Some(worker.config.read().await.id.as_str().to_string()),
+            None => None,
+        };
+        assert_ne!(
+            chosen.as_deref(),
+            Some("native-worker"),
+            "an unpinned retry must not reach a worker of the dispatcher's OS"
+        );
+        let diagnostics = selector
+            .build_selection_diagnostics(&pool, &request, &HashSet::new())
+            .await;
+        let native = diagnostics
+            .workers
+            .iter()
+            .find(|w| w.worker_id.as_str() == "native-worker")
+            .expect("native worker present in diagnostics");
+        assert!(
+            native
                 .reason_codes
                 .iter()
                 .any(|code| code == "os.declared_mismatch"),
