@@ -1583,6 +1583,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn result_inspection_allows_same_attempt_recovery_after_intent_and_seal() {
+        // Drop the publisher between boundaries. Reopen by the original ID,
+        // taking the real gate before reading anything from the old attempt.
+        async fn reopen(lease: &Path, wrapper: &str) -> RecoverySession {
+            let owner =
+                crate::hook::after_gate_release(|| async { recovery_owner::acquire_gate(lease) })
+                    .await
+                    .unwrap();
+            let writer = DurableLeaseWriter {
+                path: lease.to_owned(),
+                lease: std::sync::Mutex::new(owner.read(wrapper).unwrap()).into(),
+                recovery_ownership: Some(owner.into()),
+            };
+            RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer,
+            }
+        }
+
+        let mut job = owned_job();
+        // This fixture owns local staging and no remote source grants.
+        job.recipe.source_roots.clear();
+        job.persist().unwrap();
+        let wrapper = job.writer.wrapper_id();
+        let lease = job.writer.path.clone();
+        let worker = job.recipe.worker.id.as_str().to_owned();
+        let name = "reports/nested/test";
+        let payload = b"payload returned 17";
+        let staged = job.stage(0).join(name);
+        let result = job.recipe.phases[0].local.join(name);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, payload).unwrap();
+        let lookup = || {
+            inspect_digests_at(
+                &lease,
+                &wrapper,
+                &[name.into()],
+                Some("41"),
+                Some(&worker),
+                None,
+            )
+        };
+        let check_pending = |reason| {
+            let before = snapshot(lease.parent().unwrap());
+            let lookup = lookup();
+            assert!(!lookup.matched());
+            assert_eq!(lookup.reason, reason);
+            assert_eq!(query(&lease, name)["reason"], reason);
+            assert_eq!(snapshot(lease.parent().unwrap()), before);
+        };
+        let error = job
+            .publish_with_observer("result:reports", |point, _| {
+                ensure!(point != PublicationPoint::PendingDurable, "stop at intent");
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("stop at intent"));
+        assert!(!result.try_exists().unwrap());
+        check_pending("history_busy");
+        drop(job);
+        check_pending("unacknowledged");
+
+        let mut resumed = reopen(&lease, &wrapper).await;
+        assert!(resumed.recipe.phases[0].pending.is_some());
+        resumed.publish("result:reports").await.unwrap();
+        let phase = &resumed.recipe.phases[0];
+        assert!(phase.complete && phase.publication_journal.as_ref().unwrap().is_sealed());
+        record_delivery(&mut resumed, false);
+        drop(resumed);
+        assert_eq!(fs::read(&result).unwrap(), payload);
+        let published = snapshot(result.parent().unwrap());
+        check_pending("unacknowledged");
+
+        let mut requests = Vec::new();
+        let completed = json!({
+            "status":"completed", "local_wrapper_id":wrapper,
+            "record":{"id":41, "worker_id":worker, "exit_code":17}
+        });
+        for _ in 0..2 {
+            let recovered = reopen(&lease, &wrapper).await;
+            let exit = Box::pin(recover_owned_job_with_daemon(
+                &recovered.writer,
+                async |request: &str| {
+                    requests.push(request.to_owned());
+                    Ok(format!("HTTP/1.1 200 OK\r\n\r\n{completed}"))
+                },
+            ))
+            .await
+            .unwrap();
+            assert_eq!(exit, 17);
+            drop(recovered);
+            assert_eq!(snapshot(result.parent().unwrap()), published);
+            assert_eq!(
+                requests,
+                [format!("GET /builds/41?local_wrapper_id={wrapper}\n")]
+            );
+            let report = query(&lease, name);
+            assert_eq!(report["reason"], "match", "{report}");
+            assert_eq!(report["remote_build_id"], "41");
+            assert_eq!(report["payload_exit_code"], 17);
+            assert_eq!(report["blake3"], blake3::hash(payload).to_hex().to_string());
+            let observed = check_formats(&lookup());
+            assert_eq!(observed["reason"], "matched");
+            assert_eq!(
+                observed["result_digests"]["files"][0]["blake3"],
+                report["blake3"]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn result_inspection_reads_real_publication_and_keeps_each_attempt_separate() {
         let mut job = owned_job();
         let lease = job.writer.path.clone();
