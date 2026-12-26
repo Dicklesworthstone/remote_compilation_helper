@@ -767,13 +767,18 @@ Running `rch hook install` upgrades ordinary legacy `rch` hook entries while
 preserving custom arguments and other tools' hooks. An installation without an
 executable sibling `rch-hook` continues to use `rch`.
 
-Use `rch hook install --dry-run` to preview a Claude Code edit. The installer
-and daemon preserve other handlers and permissions. If a file is malformed,
-contains duplicate keys or has multiple RCH registrations, inspect it before
-retrying. If the installed CLI predates the preview command, the installer
-skips this step with a warning rather than run the older writer; run
-`rch hook install` after upgrading. Use `RCH_NO_HOOK=1` to skip this installer
-step.
+Use `rch hook install --dry-run` to preview a Claude Code edit. On a fresh
+account, `rch hook install` can create the settings directory. The agent
+command `rch agents install-hook claude-code` skips a missing `~/.claude`
+directory. It exits 0 with a warning in that case. In JSON and TOON,
+`data.result` starts with `NotApplicable`. Use `rch hook status` to
+confirm which executable is registered.
+
+The installer and daemon preserve other handlers and permissions. Inspect
+malformed files, duplicate keys and multiple RCH registrations before
+retrying. If the installed CLI lacks the preview command, the installer
+skips the hook step with a warning. Run `rch hook install` after upgrading.
+Use `RCH_NO_HOOK=1` to skip this installer step.
 
 For Codex CLI, run `rch agents install-hook codex --dry-run`, then
 `rch agents install-hook codex`. RCH reads both `config.toml` and `hooks.json`
@@ -3333,6 +3338,11 @@ groups that publish the full response schema. Older schemas such as
 write raw JSON. `completions generate` writes a shell script. In machine mode
 `exec` writes its execution receipt to stdout and streams command output to
 stderr. Use `--cargo-json` on its own for Cargo's JSON stream on stdout.
+
+For `config export`, put the format after `export`. It takes precedence
+over a global format. `rch config export --format toon` and
+`rch config export --format json` return envelopes. The default `shell`
+format writes `export NAME=value` lines and `env` omits the `export` prefix.
 
 `workers benchmark` always measures a fresh compile. Drop the former
 `--force` flag from scripts. Use `workers compare` to read stored SpeedScores.

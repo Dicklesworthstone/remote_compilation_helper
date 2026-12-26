@@ -123,19 +123,20 @@ hook invocation can still run locally when policy permits fallback.
 
 ## 4. Enable automatic offloading in Claude Code
 
-Install the Claude Code hook.
+Preview and install the Claude Code hook. This works even before Claude
+Code creates its settings directory.
 
 ```bash
+rch hook install --dry-run
 rch hook install
 ```
 
-Alternatively, use the agent-specific installer.
+For an existing Claude Code profile, `rch agents install-hook claude-code`
+also works. It skips a missing `~/.claude` directory and exits successfully
+with a warning.
 
-```bash
-rch agents install-hook claude-code
-```
-
-Verify the registration and dispatcher readiness.
+Look for `ClaudeCode: Installed` in the hook status, then check dispatcher
+readiness.
 
 ```bash
 rch hook status
