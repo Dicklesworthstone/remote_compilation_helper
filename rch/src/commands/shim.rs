@@ -104,7 +104,11 @@ use crate::ui::theme::{StatusIndicator, Theme};
 ///
 /// `17` recognizes grouped manifest options such as `-vm` when invoking
 /// Cargo from outside a package, including verified JSON builds (#97).
-const SHIM_VERSION: &str = "17";
+///
+/// `18` refuses, by name, a Cargo alias for a command that rch offloads when
+/// the caller set `RCH_REQUIRE_REMOTE`, instead of compiling it locally
+/// (bd-9ck8n). Without the variable an alias still runs locally.
+const SHIM_VERSION: &str = "18";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -606,6 +610,8 @@ package_verification() {{
 {CARGO_LOCAL_EFFECT}
 find_subcommand() {{
   rch_subcommand=
+  rch_subcommand_at=0
+  rch_argc=$#
   rch_local_effect=0
   rch_packaging=0
   rch_packaging_globals=1
@@ -623,6 +629,7 @@ find_subcommand() {{
       *) break ;;
     esac
   done
+  rch_subcommand_at=$((rch_argc - $#))
   rch_subcommand="${{1:-}}"
   cargo_needs_local_effect "$@" && rch_local_effect=1
   case "$rch_subcommand" in
@@ -649,6 +656,66 @@ manifest_unreachable() {{
   done
   return 1
 }}
+# `cargo --list` with the caller's global options: the words before the
+# subcommand, without a +toolchain selector, and none from `--` on.
+rch_cargo_list() {{
+  rch_list_keep=$rch_subcommand_at
+  rch_list_index=0
+  for rch_list_word in "$@"; do
+    shift
+    if [ "$rch_list_index" -lt "$rch_list_keep" ]; then
+      case "$rch_list_index:$rch_list_word" in
+        0:+*) ;;
+        *:--) rch_list_keep=$rch_list_index ;;
+        *) set -- "$@" "$rch_list_word" ;;
+      esac
+    fi
+    rch_list_index=$((rch_list_index + 1))
+  done
+  RCH_CARGO_WRAPPER_BYPASS=1 RCH_CARGO_WRAPPER_ORIGIN=rch "$REAL" "$@" --list 2>/dev/null
+}}
+# An alias is the caller's own name for a Cargo command (`[alias] ltest = "test"`
+# in a config file, or `--config alias.ltest=...`), and it runs locally by design.
+# A caller who sets RCH_REQUIRE_REMOTE has asked that nothing compile here, so an
+# alias for a command that rch offloads is refused instead, by name (bd-9ck8n).
+# Cargo resolves the alias itself (`cargo --list` prints "<name> alias:
+# <target>") with the caller's global options, so config discovery, --config
+# values and chained aliases follow Cargo's own rules. Builtins cannot be
+# aliased and skip the lookup. Anything else that is not an alias, such as an
+# installed cargo-<name>, stays local as before.
+refuse_compiling_alias() {{
+  case "${{RCH_REQUIRE_REMOTE:-}}" in
+    ""|0|false|FALSE|no|NO|off|OFF) return 0 ;;
+  esac
+  case "$rch_subcommand" in
+    ""|-*|+*|add|clean|config|fetch|fix|fmt|generate-lockfile|git-checkout|help|\
+    info|init|install|locate-project|login|logout|metadata|new|owner|pkgid|\
+    read-manifest|remove|report|rustc|rustdoc|search|tree|uninstall|update|\
+    vendor|verify-project|version|yank)
+      return 0 ;;
+  esac
+  resolve_real
+  rch_alias_list=$(rch_cargo_list "$@") || return 0
+  rch_alias_name=$rch_subcommand
+  rch_alias_target=
+  rch_alias_depth=0
+  while [ "$rch_alias_depth" -lt 8 ]; do
+    rch_alias_found=$(printf '%s\n' "$rch_alias_list" | awk -v name="$rch_alias_name" \
+      '$1 == name && $2 == "alias:" {{ sub(/^[ \t]*[^ \t]+[ \t]+alias:[ \t]*/, ""); print; exit }}')
+    [ -n "$rch_alias_found" ] || return 0
+    [ -n "$rch_alias_target" ] || rch_alias_target=$rch_alias_found
+    rch_alias_name=$(printf '%s\n' "$rch_alias_found" | awk \
+      '{{ for (i = 1; i <= NF; i++) if ($i !~ /^-/) {{ print $i; exit }} }}')
+    case "$rch_alias_name" in
+      "") return 0 ;;
+      build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin)
+        echo "rch shim: \`cargo $rch_subcommand\` is an alias for \`$rch_alias_target\` and runs \`cargo $rch_alias_name\`, which compiles; refusing local execution while RCH_REQUIRE_REMOTE is enabled. Call \`cargo $rch_alias_name\` with the alias's arguments so rch can offload it, or unset RCH_REQUIRE_REMOTE to run the alias here." >&2
+        exit 1 ;;
+    esac
+    rch_alias_depth=$((rch_alias_depth + 1))
+  done
+  return 0
+}}
 find_subcommand "$@"
 [ "$rch_local_effect" = 1 ] && exec_local "$@"
 case "$rch_subcommand" in
@@ -660,6 +727,7 @@ case "$rch_subcommand" in
     manifest_unreachable && exec_local "$@"
     {offload} ;;
   *)
+    refuse_compiling_alias "$@"
     exec_local "$@" ;;
 esac
 "##,
@@ -1734,8 +1802,9 @@ mod tests {
     #[test]
     fn shim_only_offloads_build_subcommands() {
         let body = cargo_shim_body(true);
-        // The catch-all arm runs the real cargo for everything else.
-        assert!(body.contains("*)\n    exec_local \"$@\" ;;"));
+        // The catch-all arm runs the real cargo for everything else, after
+        // refusing a compiling alias under a caller's remote-only policy.
+        assert!(body.contains("*)\n    refuse_compiling_alias \"$@\"\n    exec_local \"$@\" ;;"));
     }
 
     /// Observe the real rendered shim with inert executables. PATH contains
@@ -3369,6 +3438,113 @@ exit "${STUB_RCH_EXIT:-0}"
                     .iter()
                     .map(|arg| arg.as_bytes())
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Runs the real shim body in an empty directory whose `~/.cargo/config.toml`
+    /// defines aliases. Cargo itself resolves them: the stub real Cargo hands the
+    /// shim's `--list` query to the Cargo that runs these tests, and records any
+    /// other call as a local run. `cargo-extx` is an installed external command.
+    #[cfg(unix)]
+    fn record_alias_shim(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        let cargo =
+            std::env::var_os("CARGO").expect("cargo test sets CARGO to the Cargo that runs it");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[alias]\nltest = \"test --lib\"\nlt2 = [\"ltest\", \"--quiet\"]\nlmeta = \"metadata --no-deps\"\n",
+        )
+        .unwrap();
+        write_exe(&root.join("shim"), &cargo_shim_body(true));
+        write_exe(&root.join("rch"), "#!/bin/sh\nprintf '%s\\0' RCH \"$@\"\n");
+        write_exe(
+            &root.join("real-cargo"),
+            concat!(
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do [ \"$a\" = --list ] && exec \"$LIST_CARGO\" \"$@\"; done\n",
+                "printf '%s\\0' LOCAL \"$@\"\n",
+            ),
+        );
+        write_exe(&root.join("cargo-extx"), "#!/bin/sh\nexit 0\n");
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg(root.join("shim"))
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HOME", root)
+            .env("LIST_CARGO", &cargo)
+            .env("RCH_SHIM_REAL_CARGO", root.join("real-cargo"));
+        // A rustup-run Cargo finds its toolchain through these.
+        for name in ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        output_retrying_text_busy(&mut command)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_remote_only_policy_refuses_a_compiling_alias_by_name() {
+        // bd-9ck8n: `RCH_REQUIRE_REMOTE=1 cargo ltest` compiled on the caller's
+        // machine. An alias from a config file, a chained array alias and an
+        // alias from --config must be refused there, and nothing may run.
+        let refused: &[(&[&str], &str, &str)] = &[
+            (&["ltest"], "ltest", "test"),
+            (&["lt2", "--doc"], "lt2", "test"),
+            (
+                &["--config", "alias.lchk=\"check\"", "lchk"],
+                "lchk",
+                "check",
+            ),
+        ];
+        // An alias that compiles nothing, builtins and an installed external
+        // command keep running locally either way.
+        let local: &[&[&str]] = &[
+            &["lmeta"],
+            &["metadata", "--no-deps"],
+            &["fmt", "--check"],
+            &["extx", "arg"],
+        ];
+        let runs_locally = |args: &[&str], env: &[(&str, &str)]| {
+            let output = record_alias_shim(args, env);
+            assert!(output.status.success(), "{args:?} {env:?}: {output:?}");
+            let fields = recorded_fields(&output);
+            assert_eq!(fields[0], b"LOCAL", "{args:?} {env:?}: {output:?}");
+            assert_eq!(
+                &fields[1..],
+                args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>(),
+                "{args:?} {env:?}"
+            );
+        };
+        // Without the variable an alias stays local, as before.
+        for (args, _, _) in refused {
+            runs_locally(args, &[]);
+        }
+        for args in local {
+            runs_locally(args, &[]);
+            runs_locally(args, &[("RCH_REQUIRE_REMOTE", "1")]);
+        }
+        for (args, alias, command) in refused {
+            let output = record_alias_shim(args, &[("RCH_REQUIRE_REMOTE", "1")]);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "nothing may run: {args:?}: {output:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("`cargo {alias}` is an alias for"))
+                    && stderr.contains(&format!("runs `cargo {command}`")),
+                "{args:?}: {stderr}"
             );
         }
     }
