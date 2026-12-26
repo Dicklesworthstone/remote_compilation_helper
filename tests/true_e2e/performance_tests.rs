@@ -540,6 +540,40 @@ async fn test_worker_ssh_connection_timing() {
     logger.print_summary();
 }
 
+/// A prebuilt harness may name a Cargo target directory that exists only on
+/// the builder. Keep every command, including preview and attach, on the
+/// same dispatcher client and identify the binary in the captured test log.
+fn live_probe_client() -> anyhow::Result<std::path::PathBuf> {
+    let client: std::path::PathBuf = std::env::var_os("RCH_E2E_RCH_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_rch").into())
+        .into();
+    identify_live_client(&client)?;
+    Ok(client)
+}
+
+fn identify_live_client(cli: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(cli.is_absolute(), "use an absolute client path");
+    let version = std::process::Command::new(cli).arg("--version").output()?;
+    let name = std::str::from_utf8(&version.stdout)?.trim();
+    anyhow::ensure!(
+        version.status.success() && name.starts_with("rch "),
+        "{version:?}"
+    );
+    let digest = blake3::Hasher::new()
+        .update_reader(std::fs::File::open(cli)?)?
+        .finalize();
+    eprintln!("cli={} version={name} blake3={digest}", cli.display());
+    Ok(())
+}
+
+#[test]
+fn live_probe_client_identity() -> anyhow::Result<()> {
+    let client = live_probe_client()?;
+    assert!(identify_live_client(std::path::Path::new("rch")).is_err());
+    assert!(identify_live_client(&client.join("missing")).is_err());
+    Ok(())
+}
+
 /// The pinned live worker and a fresh copy of the probe project.
 fn live_probe_project(
     rch: impl AsRef<std::ffi::OsStr>,
@@ -624,7 +658,8 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
     use serde_json::Value;
     use std::process::Command;
 
-    let (worker, project) = live_probe_project(env!("CARGO_BIN_EXE_rch"))?;
+    let client = live_probe_client()?;
+    let (worker, project) = live_probe_project(&client)?;
     let decode = |format: &str, bytes: &[u8]| -> anyhow::Result<Value> {
         let text = std::str::from_utf8(bytes)?;
         if format == "--json" {
@@ -673,7 +708,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             "",
             "two words",
         ];
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        let mut command = Command::new(&client);
         if trial < 3 {
             let filter = if trial == 2 {
                 "warn,rch::source_upload=debug"
@@ -794,7 +829,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         drop(output);
         drop(receipt);
         let inspect = |action: &str, delivery: &str, ack: bool| -> anyhow::Result<Value> {
-            let mut reader = Command::new(env!("CARGO_BIN_EXE_rch"));
+            let mut reader = Command::new(&client);
             reader
                 .current_dir(project.path())
                 .args([format, "jobs", action, &wrapper]);
@@ -920,20 +955,10 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
     use serde_json::Value;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
-    let candidate = std::env::var_os("RCH_E2E_RCH_BIN")
-        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rch")), PathBuf::from);
+    let candidate = live_probe_client()?;
     let packaged = std::env::var_os("RCH_E2E_PACKAGED_RCH").map(PathBuf::from);
-    for cli in std::iter::once(&candidate).chain(&packaged) {
-        ensure!(cli.is_absolute(), "use absolute paths to both binaries");
-        let version = Command::new(cli).arg("--version").output()?;
-        ensure!(version.status.success(), "{version:?}");
-        eprintln!(
-            "cli={} version={}",
-            cli.display(),
-            std::str::from_utf8(&version.stdout)?.trim()
-        );
-    }
     if let Some(other) = &packaged {
+        identify_live_client(other)?;
         ensure!(
             other.canonicalize()? != candidate.canonicalize()?,
             "select a separate packaged rch"
@@ -1335,7 +1360,8 @@ fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
     use serde_json::Value;
     use std::process::{Child, Command, Stdio};
 
-    let rch = env!("CARGO_BIN_EXE_rch");
+    let client = live_probe_client()?;
+    let rch = client.as_path();
     let (worker, project) = live_probe_project(rch)?;
     let start = |nonce: &str, exit: &str, lost: bool| -> anyhow::Result<Child> {
         let mut command = Command::new(rch);
@@ -1447,9 +1473,14 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    let rch = Path::new(env!("CARGO_BIN_EXE_rch"));
-    let (worker, project) = live_probe_project(rch)?;
+    let client = live_probe_client()?;
+    let rch = client.as_path();
     let programs = rch.parent().context("rch has no folder")?;
+    ensure!(
+        rch == programs.join("rch") && programs.join("rch-hook").is_file(),
+        "put rch and rch-hook together so PATH resolves the selected client"
+    );
+    let (worker, project) = live_probe_project(rch)?;
     let home = tempfile::tempdir()?;
     let install = Command::new(rch)
         .args(["shim", "install", "--no-toolchains"])
