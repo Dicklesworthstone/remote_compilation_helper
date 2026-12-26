@@ -21287,6 +21287,9 @@ esac
                 // it would hold the whole mirror for good (bd-q7vsu).
                 let fixture = tempfile::tempdir().unwrap();
                 let root = fixture.path().to_owned();
+                // The reserve refuses a group-writable folder above the lock
+                // folder, which umask 002 gives a plain tempdir (bd-t19ig).
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
                 let bin = root.join("bin");
                 std::fs::create_dir(&bin).unwrap();
                 let ssh = bin.join("ssh");
