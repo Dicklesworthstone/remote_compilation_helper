@@ -289,9 +289,10 @@ bind = "tailscale"` in `config.toml`, bearer token — see
 in `RCH_DASH_DISPATCHERS` is asked over HTTP: five small GETs (status,
 capabilities, config, metrics, repo convergence), no ssh key
 exchange, sub-second, with `RCH_DASH_API_TOKEN` as the bearer. What the API
-cannot answer — `rch doctor`, `rch shim status`, `rch hook status`, which are
-dev-machine-local CLI checks — still comes over ssh, but only every 15 minutes
-(`--selfcheck-max-age`), cached locally. A machine whose API does not answer
+cannot answer — `rch doctor`, `rch shim status`, `rch hook status` and the
+command counts of `rch status`, which only the CLI on the dev machine knows —
+still comes over ssh, but only every 15 minutes (`--selfcheck-max-age`), cached
+locally. A machine whose API does not answer
 (old `rchd`, wrong token) falls back to the full ssh probe for that tick, and
 its record says so (`dev.collection_error`, and `via: ssh` in the agent view's
 dev-machine rows). Plain `name` entries are ssh-only, as before.
@@ -439,8 +440,8 @@ summary{...}                                fleet health, incl. hooks_missing, l
 problems[]{severity,kind,target,detail,since,action,on}
                                             critical first — act on these
 next_actions[]{severity,on,run,fixes}       the problems folded into distinct commands, per machine
-dev_machines[]{id,level,posture,...,offload_pct,basis,remote_builds,local_builds,
-               local_now,...,hook,shim,doctor,via,workers_healthy,workers_pinned_only,...,version,uptime_h}
+dev_machines[]{id,level,posture,...,offload_pct,offload_coverage,commands_answered,commands_owed,...,
+               basis,remote_builds,local_builds,local_now,...,hook,shim,doctor,via,workers_healthy,workers_pinned_only,...,version,uptime_h}
 workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,
           disk_pct,speed,circuit,tags,reason}
 # view=full adds dev_detail[] (hints, alerts, issues, active/queued builds
@@ -548,6 +549,7 @@ Per box running `rch`:
 |---|---|
 | `offloading` / `idle` / `admission-closed` / `degraded` / `local-only` / `unreachable` | derived posture |
 | recent or retained bar | remote records among completions with fully known locations |
+| commands (24 h) | how many `rch exec` commands got their result from a worker, and what became of the others |
 | slots | free / total across the pool *as this machine sees it* |
 | daemon | `rchd` version, uptime, healthy worker count |
 | remediation hints | `rch`'s own per-worker advice |
@@ -606,9 +608,35 @@ that window. Older snapshots still show the command totals.
 The fleet summary adds retained counts from reachable dispatchers.
 `history_dispatchers` counts reporting machines and
 `history_dispatchers_complete` counts those whose locations reconcile
-with their retained totals. `offload_pct` stays null because retries can
-produce multiple records for one command. `offload_coverage` is
-`attempts_only` when the window is available and `unavailable` otherwise.
+with their retained totals.
+
+`offload_pct` does not come from these records, because retries can produce
+several for one command. It comes from the command counts of `rch status`
+(`rch` 2.1.51 or newer) and gives the share of `rch exec` commands from the
+last 24 hours that got their result from a worker:
+
+| Field | Meaning |
+|---|---|
+| `commands_answered` | got their result from a worker |
+| `commands_owed` | answered, ran locally, refused, ended without a result, or lost their client on a worker |
+| `commands_ran_here` | ran on the dev machine instead |
+| `commands_first_ms`, `commands_as_of_ms` | the first counted command, and when the counts were taken |
+| `offload_pct` | answered / owed, rounded down |
+
+Commands that were cancelled, that someone stopped while they waited, or that
+are still running are not owed a result. `detail.commands` and
+`dev_detail[].commands` have them too.
+
+`offload_coverage` is `rch_exec_commands` when these counts are behind the
+number. The fleet summary adds up the machines that report
+(`commands_dispatchers`). It gives a percentage only when all of them do, and
+says `some_dispatchers` until then. `attempts_only` and `unavailable` mean that
+no command counts are available. A compile that never reaches `rch exec` is not
+counted anywhere here, and neither is one that `rch exec` runs on the dev machine
+because of the configuration, for example `force_local`. The hook and the shim
+show whether builds can get past `rch`, and `local_now` counts the compilers that
+run here right now. A machine whose `rch status` fails has no counts either. The
+reason is in `collection_errors`, and the next run asks again.
 
 ### Workers
 

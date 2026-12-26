@@ -4204,8 +4204,16 @@ than a busy one, even when both store the same number of builds.
 
 One command can leave a failed attempt on one worker and a successful
 retry on another. A refusal before execution can leave no completion at
-all. The agent API keeps `offload_pct` null for this history. A fallback
-warning alone cannot establish that the local command actually ran.
+all. So these records cannot say what share of your commands is offloaded. A
+machine can hold 100 remote records and no local one while a third of its
+commands got no result.
+
+For that share, read **Commands (24 h)** in the dispatcher's drawer or
+`offload_pct` in the agent API. Both come from the `Commands` line of
+`rch status`, which counts a command once, however many workers it tried. A
+compile that never reaches `rch exec`, for example without a hook, is not in it,
+and neither is a command that runs locally because of the configuration. A
+dispatcher with an `rch` older than 2.1.51 has no share.
 
 #### Reading fleet health across dispatchers
 

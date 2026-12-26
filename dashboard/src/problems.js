@@ -577,6 +577,57 @@ export function retainedCoverage(devs) {
   return { reporting, complete, remote, local, unknown };
 }
 
+/**
+ * The share of commands that got their result from a worker, by the rule of
+ * `rch status`: nobody waits any more for a command that was cancelled or
+ * stopped while it waited, and a running one still may get its result. Rounded
+ * down, so 100 means all of them.
+ */
+export function commandShare(c) {
+  const owed = c ? c.answered + c.ran_here + c.refused + c.no_result + c.client_lost : 0;
+  return { owed, pct: owed > 0 ? Math.floor((c.answered * 100) / owed) : null };
+}
+
+/** `commandShare` in words, with what became of the other commands. */
+export function commandSummary(c) {
+  if (!c) {
+    return { share: "Unavailable. Either rch is older than 2.1.51 or its status did not answer.", others: null };
+  }
+  const { owed, pct } = commandShare(c);
+  const others = [
+    [c.ran_here, "ran locally"],
+    [c.refused, "refused"],
+    [c.no_result, "ended without a result"],
+    [c.client_lost, "lost their client on a worker"],
+    [c.left_waiting, "stopped while they waited for a worker"],
+    [c.cancelled, "cancelled"],
+    [c.running, "running or waiting"],
+  ].filter(([count]) => count > 0).map(([count, what]) => `${count} ${what}`);
+  return {
+    share: pct != null
+      ? `${c.answered} of ${owed} got their result from a worker (${pct}%)`
+      : others.length ? "None has ended yet." : "No counted commands in the last 24 hours.",
+    others: others.length ? others.join(" · ") : null,
+  };
+}
+
+/** The fleet's counts. A machine that does not report could have run anything
+ * locally, so the percentage waits until all of them do. */
+export function commandCoverage(devs) {
+  const total = { answered: 0, ran_here: 0, refused: 0, no_result: 0, client_lost: 0 };
+  const windows = new Set();
+  let reporting = 0;
+  for (const d of devs) {
+    if (!d.reachable || !d.commands) continue;
+    reporting++;
+    if (d.commands.window_hours != null) windows.add(d.commands.window_hours);
+    for (const key of Object.keys(total)) total[key] += d.commands[key];
+  }
+  const { owed, pct } = commandShare(total);
+  const complete = reporting > 0 && reporting === devs.length && windows.size <= 1;
+  return { reporting, complete, owed, ...total, pct: complete ? pct : null };
+}
+
 // Each tuple is a completion record. A retry can add another record, while
 // a refusal can leave none. Neither window measures unique submitted commands.
 export function buildWindow(d) {

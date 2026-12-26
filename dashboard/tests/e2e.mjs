@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { chromium } from "playwright";
+import { commandCoverage, commandSummary } from "../src/problems.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 let env = {};
@@ -99,7 +100,7 @@ check("unlocks with correct passphrase", kpis.length >= 5, kpis.join(" | "));
 // parseable. A codec mismatch that happened to inflate to valid-looking JSON
 // would pass every rendering assertion in this file. It runs its own decrypt
 // (independent of the app's code path) and compares SHA-256 against Node's.
-let inventory;
+let inventory, dispatchers;
 {
   const envUrl = new global.URL("data/fleet.enc.json", URL).href;
   const envelope = await (await fetch(envUrl, { signal: AbortSignal.timeout(15000) })).json();
@@ -132,7 +133,7 @@ let inventory;
   if (envelope.compression === "gzip") nodePlain = gunzipSync(nodePlain);
   const nodeDigest = createHash("sha256").update(nodePlain).digest("hex");
   try {
-    inventory = JSON.parse(nodePlain).workers;
+    ({ workers: inventory, dispatchers } = JSON.parse(nodePlain));
   } catch {
     throw new Error("Cannot parse the decrypted fleet snapshot");
   }
@@ -344,6 +345,16 @@ await page.waitForTimeout(300);
 const after = await page.evaluate(() => document.documentElement.dataset.theme);
 check("theme toggles", before !== after, `${before} -> ${after}`);
 
+const fleet = commandCoverage(dispatchers);
+const tile = await page.locator(".kpi", { hasText: "Offloaded commands" }).innerText();
+check(
+  "overview shows the share of answered commands and how many machines report it",
+  tile.includes(fleet.pct == null ? "—" : `${fleet.pct}%`) &&
+    tile.includes(`${fleet.reporting}/${dispatchers.length} dispatchers reporting`) &&
+    (fleet.reporting === 0 || tile.includes(`${fleet.answered} of ${fleet.owed} in 24 h`)),
+  tile.replace(/\s+/g, " "),
+);
+
 // dispatcher section
 // dev machines render as cards with a dev-* pill
 const devPills = await page.locator('[class*="pill dev-"]').count();
@@ -357,6 +368,10 @@ check(
   devHeads.some((h) => /offload/i.test(h)),
   devHeads.join(", "),
 );
+const devId = await page.locator(".drawer h3").first().innerText();
+const { share } = commandSummary(dispatchers.find((d) => d.id === devId)?.commands);
+const shown = await page.locator(".drawer .kv", { hasText: "Commands (24 h)" }).locator("dd").innerText();
+check("dev drawer shows this machine's share of answered commands", shown === share, shown);
 check(
   "dev drawer shows this machine's pool view",
   devHeads.some((h) => /view of the pool/i.test(h)),

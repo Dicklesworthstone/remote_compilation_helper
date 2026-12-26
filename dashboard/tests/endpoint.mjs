@@ -173,7 +173,15 @@ try {
     const config = { ok: true, text: JSON.stringify({ workers: [{
       id: worker.id, host: worker.host, user: worker.user, max_build_growth_gib: 12,
     }] }) };
-    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status, config }, null));
+    const n = { rc: 0, text: JSON.stringify({ success: true, timestamp: 1_787_886_400, data: {
+      schema_version: "1.4.0",
+      commands: {
+        window_hours: 24, first_started_unix_ms: 1_787_800_000_123, answered: 199, ran_here: 1,
+        refused: 0, no_result: 0, client_lost: 0, left_waiting: 6, cancelled: 2, running: 3,
+      },
+    } }) };
+    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status, config }, { sections: { n } }));
+    dev.commands = observed.commands;
     dev.pool_growth_caps_v1 = observed.pool_growth_caps_v1;
     dev.tests = observed.tests;
     dev.active = observed.active;
@@ -398,6 +406,21 @@ if (testDispatcher) {
       tests.failures_by_reason?.worker_refused === 3 &&
       tests.worker_refusals_by_code?.["RCH-E330"] === 2 &&
       tests.worker_refusals_by_code?.unknown === 1,
+  );
+  chk(
+    "encrypted snapshot preserves the share of commands with its denominator and time",
+    dev_machine?.offload_pct === 99 && dev_machine.commands_answered === 199 &&
+      dev_machine.commands_owed === 200 && dev_machine.commands_ran_here === 1 &&
+      dev_machine.commands_as_of_ms === 1_787_886_400_000 && detail.commands?.left_waiting === 6,
+  );
+  // The other machines of the fixture do not count commands.
+  const fleet = JSON.parse(
+    (await call("/api/fleet?view=problems&format=json", { authorization: `Bearer ${PW}` })).body,
+  ).summary;
+  chk(
+    "one counting machine gives the fleet counts and no percentage",
+    fleet.offload_pct === null && fleet.offload_coverage === "some_dispatchers" &&
+      fleet.commands_answered === 199 && fleet.commands_owed === 200 && fleet.commands_dispatchers === 1,
   );
 }
 

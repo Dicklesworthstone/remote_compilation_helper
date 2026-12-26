@@ -19,7 +19,7 @@ import {
   computeTotals, dispatcherFromProbe, historyPoint, mergeWorkers, projectDispatchers, sectionsFromApi,
 } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
-import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS, recentWorkerBuilds } from "../src/problems.js";
+import { buildProblems, commandCoverage, commandSummary, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS, recentWorkerBuilds } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
 import {
   buildLlmView,
@@ -2039,6 +2039,72 @@ chk(
       dev.basis === basis && dev.remote_builds === rem && dev.local_builds === loc &&
       dev.unknown_location === unknown && (!unknown || (browser.remotePct === null &&
         browser.records.unknown === unknown && !dev.locations_complete && browser.level !== "local-only")));
+  }
+
+  // The share of commands. Each expectation is counted by hand from the row.
+  const commands = (over) => ({
+    window_hours: 24, first_started_unix_ms: SNAP_MS - 3_600_000, as_of_unix_ms: SNAP_MS,
+    answered: 0, ran_here: 0, refused: 0, no_result: 0, client_lost: 0,
+    left_waiting: 0, cancelled: 0, running: 0, ...over,
+  });
+  const none = commands({ window_hours: null, first_started_unix_ms: null });
+  for (const [name, counts, pct, owed, share, others] of [
+    ["all answered", commands({ answered: 5 }), 100, 5, "5 of 5 got their result from a worker (100%)", null],
+    ["one of 200 ran locally", commands({ answered: 199, ran_here: 1 }), 99, 200,
+      "199 of 200 got their result from a worker (99%)", "1 ran locally"],
+    ["refused, failed and lost", commands({ answered: 1, refused: 1, no_result: 1, client_lost: 1 }), 25, 4,
+      "1 of 4 got their result from a worker (25%)",
+      "1 refused · 1 ended without a result · 1 lost their client on a worker"],
+    ["only refused", commands({ refused: 3 }), 0, 3, "0 of 3 got their result from a worker (0%)", "3 refused"],
+    ["nobody waits for these", commands({ answered: 1, left_waiting: 6, cancelled: 2, running: 3 }), 100, 1,
+      "1 of 1 got their result from a worker (100%)",
+      "6 stopped while they waited for a worker · 2 cancelled · 3 running or waiting"],
+    ["only running", commands({ running: 2 }), null, 0, "None has ended yet.", "2 running or waiting"],
+    ["none started", none, null, 0, "No counted commands in the last 24 hours.", null],
+  ]) {
+    const view = history({ commands: counts });
+    const diagnosis = buildLlmView({ ...snapFx, dispatchers: [d({ commands: counts })] },
+      { view: "diagnose", target: d().id, now: SNAP_MS });
+    const browser = derive.classifyDispatcher(d({ commands: counts }));
+    const text = commandSummary(browser.commands);
+    const row = (v) => v.dev_machines[0];
+    const seen = [view, decodeToon(encodeView(view)), JSON.parse(encodeView(view, "json"))];
+    chk(`commands, ${name}: browser, JSON and TOON agree on the share and its denominator`,
+      seen.every((v) => row(v).offload_pct === pct && row(v).commands_owed === owed &&
+        row(v).commands_answered === counts.answered && row(v).commands_ran_here === counts.ran_here &&
+        row(v).commands_first_ms === counts.first_started_unix_ms && row(v).commands_as_of_ms === SNAP_MS &&
+        row(v).offload_coverage === "rch_exec_commands" && v.summary.offload_pct === pct &&
+        v.summary.commands_owed === owed && v.summary.offload_coverage === "rch_exec_commands") &&
+      text.share === share && text.others === others &&
+      isDeepStrictEqual(decodeToon(encodeView(diagnosis)).detail.commands, counts),
+      JSON.stringify([row(view), text]));
+  }
+  const legacy = history({}).dev_machines[0];
+  chk("commands, not reported: no share, and the browser says why",
+    legacy.offload_pct === null && legacy.commands_owed === null && legacy.commands_answered === null &&
+    legacy.offload_coverage === "attempts_only" && commandSummary(d().commands).share.startsWith("Unavailable"));
+  const fleet = (...rows) => {
+    const dispatchers = rows.map((over, i) => d({ id: `m${i}`, ...over }));
+    const { summary } = buildLlmView({ ...snapFx, dispatchers }, { now: SNAP_MS });
+    const { pct, owed, answered, reporting } = commandCoverage(dispatchers);
+    return [summary.offload_pct, summary.commands_answered, summary.commands_owed,
+      summary.commands_dispatchers, summary.offload_coverage,
+      isDeepStrictEqual([pct, owed, answered, reporting], [summary.offload_pct, summary.commands_owed ?? 0,
+        summary.commands_answered ?? 0, summary.commands_dispatchers])];
+  };
+  const good = { commands: commands({ answered: 9, refused: 1 }) };
+  const bad = { commands: commands({ answered: 1, ran_here: 29 }) };
+  for (const [name, rows, expected] of [
+    ["adds commands, not percentages", [good, bad], [25, 10, 40, 2, "rch_exec_commands"]],
+    ["a quiet machine adds nothing", [good, { commands: none }], [90, 9, 10, 2, "rch_exec_commands"]],
+    ["one machine does not report", [good, {}], [null, 9, 10, 1, "some_dispatchers"]],
+    ["one machine is unreachable", [good, { ...bad, reachable: false }], [null, 9, 10, 1, "some_dispatchers"]],
+    ["windows of different length", [good, { commands: commands({ answered: 1, window_hours: 1 }) }],
+      [null, 10, 11, 2, "some_dispatchers"]],
+    ["no machine reports", [{}, {}], [null, null, null, 0, "attempts_only"]],
+  ]) {
+    const seen = fleet(...rows);
+    chk(`fleet share, ${name}`, isDeepStrictEqual(seen, [...expected, true]), JSON.stringify(seen));
   }
 
   const closed = { ...snapFx.dispatchers[0], posture: "admission_closed", readiness: {
