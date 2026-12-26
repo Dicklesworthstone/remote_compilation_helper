@@ -690,6 +690,9 @@ struct OwnershipWrite {
     snapshot: DurableOwnership,
     #[cfg(test)]
     fail_after_rename: bool,
+    /// How often the folder is removed in the middle of this write.
+    #[cfg(test)]
+    folder_vanishes: u32,
 }
 
 #[derive(Default)]
@@ -988,6 +991,9 @@ pub struct BuildHistory {
     journal: OwnershipJournal,
     #[cfg(test)]
     fail_after_ownership_rename: std::sync::atomic::AtomicBool,
+    /// Consumed by the next ownership write.
+    #[cfg(test)]
+    ownership_folder_vanishes: std::sync::atomic::AtomicU32,
 }
 
 /// One build's use of a daemon-owned SSH connection, from grant to return.
@@ -1090,6 +1096,8 @@ impl BuildHistory {
             journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_folder_vanishes: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -4299,6 +4307,8 @@ impl BuildHistory {
             journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_folder_vanishes: std::sync::atomic::AtomicU32::new(0),
         };
         // A fresh start has nothing to make durable: the snapshot would hold
         // only the clock-derived queue epoch, which the next start recomputes,
@@ -4446,6 +4456,25 @@ impl BuildHistory {
         );
 
         Ok(())
+    }
+
+    /// Write every state file again from memory, because their folder was
+    /// removed while this daemon ran (bd-c4chd). All of them, not only the
+    /// missing ones: a build that ended in between has started a new history
+    /// file that holds nothing but itself.
+    pub(crate) fn rewrite_files(&self) {
+        let written = self.compact().and_then(|()| {
+            let edit = self.journal.edit();
+            let active = self.active_write_for_update(None);
+            self.persist_ownership(active, edit, None)
+        });
+        if let Err(error) = written {
+            warn!(%error, "Could not write the daemon state again");
+        }
+        let mut book = self.footprints.write().unwrap_or_else(|e| e.into_inner());
+        self.persist_footprints(&mut book, Utc::now().timestamp());
+        drop(book);
+        self.persist_live_checkout_fences();
     }
 
     pub fn terminal_build(&self, build_id: u64, wrapper: &str) -> Option<BuildRecord> {
@@ -5006,13 +5035,25 @@ impl BuildHistory {
             snapshot,
             #[cfg(test)]
             fail_after_rename: self.fail_after_ownership_rename.load(Ordering::SeqCst),
+            #[cfg(test)]
+            folder_vanishes: self.ownership_folder_vanishes.swap(0, Ordering::SeqCst),
         })
     }
 }
 
 impl OwnershipWrite {
-    fn commit(self) -> std::io::Result<()> {
-        let path = self.path;
+    /// A cache cleaner can remove the whole folder between two steps
+    /// (bd-c4chd). The write holds everything and makes the folder itself, so
+    /// it is repeated once instead of closing admission until a restart.
+    fn commit(mut self) -> std::io::Result<()> {
+        match self.write() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.write(),
+            result => result,
+        }
+    }
+
+    fn write(&mut self) -> std::io::Result<()> {
+        let path = &self.path;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -5028,7 +5069,12 @@ impl OwnershipWrite {
         serde_json::to_writer(&mut writer, &self.snapshot)?;
         let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &path)?;
+        #[cfg(test)]
+        if self.folder_vanishes > 0 {
+            self.folder_vanishes -= 1;
+            std::fs::remove_dir_all(parent)?;
+        }
+        std::fs::rename(&temporary, path)?;
         #[cfg(test)]
         if self.fail_after_rename {
             return Err(std::io::Error::other(
@@ -14263,6 +14309,71 @@ mod tests {
             let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
             assert_eq!(recovered.queued_build(row.id).is_none(), after_rename);
         }
+    }
+
+    /// A cache cleaner removes the folder while its files are being written
+    /// (bd-c4chd). Once is survived. A folder that keeps vanishing still closes
+    /// admission, like every other failed ownership write.
+    #[test]
+    fn an_ownership_write_survives_the_removal_of_its_folder() {
+        for (removals, survives) in [(1, true), (2, false)] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("cache/history.jsonl");
+            let history = BuildHistory::new(10).with_persistence(path.clone());
+            let enqueue = |owner: &str| {
+                history.enqueue_build("project".into(), "build".into(), 0, 1, Some(owner.into()))
+            };
+            let first = enqueue("first").unwrap();
+            history
+                .ownership_folder_vanishes
+                .store(removals, Ordering::SeqCst);
+            assert_eq!(enqueue("second").is_some(), survives, "{removals}");
+            assert_eq!(history.ownership_failed(), !survives, "{removals}");
+            assert_eq!(enqueue("third").is_some(), survives, "{removals}");
+            drop(history);
+            if survives {
+                let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
+                assert!(recovered.queued_build(first.id).is_some());
+                assert_eq!(recovered.queued_builds().len(), 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn all_state_files_are_written_again_after_their_folder_was_removed() {
+        let root = TempDir::new().unwrap();
+        let folder = root.path().join("cache");
+        let path = folder.join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let row = history
+            .enqueue_build("project".into(), "build".into(), 0, 1, Some("owner".into()))
+            .unwrap();
+        let record = || {
+            history
+                .record(make_build_record(history.next_id()))
+                .unwrap()
+        };
+        record().await.unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        // Ends before anyone has noticed, and starts a history file of its own.
+        record().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+
+        history.rewrite_files();
+
+        assert!(!history.ownership_failed());
+        for extension in [
+            "jsonl",
+            "ownership.json",
+            "footprints.json",
+            "live_checkouts.json",
+        ] {
+            assert!(path.with_extension(extension).is_file(), "{extension}");
+        }
+        drop(history);
+        let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(recovered.queued_build(row.id).is_some());
+        assert_eq!(recovered.recent(10).len(), 2);
     }
 
     #[test]

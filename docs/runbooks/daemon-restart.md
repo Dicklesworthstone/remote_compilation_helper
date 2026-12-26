@@ -484,10 +484,16 @@ Without `--history-file`, four files sit beside the socket: `rch.history.jsonl`
 (finished builds), `rch.history.ownership.json` (builds this host still owns on
 workers), `rch.history.footprints.json` (measured disk growth) and
 `rch.history.live_checkouts.json`. `$XDG_RUNTIME_DIR` is usually a RAM disk, so
-a reboot removes them.
+a reboot removes them. Without that variable, as on macOS, they sit in the
+user's cache folder (`~/Library/Caches/rch`), which cleanup tools empty.
 
-For a socket in that directory or under `/run`, `rchd` copies them to
-`<state>/daemon/<socket path with - for />/`, for example
+A daemon that runs while the folder is removed keeps its builds, also the
+waiting ones. Within about a second it binds the socket again, writes the four
+files again and logs `The daemon's socket file was removed`. Commands that start
+in between do not reach the daemon. Tell the cleanup tool to skip the folder.
+
+For a socket in one of these directories or under `/run`, `rchd` also copies the
+files to `<state>/daemon/<socket path with - for />/`, for example
 `~/.local/state/rch/daemon/run-user-1000-rch.sock/`. `<state>` is
 `RCH_STATE_HOME`, else `$XDG_STATE_HOME/rch`, else `~/.local/state/rch`. A start
 puts back every file that is missing beside the socket and logs it. Builds that

@@ -3738,7 +3738,7 @@ The resulting growth allowance includes at least 2 GiB or 25% above the estimate
 worker reserve floors and active reservations are accounted for separately.
 Recent high-water measurements are retained for 30 days in
 `history.footprints.json` beside the build history. When that is a runtime
-directory that a reboot empties, `rchd` also keeps
+directory that a reboot empties, or the user's cache folder, `rchd` also keeps
 [copies in the state directory](docs/runbooks/daemon-restart.md#daemon-state-after-a-reboot).
 
 On a worker where you have measured smaller builds, set `max_build_growth_gib = 12`

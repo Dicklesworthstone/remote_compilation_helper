@@ -1305,6 +1305,36 @@ async fn try_bind_daemon_socket(socket: &Path) -> Result<BindAttempt> {
     })
 }
 
+/// How often the daemon looks whether its socket file is still there. One
+/// `lstat`, and often enough that no client starts a second daemon meanwhile.
+const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bind the socket again after its file has vanished, for example with the
+/// whole cache folder (bd-c4chd). The daemon would otherwise go on, healthy in
+/// its own eyes, where no new client can reach it. Open connections do not
+/// need the file, so waiting builds keep their place.
+///
+/// `Ok(None)` while there is a file, whoever it belongs to: a second daemon
+/// that has taken the path is not pushed aside.
+async fn rebind_vanished_socket(socket: &Path) -> Result<Option<UnixListener>> {
+    match std::fs::symlink_metadata(socket) {
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("look for daemon socket {}", socket.display()));
+        }
+    }
+    if let Some(folder) = socket.parent() {
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("create socket folder {}", folder.display()))?;
+    }
+    match try_bind_daemon_socket(socket).await? {
+        BindAttempt::Bound { listener, .. } => Ok(Some(listener)),
+        BindAttempt::SocketHeld => Ok(None),
+    }
+}
+
 async fn socket_has_live_listener(socket: &Path) -> Result<bool> {
     match timeout(Duration::from_millis(300), UnixStream::connect(socket)).await {
         Ok(Ok(_stream)) => Ok(true),
@@ -1652,13 +1682,18 @@ async fn async_main() -> Result<()> {
     }
 
     // Ownership is mandatory. An isolated socket gets isolated default storage.
-    // Default storage in the runtime directory also gets copies on disk.
+    // Default storage in the runtime directory or in the cache folder also gets
+    // copies in the state directory.
     let mirror_directory = match &cli.history_file {
         Some(_) => None,
         None => state_mirror::directory(
             &bound_socket,
             std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
+                .as_deref(),
+            // The bound path has its links resolved, so this one needs it too.
+            directories::BaseDirs::new()
+                .and_then(|user| std::fs::canonicalize(user.cache_dir()).ok())
                 .as_deref(),
             &rch_common::job_identity::default_state_root(),
         ),
@@ -2306,8 +2341,34 @@ async fn async_main() -> Result<()> {
     // Main accept loop - platform-specific due to SIGHUP handling
     #[cfg(unix)]
     let shutdown_reason = {
+        let mut listener = listener;
+        let mut socket_check = interval(SOCKET_CHECK_INTERVAL);
+        let mut rebind_failing = false;
         loop {
             tokio::select! {
+                _ = socket_check.tick() => match rebind_vanished_socket(&bound_socket).await {
+                    Ok(None) => {}
+                    Ok(Some(bound)) => {
+                        listener = bound;
+                        rebind_failing = false;
+                        warn!(
+                            socket = %bound_socket.display(),
+                            "The daemon's socket file was removed; bound it again and writing \
+                             the state files again. Keep cleanup tools away from this folder"
+                        );
+                        // They sit beside the socket and went with it.
+                        let history = context.history.clone();
+                        tokio::task::spawn_blocking(move || history.rewrite_files());
+                    }
+                    Err(error) => {
+                        // Tried again at every check, but said only once.
+                        if !std::mem::replace(&mut rebind_failing, true) {
+                            error!(
+                                "The daemon's socket file is gone and cannot be bound again: {error:#}"
+                            );
+                        }
+                    }
+                },
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok((stream, _addr)) => {
@@ -3191,6 +3252,49 @@ mod tests {
             lease.daemon_socket_path = Some(owner);
             assert_eq!(lease.is_owned_by_daemon_socket(&bound).unwrap(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_vanished_socket_is_bound_again_and_nothing_else_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = socket_test_dir();
+        let folder = root.join("cache");
+        std::fs::create_dir(&folder).unwrap();
+        let (first, socket) =
+            bind_daemon_socket_with_mode(&folder.join("rch.sock"), false, Duration::ZERO)
+                .await
+                .unwrap();
+        let mut waiting = UnixStream::connect(&socket).await.unwrap();
+        let (mut served, _) = first.accept().await.unwrap();
+
+        // In place: nothing to do, also when another daemon owns the file.
+        assert!(rebind_vanished_socket(&socket).await.unwrap().is_none());
+
+        std::fs::rename(&folder, root.join("removed")).unwrap();
+        let second = rebind_vanished_socket(&socket).await.unwrap().unwrap();
+        drop(first);
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let (client, accepted) = tokio::join!(UnixStream::connect(&socket), second.accept());
+        assert!(client.is_ok() && accepted.is_ok());
+        // The client that was connected before does not notice any of it.
+        served.write_all(b"worker").await.unwrap();
+        let mut answer = [0; 6];
+        waiting.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"worker");
+
+        std::fs::rename(&socket, folder.join("moved.sock")).unwrap();
+        std::fs::write(&socket, "an operator's file").unwrap();
+        assert!(rebind_vanished_socket(&socket).await.unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(&socket).unwrap(),
+            "an operator's file"
+        );
+        // Where no folder can be, an error; a later check tries again.
+        let blocked = socket.join("rch.sock");
+        assert!(rebind_vanished_socket(&blocked).await.is_err());
     }
 
     #[tokio::test]

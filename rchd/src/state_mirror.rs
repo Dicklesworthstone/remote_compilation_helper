@@ -1,10 +1,14 @@
-//! Copies on disk of the daemon state that lives in the runtime directory.
+//! Copies on disk of the daemon state that lives in the runtime directory or
+//! in the user's cache folder.
 //!
 //! Unless `--history-file` says otherwise, the build history, the ownership
 //! snapshot, the learned footprints and the live-checkout fences sit beside the
 //! socket. On Linux that is usually `$XDG_RUNTIME_DIR`, a RAM disk: a reboot
 //! erased the record of every remote build this host owns and weeks of
-//! measured disk use.
+//! measured disk use. Without that variable, as on every Mac, it is the cache
+//! folder, which cleanup tools empty because a cache can be made again
+//! (bd-c4chd). A daemon that runs at that moment writes its files again
+//! itself; the copies are for one that does not.
 //!
 //! The live files stay where they are. Every admission and release waits until
 //! its ownership snapshot is synced, and a loaded disk can hold one sync for
@@ -38,18 +42,21 @@ const FILES: [(&str, Duration); 4] = [
 ];
 
 /// Where the copies for the daemon on `socket` belong, or `None` when its
-/// files already sit in a directory that survives a reboot.
+/// files already sit in a directory that survives reboots and cache cleaners.
 ///
 /// Each socket has its own directory, because daemons on different sockets
 /// must never read each other's ownership.
 pub fn directory(
     socket: &Path,
     runtime_directory: Option<&Path>,
+    cache_directory: Option<&Path>,
     state_root: &Path,
 ) -> Option<PathBuf> {
     let volatile = socket.starts_with("/run")
-        || runtime_directory
-            .is_some_and(|runtime| !runtime.as_os_str().is_empty() && socket.starts_with(runtime));
+        || [runtime_directory, cache_directory]
+            .into_iter()
+            .flatten()
+            .any(|folder| !folder.as_os_str().is_empty() && socket.starts_with(folder));
     // The spelling systemd uses for paths: distinct sockets stay distinct.
     let name: String = socket
         .to_str()?
@@ -287,7 +294,8 @@ mod tests {
             let runtime = root.path().join("run");
             fs::create_dir(&runtime).unwrap();
             let socket = runtime.join("rch.sock");
-            let mirror = directory(&socket, Some(&runtime), &root.path().join("state")).unwrap();
+            let state = root.path().join("state");
+            let mirror = directory(&socket, Some(&runtime), None, &state).unwrap();
             Self {
                 history: socket.with_extension("history.jsonl"),
                 mirror,
@@ -330,10 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn only_sockets_in_the_runtime_directory_get_copies() {
+    fn only_sockets_in_a_runtime_or_cache_directory_get_copies() {
         let state = Path::new("/home/me/.local/state/rch");
         let of = |socket: &str, runtime: Option<&str>| {
-            directory(Path::new(socket), runtime.map(Path::new), state)
+            directory(Path::new(socket), runtime.map(Path::new), None, state)
         };
         let expected = state.join("daemon/run-user-1000-rch.sock");
         assert_eq!(
@@ -343,6 +351,22 @@ mod tests {
         // A daemon started by a supervisor may not have the variable.
         assert_eq!(of("/run/user/1000/rch.sock", None), Some(expected));
         assert!(of("/custom/runtime/rch.sock", Some("/custom/runtime")).is_some());
+        // On a Mac: a cache cleaner may empty this folder at any time.
+        let cached = |socket: &str, cache: &str| {
+            directory(Path::new(socket), None, Some(Path::new(cache)), state)
+        };
+        let caches = "/Users/me/Library/Caches";
+        assert_eq!(
+            cached("/Users/me/Library/Caches/rch/rch.sock", caches),
+            Some(state.join("daemon/Users-me-Library-Caches-rch-rch.sock"))
+        );
+        for (socket, cache) in [
+            ("/Users/me/Library/Caches-old/rch.sock", caches),
+            ("/Users/me/rch/rch.sock", caches),
+            ("/Users/me/rch/rch.sock", ""),
+        ] {
+            assert_eq!(cached(socket, cache), None, "{socket} {cache:?}");
+        }
         // These directories survive a reboot, or are someone's explicit choice.
         for runtime in [None, Some(""), Some("/run/user/1000")] {
             assert_eq!(of("/home/me/.cache/rch/rch.sock", runtime), None);
