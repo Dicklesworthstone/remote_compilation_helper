@@ -181,6 +181,8 @@ try {
       },
     } }) };
     const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status, config }, { sections: { n } }));
+    // One machine counts its commands, the others run an older rch.
+    for (const other of snapshot.dispatchers) other.commands = null;
     dev.commands = observed.commands;
     dev.pool_growth_caps_v1 = observed.pool_growth_caps_v1;
     dev.tests = observed.tests;

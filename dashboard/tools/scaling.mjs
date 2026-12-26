@@ -314,6 +314,23 @@ export function synthFleet(n, seed = 0x5eed) {
           }
         : null,
       saved_time_ms: reachable ? Math.floor(r() * 9e8) : null,
+      // `rch status` counts commands since 2.1.51. These take nothing from `r`,
+      // so the rest of the fleet stays the one that earlier sweeps measured.
+      commands: reachable
+        ? {
+            window_hours: 24,
+            first_started_unix_ms: (nowUnix - 86000 + di) * 1000,
+            as_of_unix_ms: (nowUnix - di) * 1000,
+            answered: 200 + di,
+            ran_here: di % 7,
+            refused: 40 + (di % 30),
+            no_result: di % 17,
+            client_lost: di % 19,
+            left_waiting: di % 90,
+            cancelled: di % 70,
+            running: di % 10,
+          }
+        : null,
       active_builds: Math.floor(r() * 6),
       queued_builds: Math.floor(r() * 4),
       builds,
