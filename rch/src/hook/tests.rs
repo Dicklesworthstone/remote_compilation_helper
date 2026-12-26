@@ -20501,34 +20501,44 @@ fn test_daemon_response_timeout_defaults_and_overrides() {
 }
 
 /// A build refused after the default wait asked again from the back of the
-/// queue, up to six times in a row (bd-3v3k1).
+/// queue, up to six times in a row, and jobs that waited for an hour did so
+/// eight times in a queue that took longer than that (bd-3v3k1).
 #[test]
-fn only_a_build_that_waited_for_the_default_time_is_told_how_to_wait_longer() {
+fn a_build_whose_wait_was_too_short_is_told_how_to_wait_longer() {
     let _guard = test_guard!();
     let timeout = SelectionReason::SelectionError("queue_timeout".to_owned());
     let advice = |job, global, wait| longer_wait_advice_for(&timeout, job, global, wait);
 
-    let told = advice(false, None, None).expect("a default wait gets the advice");
-    // The advice must work: a request made that way joins the long queue.
-    let setting = told
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="))
-        .expect("the advice names the variable with a value");
-    let mut query = String::new();
-    daemon_response_timeout_for(true, false, None, Some(setting)).append_queue_parameters(
-        &mut query,
-        "cargo test",
-        false,
-    );
-    assert_eq!(
-        query,
-        "&wait=1&wait_timeout_secs=3599&queue_wait_class=batch"
-    );
+    // The advice must work: a request made that way joins the long queue, and
+    // whoever has followed it once is not told the same again.
+    for (wait, seconds) in [(None, 3599), (Some("900"), 21599), (Some("3600"), 21599)] {
+        let told = advice(false, None, wait).expect("a wait below six hours gets the advice");
+        let setting = told
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="))
+            .expect("the advice names the variable with a value");
+        let mut query = String::new();
+        daemon_response_timeout_for(true, false, None, Some(setting)).append_queue_parameters(
+            &mut query,
+            "cargo test",
+            false,
+        );
+        assert_eq!(
+            query,
+            format!("&wait=1&wait_timeout_secs={seconds}&queue_wait_class=batch")
+        );
+        assert_ne!(advice(false, None, Some(setting)), Some(told));
+    }
+    assert_eq!(advice(false, None, Some("21600")), None);
 
     // An invalid value counts as none, here as for the wait itself.
-    assert_eq!(advice(false, Some("soon"), Some("0")), Some(told));
-    assert_eq!(advice(false, None, Some("900")), None);
+    assert_eq!(
+        advice(false, Some("soon"), Some("0")),
+        advice(false, None, None)
+    );
+    // This one overrides the variable, so the advice would be wrong.
     assert_eq!(advice(false, Some("900"), None), None);
+    assert_eq!(advice(false, Some("900"), Some("900")), None);
     assert_eq!(advice(true, None, None), None);
     for other in [
         SelectionReason::AllWorkersBusy,

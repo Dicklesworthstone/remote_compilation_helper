@@ -1942,8 +1942,9 @@ fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonRespo
 }
 
 /// How a build whose queue wait ran out keeps its place next time (bd-3v3k1).
-/// Only for a build that waited for the default time: a job waits for hours
-/// anyway, and a general response timeout would override the variable.
+/// A job waits for hours anyway, and a general response timeout would override
+/// the variable. A build that chose a wait learns that it was too short for
+/// this queue, unless it already waited as long as a job does.
 pub(super) fn longer_wait_advice_for(
     reason: &SelectionReason,
     job_mode: bool,
@@ -1952,15 +1953,22 @@ pub(super) fn longer_wait_advice_for(
 ) -> Option<&'static str> {
     let timed_out =
         matches!(reason, SelectionReason::SelectionError(tag) if tag == "queue_timeout");
-    let chosen = [global_override, wait_override]
-        .into_iter()
-        .flatten()
-        .any(|value| parse_timeout_secs(value).is_some());
-    (timed_out && !job_mode && !chosen).then_some(
-        "asking again starts at the back of the queue, but with \
-         RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600 a build keeps its place for an hour \
-         (allow the command that much time)",
-    )
+    if !timed_out || job_mode || global_override.and_then(parse_timeout_secs).is_some() {
+        return None;
+    }
+    match wait_override.and_then(parse_timeout_secs) {
+        None => Some(
+            "asking again starts at the back of the queue, but with \
+             RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600 a build keeps its place for an hour \
+             (allow the command that much time)",
+        ),
+        Some(secs) if secs < DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS => Some(
+            "the queue took longer than the wait you set, and asking again starts at its back; \
+             RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=21600 keeps the place for six hours, and \
+             with `rch exec --detach` the build waits on after this command has ended",
+        ),
+        Some(_) => None,
+    }
 }
 
 pub(super) fn longer_wait_advice(reason: &SelectionReason, job_mode: bool) -> Option<&'static str> {
