@@ -315,6 +315,61 @@ fn raw_discovery_preserves_json_and_reports_delivery_failure() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn agent_hook_requests_distinguish_detection_only_and_unknown_agents() {
+    let home = tempfile::tempdir().unwrap().keep();
+    for format in ["json", "toon"] {
+        let run = |args: &[&str], exit: i32| {
+            let output = inventory_command(&home, format, args).output().unwrap();
+            assert_eq!(output.status.code(), Some(exit), "{args:?} {output:?}");
+            let doc = inventory_document(&output, format);
+            assert_eq!(doc["command"], args[..2].join(" "));
+            assert_eq!(doc["success"], exit == 0);
+            if exit != 0 {
+                let error = &doc["error"];
+                assert_eq!(error["code"], "RCH-E004");
+                assert_eq!(error["category"], "config");
+                let advice = error["remediation"].as_array().unwrap();
+                assert!(
+                    advice
+                        .iter()
+                        .any(|s| s.as_str().unwrap().contains("rch agents list --all"))
+                );
+                assert!(!advice.iter().any(|s| s.as_str().unwrap().contains("lock")));
+            }
+            doc
+        };
+        for id in ["cursor", "windsurf", "aider", "cline"] {
+            let status = run(&["agents", "status", id], 0);
+            assert_eq!(status["data"]["can_install_hook"], false);
+            let name = status["data"]["name"].as_str().unwrap();
+            for operation in ["install-hook", "uninstall-hook"] {
+                let doc = run(&["agents", operation, id, "--dry-run"], 1);
+                let message = doc["error"]["message"].as_str().unwrap();
+                assert!(message.contains(name) && message.contains("Detection only"));
+                assert!(
+                    doc["error"]["remediation"]
+                        .to_string()
+                        .contains("can_install_hook=true")
+                );
+            }
+        }
+        for args in [
+            &["agents", "status", "curzor"][..],
+            &["agents", "install-hook", "curzor", "--dry-run"],
+            &["agents", "uninstall-hook", "curzor", "--dry-run"],
+        ] {
+            let doc = run(args, 1);
+            let message = doc["error"]["message"].as_str().unwrap();
+            assert!(message.contains("curzor") && message.contains("cursor"));
+        }
+        let preview = run(&["agents", "install-hook", "codex", "--dry-run"], 0);
+        assert_eq!(preview["data"]["dry_run"], true);
+        assert!(!home.join(".codex/hooks.json").exists());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn inventory_delivery_failure_reaches_process_status() {

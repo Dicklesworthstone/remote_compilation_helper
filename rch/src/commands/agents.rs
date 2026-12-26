@@ -4,8 +4,10 @@
 //! AI coding agent integrations (Claude Code, Cursor, etc.) and their RCH hooks.
 
 use anyhow::Result;
-use rch_common::ApiResponse;
+use rch_common::{ApiError, ApiResponse, ErrorCode};
 
+use crate::agent::AgentKind;
+use crate::error::HookError;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 
@@ -13,9 +15,45 @@ use crate::ui::theme::StatusIndicator;
 // Agents Commands
 // =============================================================================
 
+fn requested_agent(id: &str) -> Result<AgentKind> {
+    AgentKind::from_id(id).ok_or_else(|| {
+        let names = AgentKind::ALL
+            .iter()
+            .map(AgentKind::id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        ApiError {
+            message: format!("Unknown agent {id:?}. Valid agents are {names}"),
+            remediation: vec![
+                "Run `rch agents list --all` to check agent names and hook support".into(),
+            ],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
+        }
+        .into()
+    })
+}
+
+fn hook_edit_error(error: anyhow::Error) -> anyhow::Error {
+    // Detection-only agents are valid inventory entries. Preserve unrelated
+    // failures (including settings I/O) for the normal error handler.
+    let Some(unsupported @ HookError::NotSupported { .. }) = error.downcast_ref::<HookError>()
+    else {
+        return error;
+    };
+    ApiError {
+        message: unsupported.to_string(),
+        remediation: vec![
+            "Run `rch agents list --all` to check hook support".into(),
+            "Only request hook changes for agents with can_install_hook=true".into(),
+        ],
+        ..ApiError::from_code(ErrorCode::ConfigValidationError)
+    }
+    .into()
+}
+
 /// List detected AI coding agents and their RCH hook status.
 pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{AgentKind, HookStatus, check_hook_status, detect_agents};
+    use crate::agent::{HookStatus, check_hook_status, detect_agents};
 
     let style = ctx.theme();
 
@@ -137,21 +175,13 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
 
 /// Show detailed status for a specific agent or all detected agents.
 pub async fn agents_status(agent: Option<String>, verify: bool, ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{
-        AgentKind, HookStatus, check_hook_status, detect_single_agent, inspect_hook,
-    };
+    use crate::agent::{HookStatus, check_hook_status, detect_single_agent, inspect_hook};
 
     let style = ctx.theme();
 
     // If specific agent requested, show only that one
     if let Some(ref agent_name) = agent {
-        let kind = AgentKind::from_id(agent_name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Unknown agent: {}. Valid agents: {:?}",
-                agent_name,
-                AgentKind::ALL.iter().map(|k| k.id()).collect::<Vec<_>>()
-            )
-        })?;
+        let kind = requested_agent(agent_name)?;
 
         let mut detected = detect_single_agent(kind)?;
         let hook_status = check_hook_status(kind).unwrap_or(HookStatus::NeedsUpdate);
@@ -240,23 +270,12 @@ pub async fn agents_status(agent: Option<String>, verify: bool, ctx: &OutputCont
 
 /// Install the RCH hook for a specified AI coding agent.
 pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{AgentKind, install_hook};
+    use crate::agent::install_hook;
     use crate::state::primitives::IdempotentResult;
 
     let style = ctx.theme();
 
-    // Parse the agent name
-    let kind = AgentKind::from_id(agent).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Unknown agent '{}'. Supported agents: {}",
-            agent,
-            AgentKind::ALL
-                .iter()
-                .map(|k| k.id())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })?;
+    let kind = requested_agent(agent)?;
 
     if !ctx.is_json() {
         if dry_run {
@@ -266,7 +285,7 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
         }
     }
 
-    let result = install_hook(kind, dry_run)?;
+    let result = install_hook(kind, dry_run).map_err(hook_edit_error)?;
     let review = match kind {
         AgentKind::CodexCli => Some(
             "Check /hooks in Codex for discovery, enablement and trust before relying on this hook.",
@@ -329,23 +348,12 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
 
 /// Uninstall the RCH hook from a specified AI coding agent.
 pub fn agents_uninstall_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{AgentKind, uninstall_hook};
+    use crate::agent::uninstall_hook;
     use crate::state::primitives::IdempotentResult;
 
     let style = ctx.theme();
 
-    // Parse the agent name
-    let kind = AgentKind::from_id(agent).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Unknown agent '{}'. Supported agents: {}",
-            agent,
-            AgentKind::ALL
-                .iter()
-                .map(|k| k.id())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })?;
+    let kind = requested_agent(agent)?;
 
     if !ctx.is_json() {
         if dry_run {
@@ -355,7 +363,7 @@ pub fn agents_uninstall_hook(agent: &str, dry_run: bool, ctx: &OutputContext) ->
         }
     }
 
-    let result = uninstall_hook(kind, dry_run)?;
+    let result = uninstall_hook(kind, dry_run).map_err(hook_edit_error)?;
 
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok(

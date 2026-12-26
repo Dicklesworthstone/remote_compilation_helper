@@ -793,7 +793,10 @@ trusted hook has unknown execution until you observe it run.
 
 Omit `--verify` to skip the client check. Ordinary status and `agents list`
 look for executables and settings without launching agents, so the version
-can be null.
+can be null. Before editing hooks, check `rch --json agents list --all`.
+Each entry in `data.agents` reports `can_install_hook`. RCH can detect
+Cursor, Windsurf, Aider and Cline, but cannot edit their hooks. Requests
+to install or remove hooks for these agents return `RCH-E004`.
 
 For Gemini CLI, preview with `rch agents install-hook gemini --dry-run`,
 then run `rch agents install-hook gemini`. RCH uses the Gemini CLI 0.49.0
