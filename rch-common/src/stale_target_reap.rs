@@ -3135,8 +3135,9 @@ pub fn with_gc_recovery_reserve(registry: &str, command: &str) -> String {
 /// behind, and it fences every build of that tree from then on. The claim is
 /// kept on purpose after a KILL, because the `rm` child may still be deleting
 /// (see [`source_claim_gate_fragment`]), so a free metadata lock does not
-/// prove the deletion is over. A claim counts as abandoned only when, under
-/// the registry's metadata lock, all of these hold:
+/// prove the deletion is over. A claim counts as abandoned only when all of
+/// these hold. Processes are listed before the registry's metadata lock is
+/// taken; the record and its age are checked under it, right before the move:
 /// - it is at least `min_age_minutes` old;
 /// - its record is intact (regular file, digest matches);
 /// - no process has its cwd, root or an open descriptor at or under the path
@@ -3169,8 +3170,6 @@ pub fn abandoned_gc_claims_command_with_registry(
 if [ ! -d "$r" ] || [ -L "$r" ]; then printf 'RCH_GC_CLAIMS none\n'; exit 0; fi;
 if [ -L "$r/metadata.lock" ]; then printf 'RCH_GC_CLAIMS unsafe-lock\n'; exit 0; fi;
 if ! command -v flock >/dev/null 2>&1; then printf 'RCH_GC_CLAIMS no-flock\n'; exit 0; fi;
-exec 8>"$r/metadata.lock" || exit 1;
-if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
 census=linux;
 if [ ! -d /proc/self/fd ]; then
   if [ "$(uname -s 2>/dev/null)" = Darwin ]; then census=lsof;
@@ -3186,6 +3185,12 @@ else __gc_linux_references "$refs" claims; fi || {{
 }};
 if __gc_capture "$args" ps -ww -eo pid=,args= && [ -s "$args" ]; then :;
 else printf 'RCH_GC_CLAIMS incomplete-processes\n'; exit 0; fi;
+# The listings take seconds on a busy worker, and every build waits for this
+# lock, so they come first. They cannot miss an owner: the claim itself keeps
+# new builds and sweeps out of its folder, so whoever still works in there
+# started hours ago.
+exec 8>"$r/metadata.lock" || exit 1;
+if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
 printf 'RCH_GC_CLAIMS ok\n';
 now=$(date +%s);
 for c in "$r"/fc-*.claim; do
@@ -3198,6 +3203,7 @@ for c in "$r"/fc-*.claim; do
   else
     # GNU first, then BSD. A time neither can read counts as now, so as young.
     m=$(stat -c %Y -- "$c" 2>/dev/null || stat -f %m -- "$c" 2>/dev/null) || m=$now;
+    case "$m" in ''|*[!0-9]*) m=$now;; esac;
     age=$(( (now - m) / 60 ));
     p=$(head -n 1 -- "$c"); d=${{n#*.}}; d=${{d%%.*}}; a=$(sha256sum -- "$c");
     if [ "${{a%% *}}" != "$d" ] || [ -z "$p" ]; then why=unsafe-record;
@@ -8338,6 +8344,8 @@ snapshot)
     out=$4; shift 4
     case "$*" in
     'lsof -w -n -P -F n')
+        flock -n -x "$RCH_TEST_LOCK" true || { echo 'listed under the lock' >&2; exit 7; }
+        if [ "$RCH_TEST_LSOF" = empty ]; then : > "$out"; exit 0; fi
         printf 'p7\nfcwd\nn/unrelated\n%s\n' "$RCH_TEST_HANDLE" > "$out"
         [ "$RCH_TEST_LSOF" = complete ] ;;
     ps\ *) printf '123 sleep\n' > "$out" ;;
@@ -8364,7 +8372,8 @@ esac
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let run = |os: &str, lsof: &str, handle: &str, age_minutes: u64| {
+        let ago = |minutes: u64| (now - minutes * 60).to_string();
+        let run = |os: &str, lsof: &str, handle: &str, mtime: &str| {
             let output = Command::new("sh")
                 .args(["-c", &command])
                 .env("PATH", &path)
@@ -8374,7 +8383,8 @@ esac
                 .env("RCH_TEST_OS", os)
                 .env("RCH_TEST_LSOF", lsof)
                 .env("RCH_TEST_HANDLE", handle)
-                .env("RCH_TEST_MTIME", (now - age_minutes * 60).to_string())
+                .env("RCH_TEST_LOCK", registry.join("metadata.lock"))
+                .env("RCH_TEST_MTIME", mtime)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -8386,25 +8396,31 @@ esac
             (status.unwrap(), verdict)
         };
         let keep = |reason: &str| ("ok".to_string(), Some(format!("keep {reason}")));
-        let free = "n/fixture-owned-target-of-another-build";
+        // A longer name, and the path itself in a record that is not a file name.
+        let free = "n/fixture-owned-target-of-another-build\n/fixture-owned-target";
+        let old = ago(420);
 
-        // No census at all, or only the start of one, proves nothing.
+        // No census at all, an empty one or only its start proves nothing.
         assert_eq!(
-            run("FreeBSD", "complete", free, 420),
+            run("FreeBSD", "complete", free, &old),
             ("no-proc".into(), None)
         );
-        assert_eq!(
-            run("Darwin", "failed", free, 420),
-            ("incomplete-handles".into(), None)
-        );
-        assert_eq!(run("Darwin", "complete", free, 300), keep("young"));
+        for lsof in ["failed", "empty"] {
+            assert_eq!(
+                run("Darwin", lsof, free, &old),
+                ("incomplete-handles".into(), None)
+            );
+        }
+        for young in [ago(300).as_str(), "not a time", ""] {
+            assert_eq!(run("Darwin", "complete", free, young), keep("young"));
+        }
         for held in ["n/fixture-owned-target", "n/fixture-owned-target/debug"] {
-            assert_eq!(run("Darwin", "complete", held, 420), keep("open-handle"));
+            assert_eq!(run("Darwin", "complete", held, &old), keep("open-handle"));
         }
         assert!(claim.is_file());
 
         assert_eq!(
-            run("Darwin", "complete", free, 420),
+            run("Darwin", "complete", free, &old),
             ("ok".into(), Some("released abandoned".into()))
         );
         assert!(!claim.exists());
