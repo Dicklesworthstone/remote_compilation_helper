@@ -4705,31 +4705,30 @@ async fn handle_select_worker_request_inner(
                 }
                 queue_candidates.insert(id);
             }
-            match response.diagnostics.as_ref().and_then(|diagnostics| {
+            let hold = response.diagnostics.as_ref().and_then(|diagnostics| {
                 drainable_queue_hold(
                     diagnostics,
                     &queue_candidates,
                     &held_elsewhere,
                     current.as_deref(),
                 )
-            }) {
-                Some(worker_id) => {
-                    if ctx.history.claim_queue_hold(
-                        queued.id,
-                        queued.queued_at_mono,
-                        worker_id.clone(),
-                    ) {
-                        info!(
-                            queue_id = queued.id,
-                            project = %queued.project_id,
-                            worker = %worker_id,
-                            slots = queued.slots_needed,
-                            waited_secs = queued.queued_at_mono.elapsed().as_secs(),
-                            "Queue hold: draining worker resources for a starving build"
-                        );
-                    }
-                }
-                None => ctx.history.release_queue_hold(queued.id),
+            });
+            // Without a worker to hold, the present hold is not refreshed and
+            // soon ends. One bad reading must not end it: a younger build would
+            // take the room that the worker has made for this one.
+            if let Some(worker_id) = hold
+                && ctx
+                    .history
+                    .claim_queue_hold(queued.id, queued.queued_at_mono, worker_id.clone())
+            {
+                info!(
+                    queue_id = queued.id,
+                    project = %queued.project_id,
+                    worker = %worker_id,
+                    slots = queued.slots_needed,
+                    waited_secs = queued.queued_at_mono.elapsed().as_secs(),
+                    "Queue hold: draining worker resources for a starving build"
+                );
             }
         }
         // A lost reservation race carries no diagnostics; keep the round before.
@@ -10519,14 +10518,14 @@ mod tests {
             .await
             .expect("the build keeps asking");
         };
-        let hold_becomes = async |held: bool| {
+        let holds_the_worker = async || {
             tokio::time::timeout(Duration::from_secs(5), async {
-                while ctx.history.queue_hold_of(queue_id).is_some() != held {
+                while ctx.history.queue_hold_of(queue_id).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("the build should hold the worker: {held}"));
+            .expect("the build should hold the worker");
         };
         // Each is a project of its own: two builds of one project would not
         // share the worker in any case.
@@ -10545,16 +10544,23 @@ mod tests {
 
         // The others leave enough. Now only this daemon's build is in the way.
         ledger_has(46).await;
-        hold_becomes(true).await;
+        holds_the_worker().await;
         let refused = start_younger("younger-2").await;
         assert!(refused.worker.is_none());
         assert_eq!(refused.reason, SelectionReason::AllWorkersBusy);
 
-        // They come back, and leave again.
+        // They come back. A bad reading does not end the hold at once, but it is
+        // not refreshed any more.
         ledger_has(47).await;
-        hold_becomes(false).await;
+        asks_three_times().await;
+        assert!(ctx.history.queue_hold_of(queue_id).is_some());
+        ctx.history.expire_queue_hold();
+        asks_three_times().await;
+        assert_eq!(ctx.history.queue_hold_of(queue_id), None);
+
+        // They leave again.
         ledger_has(46).await;
-        hold_becomes(true).await;
+        holds_the_worker().await;
         for index in 0..249 {
             let project = format!("other-{index}");
             let queued = (ctx.history).enqueue_build(project, "build".into(), 1, 4, None);

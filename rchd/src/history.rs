@@ -3518,6 +3518,13 @@ impl BuildHistory {
         }
     }
 
+    /// As if nobody had refreshed the hold for as long as it lasts.
+    #[cfg(test)]
+    pub(crate) fn expire_queue_hold(&self) {
+        let mut hold = self.queue_hold.lock().unwrap();
+        hold.as_mut().unwrap().refreshed -= QUEUE_HOLD_STALE;
+    }
+
     /// Keep what stopped `queue_id` in its latest selection round.
     pub fn note_queue_blockers(&self, queue_id: u64, blockers: Vec<SelectionBlocker>) {
         self.queue_blockers
@@ -10627,13 +10634,7 @@ mod tests {
 
         // An unrefreshed hold goes stale.
         assert!(history.claim_queue_hold(old.id, old.queued_at_mono, "w1".into()));
-        history
-            .queue_hold
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .refreshed -= QUEUE_HOLD_STALE;
+        history.expire_queue_hold();
         assert_eq!(history.queue_hold_against(None), None);
         assert!(history.claim_queue_hold(young.id, young.queued_at_mono, "w4".into()));
         // Both the older waiter and the holder may commit on this worker,
