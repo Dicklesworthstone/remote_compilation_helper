@@ -785,8 +785,11 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
         })),
     };
 
-    let cases: &[(&[&str], &str, Option<u32>)] = &[
-        (&["cargo", "+1.80.0", "check"], "1.80.0", None),
+    // The toolchain that every request names, or the word that all of them
+    // refuse without a request (bd-tmo7w).
+    type Expected = Result<&'static str, &'static str>;
+    let cases: &[(&[&str], Expected, Option<u32>)] = &[
+        (&["cargo", "+1.80.0", "check"], Ok("1.80.0"), None),
         (
             &[
                 "env",
@@ -795,7 +798,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 "+nightly-2026-08-25",
                 "clippy",
             ],
-            "nightly-2026-08-25",
+            Ok("nightly-2026-08-25"),
             None,
         ),
         (
@@ -806,16 +809,18 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 "cargo",
                 "check",
             ],
-            "1.81.0",
+            Ok("1.81.0"),
             None,
         ),
-        (&["cargo", "check"], "1.85.0", None),
-        (&["cargo", "check", "-j", "3"], "1.85.0", Some(3)),
+        (&["cargo", "check"], Ok("1.85.0"), None),
+        (&["cargo", "check", "-j", "3"], Ok("1.85.0"), Some(3)),
         (
             &["env", "CARGO_BUILD_JOBS=2", "cargo", "check"],
-            "1.85.0",
+            Ok("1.85.0"),
             Some(2),
         ),
+        (&["timeout", "300", "cargo", "check"], Ok("1.85.0"), None),
+        (&["sudo", "cargo", "check"], Err("sudo"), None),
     ];
     for (case, (arguments, expected, explicit_jobs)) in cases.iter().enumerate() {
         for (mode, subcommand) in [
@@ -868,12 +873,21 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 thread::sleep(Duration::from_millis(5));
             }
             let observed = requests.lock().unwrap();
-            assert!(
-                !observed.is_empty(),
-                "no admission request for {subcommand:?} {arguments:?}: stdout={} stderr={}",
-                std::fs::read_to_string(&stdout).unwrap(),
-                std::fs::read_to_string(&stderr).unwrap(),
-            );
+            let stdout = std::fs::read_to_string(&stdout).unwrap();
+            let stderr = std::fs::read_to_string(&stderr).unwrap();
+            let context = format!("{subcommand:?} {arguments:?}: stdout={stdout} stderr={stderr}");
+            assert_eq!(observed.is_empty(), expected.is_err(), "{context}");
+            if let Err(word) = expected {
+                let refusal = format!("because of `{word}`;");
+                assert!(
+                    stdout.contains(&refusal) || stderr.contains(&refusal),
+                    "{context}"
+                );
+                if subcommand[0] == "admit" {
+                    let answer: Value = serde_json::from_str(&stdout).unwrap();
+                    assert_eq!(answer["data"]["recommendation"], "defer", "{context}");
+                }
+            }
             for (route, request) in observed.iter() {
                 assert_eq!(
                     route,
@@ -886,9 +900,9 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 let toolchain: rch_common::ToolchainInfo =
                     serde_json::from_value(request["toolchain"].clone()).unwrap();
                 assert_eq!(
-                    toolchain.rustup_toolchain(),
+                    Ok(toolchain.rustup_toolchain().as_str()),
                     *expected,
-                    "{subcommand:?} {arguments:?}",
+                    "{context}"
                 );
                 let job = subcommand.contains(&"--job");
                 assert_eq!(request["job_mode"].as_bool().unwrap_or(false), job);
@@ -4474,6 +4488,19 @@ fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
     let strict = "RCH_REQUIRE_REMOTE=1 cargo build | xargs rm";
     assert_eq!(hook(strict)["permissionDecision"], "deny");
     assert_eq!(data(&["admit", strict])["recommendation"], "defer");
+
+    // No worker gets a build whose toolchain exec can't tell. Without a worker
+    // it runs here, unless the caller forbids that (bd-tmo7w).
+    let opaque = ["--", "sudo", "cargo", "build"];
+    for (options, recommendation) in [
+        (&["admit"][..], "local"),
+        (&["admit", "--require-remote"], "defer"),
+    ] {
+        let answer = data(&[options, &opaque].concat());
+        assert_eq!(answer["recommendation"], recommendation, "{answer}");
+        assert_eq!(answer["observation"], "not_needed", "{answer}");
+        assert_contains(answer["detail"].as_str().unwrap(), "because of `sudo`;");
+    }
 }
 
 // =============================================================================
@@ -7322,6 +7349,68 @@ fn exec_marks_only_a_defaulted_job_estimate_as_fittable() {
             marked.then_some("1"),
             "{context}"
         );
+    }
+}
+
+/// bd-tmo7w: `timeout 300 cargo test` was refused with advice about Rustup.
+#[cfg(unix)]
+#[test]
+fn a_launcher_before_cargo_is_read_or_named_in_the_refusal() {
+    init_test_logging();
+    for (command, reason) in [
+        // These get as far as the daemon, and there is none.
+        (&["timeout", "300", "cargo", "check"][..], None),
+        (&["nice", "cargo", "check"], None),
+        (&["time", "cargo", "check"], None),
+        (&["sudo", "cargo", "check"], Some("because of `sudo`;")),
+    ] {
+        let args = [&["--"], command].concat();
+        let run = run_isolated_exec("", false, true, false, &args);
+        let context = format!("{command:?}: stderr={}", run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{context}");
+        assert!(!run.local_cargo_ran, "cargo ran locally; {context}");
+        assert_contains(&run.stderr, reason.unwrap_or("daemon unavailable"));
+        assert!(!run.stderr.contains("rustup show"), "{context}");
+        assert_eq!(
+            run.stderr.contains("client_toolchain_unresolved"),
+            reason.is_some(),
+            "{context}"
+        );
+        assert_eq!(
+            run.envelope()["refusal"]["command_started"],
+            false,
+            "{context}"
+        );
+    }
+
+    // A command that no worker can ever take must not look like a busy pool: a
+    // script tried one 146 times. Asking for workers changes nothing about it.
+    // A toolchain that Rustup did not name may be there the next time.
+    for (command, resolved, disposition, code, retry) in [
+        (["sudo", "cargo", "check"], true, "permanent", 1, false),
+        (["nice", "cargo", "check"], false, "unknown", 103, true),
+    ] {
+        for pinned in [&[][..], &[("RCH_WORKER", "one,two")]] {
+            let run = run_isolated_exec_with_env(
+                "",
+                true,
+                resolved,
+                true,
+                &[&["--"], &command[..]].concat(),
+                FallbackDaemonFixture::Missing,
+                pinned,
+            );
+            let context = format!("{command:?} {pinned:?}: stderr={}", run.stderr);
+            assert_eq!(run.status.code(), Some(code), "{context}");
+            assert!(!run.local_cargo_ran, "cargo ran locally; {context}");
+            assert_contains(&run.stderr, "client_toolchain_unresolved");
+            assert_eq!(run.stderr.contains("retryable"), retry, "{context}");
+            assert!(!run.stderr.contains("requested worker set"), "{context}");
+            let refusal = &run.envelope()["refusal"];
+            assert_eq!(refusal["source"], "selection", "{context}");
+            assert_eq!(refusal["disposition"], disposition, "{context}");
+            assert_eq!(refusal["command_started"], false, "{context}");
+        }
     }
 }
 

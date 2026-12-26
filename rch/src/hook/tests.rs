@@ -3686,6 +3686,14 @@ fn explicit_remote_requirement_uses_only_the_effective_command_environment() {
         ("sh -c 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
         ("env -S 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
         ("RCH_REQUIRE_REMOTE=$POLICY cargo build", false),
+        ("RCH_REQUIRE_REMOTE=1 timeout 300 cargo test", true),
+        (
+            "RCH_REQUIRE_REMOTE=1 timeout 300 env -u RCH_REQUIRE_REMOTE cargo test",
+            false,
+        ),
+        // A launcher that cannot be read does not lift the requirement.
+        ("RCH_REQUIRE_REMOTE=1 timeout --unknown 5 cargo test", true),
+        ("RCH_REQUIRE_REMOTE=1 timeout 5 env -S 'cargo test'", true),
     ] {
         assert_eq!(
             inline_remote_program(command).is_some(),
@@ -23187,6 +23195,11 @@ fn rustup_toolchain_from_command_tokens_parses_env_prefix_and_selector() {
             "env RUSTUP_TOOLCHAIN=stable cargo '+nightly' clippy",
             Some("nightly"),
         ),
+        (
+            "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
+            Some("beta"),
+        ),
+        ("timeout 10 cargo +nightly build", Some("nightly")),
         ("cargo build --features +weird", None),
         ("cargo test -- RUSTUP_TOOLCHAIN=payload", None),
         ("go build ./...", None),
@@ -23210,8 +23223,6 @@ fn rustup_toolchain_from_command_tokens_parses_env_prefix_and_selector() {
         "RUSTUP_TOOLCHAIN= cargo clippy",
         "env -u RUSTUP_TOOLCHAIN cargo build",
         "env -S 'cargo +nightly' build",
-        "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
-        "timeout 10 cargo +nightly build",
     ] {
         assert!(
             rustup_toolchain_from_command_tokens(&tokens(command)).is_err(),

@@ -1454,7 +1454,13 @@ fn requested_worker_refusal(
     requested_workers: &[WorkerId],
     response: &SelectionResponse,
 ) -> Option<RequestedWorkerRefusal> {
-    if requested_workers.is_empty() || response.worker.is_some() {
+    // A command without a known toolchain was refused before anybody asked these
+    // workers. Without the request it would be refused in the same way.
+    if requested_workers.is_empty()
+        || response.worker.is_some()
+        || matches!(&response.reason, SelectionReason::SelectionError(reason)
+            if crate::toolchain::is_unresolved_toolchain_reason(reason))
+    {
         return None;
     }
 

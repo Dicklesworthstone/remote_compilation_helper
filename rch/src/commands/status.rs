@@ -2870,8 +2870,6 @@ fn apply_admit_policy(
     inherited: bool,
     topology_reason: Option<String>,
 ) -> rch_common::admit_preflight::AdmitRecommendation {
-    use rch_common::admit_preflight::AdmitRecommendation;
-
     pf.proof_policy = crate::hook::local_fallback_forbidden(policy, pf.proof_policy, inherited);
     let unrecognized = !pf.job_mode && !pf.is_compilation;
     let reason = if unrecognized {
@@ -2883,9 +2881,22 @@ fn apply_admit_policy(
     } else {
         return pf.base_recommendation;
     };
-    if pf.proof_policy {
-        // The exec receipt has this code only for a command form it refuses.
-        let code = if unrecognized { " [RCH-E301]" } else { "" };
+    // The exec receipt has this code only for a command form it refuses.
+    let code = if unrecognized { " [RCH-E301]" } else { "" };
+    let local_forbidden = pf.proof_policy;
+    admit_without_worker(pf, &reason, code, local_forbidden)
+}
+
+/// What exec does with a command that it asks no worker for.
+fn admit_without_worker(
+    pf: &mut rch_common::admit_preflight::AdmitPreflight,
+    reason: &str,
+    code: &str,
+    local_forbidden: bool,
+) -> rch_common::admit_preflight::AdmitRecommendation {
+    use rch_common::admit_preflight::AdmitRecommendation;
+
+    if local_forbidden {
         pf.detail =
             format!("Would refuse before admission: {reason}; local fallback is forbidden{code}");
         AdmitRecommendation::Defer
@@ -3017,6 +3028,29 @@ pub async fn admit(
     } else {
         effective
     };
+    let required_runtime = if job {
+        required_runtime_for_job(command)
+    } else {
+        required_runtime_for_kind(kind)
+    };
+    let mut toolchain = None;
+    // exec asks no daemon for a Rust build whose toolchain it cannot name.
+    let effective = if effective == rch_common::admit_preflight::AdmitRecommendation::Offload {
+        toolchain =
+            resolve_command_toolchain(command, required_runtime, Some(&project_root), None).await?;
+        crate::toolchain::unresolved_toolchain_reason(
+            command,
+            toolchain.as_ref(),
+            required_runtime,
+            false,
+        )
+        .map_or(effective, |reason| {
+            let local_forbidden = pf.proof_policy || !config.compilation.allow_local_fallback;
+            admit_without_worker(&mut pf, &reason, "", local_forbidden)
+        })
+    } else {
+        effective
+    };
     let mut live_selection = None;
     let mut observation_error = None;
     let mut recommendation = Some(effective);
@@ -3025,13 +3059,6 @@ pub async fn admit(
         observation = "unknown";
         let project = extract_project_name_with_policy(&topology_policy);
         let estimated_cores = estimate_cores_for_command(kind, command, &config.compilation);
-        let required_runtime = if job {
-            required_runtime_for_job(command)
-        } else {
-            required_runtime_for_kind(kind)
-        };
-        let toolchain =
-            resolve_command_toolchain(command, required_runtime, Some(&project_root), None).await?;
         let request = rch_common::admission_preview::PreviewRequest {
             protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
             project,

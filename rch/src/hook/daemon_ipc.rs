@@ -429,23 +429,6 @@ where
     }
 }
 
-/// The selection errors that this client produces itself, before it opens a
-/// socket. Compare the whole text: a daemon's answer never equals one of them.
-const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
-     resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
-     project pin (`rustup show`) before retrying; a worker default is not a substitute.";
-/// `rustup show` in the project can look healthy here, because it also reads a
-/// toolchain file that is not committed.
-const COMMIT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: the selected commit has no rust-toolchain file, and this \
-     host's Rustup named no toolchain for a clean checkout of it in time; no worker was \
-     requested. Commit a rust-toolchain.toml, set a Rustup default, or name the toolchain in \
-     the command (`cargo +<toolchain> ...`); a worker default is not a substitute.";
-
-/// Whether this client refused by itself, without asking a daemon.
-pub(super) fn is_client_toolchain_refusal(reason: &str) -> bool {
-    reason == CLIENT_TOOLCHAIN_UNRESOLVED || reason == COMMIT_TOOLCHAIN_UNRESOLVED
-}
-
 /// An optional field must not turn a failed client-side Rustup resolution into
 /// permission to use the worker's default compiler. Apply the same preflight to
 /// actual admission and dry-run diagnostics, before any socket or queue owner
@@ -453,24 +436,20 @@ pub(super) fn is_client_toolchain_refusal(reason: &str) -> bool {
 /// could spuriously trigger daemon restart. The caller's placement policy still
 /// decides whether a never-dispatched command may execute locally.
 fn unresolved_toolchain_refusal(
+    command: &str,
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     no_toolchain_file: bool,
 ) -> Option<SelectionResponse> {
-    if !required_runtime.needs_rust_toolchain() {
-        return None;
-    }
-    if toolchain.is_some_and(ToolchainInfo::is_valid_rustup_argument) {
-        return None;
-    }
-    let reason = if no_toolchain_file {
-        COMMIT_TOOLCHAIN_UNRESOLVED
-    } else {
-        CLIENT_TOOLCHAIN_UNRESOLVED
-    };
+    let reason = crate::toolchain::unresolved_toolchain_reason(
+        command,
+        toolchain,
+        required_runtime,
+        no_toolchain_file,
+    )?;
     Some(SelectionResponse {
         worker: None,
-        reason: SelectionReason::SelectionError(reason.to_owned()),
+        reason: SelectionReason::SelectionError(reason),
         build_id: None,
         diagnostics: None,
     })
@@ -912,9 +891,12 @@ async fn query_daemon_with_mode_excluding(
     } else if isolated_source {
         anyhow::bail!("isolated source selection requires an explicit staging topology");
     }
-    if let Some(refusal) =
-        unresolved_toolchain_refusal(toolchain, required_runtime, source_mode.no_toolchain_file)
-    {
+    if let Some(refusal) = unresolved_toolchain_refusal(
+        command,
+        toolchain,
+        required_runtime,
+        source_mode.no_toolchain_file,
+    ) {
         return Ok(refusal);
     }
     // Mock support: RCH_MOCK_CIRCUIT_OPEN simulates all circuits open
@@ -2389,6 +2371,11 @@ mod bounded_ipc_tests {
 
     #[test]
     fn toolchain_preflight_is_cargo_specific_and_does_not_rewrite_an_identity() {
+        use crate::toolchain::{
+            CLIENT_TOOLCHAIN_UNRESOLVED, COMMIT_TOOLCHAIN_UNRESOLVED,
+            is_unresolved_toolchain_reason,
+        };
+
         for runtime in [
             RequiredRuntime::None,
             RequiredRuntime::Bun,
@@ -2396,17 +2383,45 @@ mod bounded_ipc_tests {
             RequiredRuntime::Nix,
             RequiredRuntime::Go,
         ] {
-            assert!(unresolved_toolchain_refusal(None, runtime, false).is_none());
+            assert!(unresolved_toolchain_refusal("cargo test", None, runtime, false).is_none());
         }
         for name in ["stable", "nightly-2026-08-31", "custom-with-checks"] {
             let info = ToolchainInfo::new(name, None, "diagnostic compiler version");
             for runtime in [RequiredRuntime::Rust, RequiredRuntime::Zig] {
-                assert!(unresolved_toolchain_refusal(Some(&info), runtime, false).is_none());
+                assert!(
+                    unresolved_toolchain_refusal("cargo test", Some(&info), runtime, false)
+                        .is_none()
+                );
             }
             assert_eq!(info.rustup_toolchain(), name);
         }
         let info = ToolchainInfo::new("nightly", Some("2026-08-31\n".into()), "");
-        assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust, false).is_some());
+        let refusal = |command, info, no_file| {
+            let answer =
+                unresolved_toolchain_refusal(command, info, RequiredRuntime::Rust, no_file);
+            let SelectionReason::SelectionError(reason) = answer.unwrap().reason else {
+                panic!("{command}: not a selection error");
+            };
+            assert!(is_unresolved_toolchain_reason(&reason), "{reason}");
+            reason
+        };
+        assert_eq!(
+            refusal("cargo test", Some(&info), false),
+            CLIENT_TOOLCHAIN_UNRESOLVED
+        );
+        assert_eq!(
+            refusal("timeout 300 cargo test", None, true),
+            COMMIT_TOOLCHAIN_UNRESOLVED
+        );
+        // Neither Rustup nor the commit can help a command that is not read.
+        for no_file in [false, true] {
+            let reason = refusal("sudo cargo test", None, no_file);
+            assert!(reason.contains("because of `sudo`;"), "{reason}");
+            assert!(!reason.contains("rustup show"), "{reason}");
+        }
+        assert!(!is_unresolved_toolchain_reason(
+            "client_toolchain_unresolved: by a daemon"
+        ));
     }
 
     #[tokio::test]

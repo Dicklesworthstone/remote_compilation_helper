@@ -385,6 +385,11 @@ impl<'a> ExecRefusal<'a> {
             AllWorkersUnreachable | AllCircuitsOpen | NoWorkersPassedHealth
         ) {
             evidence.disposition = RefusalDisposition::Transient;
+        } else if matches!(&response.reason, SelectionError(reason)
+            if crate::toolchain::is_unread_toolchain_reason(reason))
+        {
+            // A script repeated such a command 146 times (bd-tmo7w).
+            evidence.disposition = RefusalDisposition::Permanent;
         }
         evidence.evidence_conflict = response.worker.is_some()
             || response.build_id.is_some()
@@ -394,7 +399,7 @@ impl<'a> ExecRefusal<'a> {
         let known_negative = match &response.reason {
             SelectionError(tag) => {
                 evidence.source == RefusalSource::QueueTimeout
-                    || daemon_ipc::is_client_toolchain_refusal(tag)
+                    || crate::toolchain::is_unresolved_toolchain_reason(tag)
             }
             _ => true,
         };
