@@ -1188,6 +1188,62 @@ pub(super) fn source_content_coalescing_candidates(
         .collect()
 }
 
+/// Move a closure below `container`, a worker folder that only this build uses.
+/// Every root keeps its place relative to the others. The topology root itself
+/// has no name below the container, so a closure that includes it goes below
+/// `projects`, as in the owned layout (bd-fg342).
+pub(super) fn place_closure_in_build_container(
+    plan: &mut [SyncClosurePlanEntry],
+    topology_policy: &PathTopologyPolicy,
+    container: &str,
+    build_id: u64,
+) -> anyhow::Result<()> {
+    let topology_root = topology_policy.canonical_root();
+    let base = if plan.iter().any(|entry| entry.local_root == topology_root) {
+        format!("{container}/projects")
+    } else {
+        container.to_owned()
+    };
+    for entry in plan {
+        let relative = entry
+            .local_root
+            .strip_prefix(topology_root)
+            .with_context(|| {
+                format!(
+                    "source-content root {} is outside canonical topology {}",
+                    entry.local_root.display(),
+                    topology_root.display()
+                )
+            })?;
+        let relative = relative.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "source-content remote relative path is not UTF-8: {}",
+                relative.display()
+            )
+        })?;
+        anyhow::ensure!(
+            !relative.chars().any(char::is_control),
+            "the path of source-content root {:?} contains a control character",
+            entry.local_root
+        );
+        entry.root_hash = blake3::hash(
+            format!(
+                "rch.source_content_root_hash.v1\0{}\0{build_id}\0{relative}",
+                entry.root_hash
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        entry.remote_root = if relative.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}/{relative}")
+        };
+    }
+    Ok(())
+}
+
 /// Project an exact closure beneath one owned non-Git source container without
 /// flattening sibling dependencies or their enclosing workspace metadata.
 ///
@@ -2194,6 +2250,51 @@ mod owned_layout_tests {
             layout.plan[0].remote_root,
             format!("{}/projects", layout.source_root)
         );
+    }
+
+    /// bd-fg342: a scratch folder that was its own topology root got a worker
+    /// and was then refused every time.
+    #[test]
+    fn build_container_keeps_the_places_of_all_roots() {
+        let entry = |root: &str, mode, is_primary| SyncClosurePlanEntry {
+            local_root: root.into(),
+            remote_root: root.into(),
+            project_id: "project".into(),
+            root_hash: "stamp".into(),
+            is_primary,
+            mode,
+        };
+        let full = |root, is_primary| entry(root, SyncClosureMode::Full, is_primary);
+        let metadata = |root| entry(root, SyncClosureMode::WorkspaceMetadata, false);
+        let policy = PathTopologyPolicy::new("/work".into(), "/work.rch-alias".into());
+        let place = |mut plan: Vec<SyncClosurePlanEntry>, build_id| {
+            place_closure_in_build_container(&mut plan, &policy, "/base/proof", build_id)?;
+            anyhow::Ok(plan)
+        };
+        for (plan, expected) in [
+            (vec![full("/work", true)], vec!["/base/proof/projects"]),
+            (
+                // Cargo looks for the workspace above its members.
+                vec![metadata("/work"), full("/work/crates/app", true)],
+                vec!["/base/proof/projects", "/base/proof/projects/crates/app"],
+            ),
+            (
+                vec![full("/work/app", true), full("/work/lib", false)],
+                vec!["/base/proof/app", "/base/proof/lib"],
+            ),
+        ] {
+            let placed = place(plan.clone(), 7).unwrap();
+            let remote: Vec<_> = placed.iter().map(|entry| &entry.remote_root).collect();
+            assert_eq!(remote, expected);
+            let again = place(plan, 8).unwrap();
+            for (entry, other) in placed.iter().zip(&again) {
+                assert_ne!(entry.root_hash, "stamp");
+                assert_ne!(entry.root_hash, other.root_hash);
+            }
+        }
+        for refused in ["/work/new\nline", "/elsewhere"] {
+            assert!(place(vec![full(refused, true)], 7).is_err(), "{refused}");
+        }
     }
 }
 

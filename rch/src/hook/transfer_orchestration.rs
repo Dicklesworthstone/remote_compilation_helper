@@ -38,8 +38,9 @@ use super::daemon_ipc::urlencoding_encode;
 use super::dependency_closure::{
     SyncClosureMode, SyncClosurePlanEntry, SyncRootOutcome, build_native_sync_closure_plan,
     build_owned_sync_closure_layout, build_sync_closure_manifest, build_sync_closure_plan,
-    merge_sync_result, native_repository_source_root, verify_remote_dependency_manifests,
-    verify_selected_dependency_inputs, workspace_metadata_sync_patterns,
+    merge_sync_result, native_repository_source_root, place_closure_in_build_container,
+    verify_remote_dependency_manifests, verify_selected_dependency_inputs,
+    workspace_metadata_sync_patterns,
 };
 use super::formatting::{cache_hit, detect_target_label, emit_job_banner, render_compile_summary};
 use super::progress_reporting::{
@@ -2233,37 +2234,12 @@ async fn execute_remote_compilation_inner(
             proof_build_id,
             &project_hash[..project_hash.len().min(16)]
         );
-        for entry in &mut sync_plan {
-            let relative = entry
-                .local_root
-                .strip_prefix(topology_policy.canonical_root())
-                .with_context(|| {
-                    format!(
-                        "source-content root {} is outside canonical topology {}",
-                        entry.local_root.display(),
-                        topology_policy.canonical_root().display()
-                    )
-                })?;
-            let relative = relative.to_str().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "source-content remote relative path is not UTF-8: {}",
-                    relative.display()
-                )
-            })?;
-            if relative.is_empty() || relative.chars().any(char::is_control) {
-                anyhow::bail!("source-content remote relative path is invalid");
-            }
-            entry.remote_root = format!("{proof_base}/{relative}");
-            entry.root_hash = blake3::hash(
-                format!(
-                    "rch.source_content_root_hash.v1\0{}\0{}\0{}",
-                    entry.root_hash, proof_build_id, relative
-                )
-                .as_bytes(),
-            )
-            .to_hex()
-            .to_string();
-        }
+        place_closure_in_build_container(
+            &mut sync_plan,
+            topology_policy,
+            &proof_base,
+            proof_build_id,
+        )?;
     }
     verify_coalesced_source_plan(&sync_plan, &coalesced_source_roots)?;
     if fresh_result_dirs {
