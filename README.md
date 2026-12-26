@@ -4811,9 +4811,15 @@ admission. This reduces Git process startup work without consulting dirty
 checkout contents or introducing a timestamp-based source cache.
 
 On Unix workers, pooled Cargo builds use a stable source path paired with a
-versioned target cache. Jobs sharing that pair wait until the preceding job
-has finished execution, artifact retrieval, and source retirement. Different
-pairs remain independent. Source timestamps are refreshed beyond cached
+versioned target cache. After a successful clean-overlay build, the daemon
+prefers the same eligible worker for that pool, even from another folder of
+the repository. It restores that preference from recent build history after
+a restart. An ordinary build or a different pool has its own preference.
+
+While a job holds the pair, another job for that pool can run on a different
+worker. On the same worker it waits for execution, artifact retrieval, and
+source retirement to finish, even if CPU slots are free. Different pairs
+remain independent. Source timestamps are refreshed beyond cached
 artifacts so changed archive or overlay contents cannot appear older than a
 previous build; registry and Git dependency caches remain reusable.
 These paired builds also retain immutable Git archives in a private directory
