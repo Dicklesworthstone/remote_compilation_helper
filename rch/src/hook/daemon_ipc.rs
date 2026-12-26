@@ -796,19 +796,32 @@ async fn ask_while_queue_is_full(
     loop {
         let response = ask(left).await?;
         left = budget.saturating_sub(started.elapsed());
-        match response
+        let Some(limit) = response
             .diagnostics
             .as_ref()
             .and_then(|d| d.full_queue_limit)
+        else {
+            return Ok(response);
+        };
+        if limit == 0
+            || response.reason != SelectionReason::AllWorkersBusy
+            || response.worker.is_some()
+            || response.build_id.is_some()
+            || left <= pause
         {
-            Some(limit) if response.worker.is_none() && left > pause => info!(
-                "The daemon's wait queue is full ({limit} builds); asking again for {}s",
-                left.as_secs()
-            ),
-            _ => return Ok(response),
+            return Ok(response);
         }
+        info!(
+            "The daemon's wait queue is full ({limit} builds); asking again for {}s",
+            left.as_secs()
+        );
         tokio::time::sleep(pause).await;
         left = budget.saturating_sub(started.elapsed());
+        // A busy or suspended dispatcher can wake well past the timer.
+        // Keep the definite refusal instead of risking an unconfirmed RPC.
+        if left.is_zero() {
+            return Ok(response);
+        }
     }
 }
 

@@ -946,6 +946,46 @@ async fn previews_and_builds_that_do_not_wait_ask_a_full_queue_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_never_reasks_after_a_late_wakeup_or_conflicting_reply() {
+    let _guard = rch_common::test_guard!();
+    let secs = Duration::from_secs;
+    for reply in [
+        full_queue_refusal(),
+        SelectionResponse {
+            build_id: Some(412),
+            ..full_queue_refusal()
+        },
+        SelectionResponse {
+            reason: SelectionReason::SelectionError("job_cancelled_before_start".into()),
+            ..full_queue_refusal()
+        },
+    ] {
+        let mut calls = 0;
+        let response = {
+            let ask = ask_while_queue_is_full(secs(20), secs(12), async |_| {
+                calls += 1;
+                assert_eq!(calls, 1, "unexpected retry");
+                Ok(reply.clone())
+            });
+            tokio::pin!(ask);
+            if reply.build_id.is_none() && reply.reason == SelectionReason::AllWorkersBusy {
+                tokio::select! {
+                    biased;
+                    _ = &mut ask => panic!("a full queue should wait"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                tokio::time::advance(secs(25)).await;
+            }
+            ask.await.unwrap()
+        };
+        assert_eq!(calls, 1);
+        assert_eq!(response.build_id, reply.build_id);
+        assert_eq!(response.reason, reply.reason);
+        assert_eq!(response.diagnostics, reply.diagnostics);
+    }
+}
+
 /// bd-6me0a over a real socket: a build that waits finds the queue full twice
 /// and then gets a worker. Every question is a new connection and offers the
 /// wait that is left. Only the first one reports the classification time.

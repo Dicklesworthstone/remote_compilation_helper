@@ -13519,14 +13519,19 @@ async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
     ] {
         let answers = std::cell::RefCell::new(answers.into_iter());
         let requests = std::cell::RefCell::new(Vec::new());
-        let admitted =
-            readmit_with_full_disk_budget(warm, allowed, queue, async |workers, wait| {
+        let admitted = readmit_with_full_disk_budget(
+            warm,
+            allowed,
+            queue,
+            async |workers, wait| {
                 let ids: Vec<_> = workers.iter().map(WorkerId::as_str).collect();
                 requests.borrow_mut().push((ids.join(","), wait));
                 Ok(answers.borrow_mut().next().expect("an unexpected request"))
-            })
-            .await
-            .unwrap();
+            },
+            |message| panic!("unexpected queue diagnostic for {name}: {message}"),
+        )
+        .await
+        .unwrap();
         let asked: Vec<_> = asked
             .into_iter()
             .map(|(ids, wait)| (ids.to_string(), wait))
@@ -13534,6 +13539,42 @@ async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
         assert_eq!(requests.into_inner(), asked, "{name}");
         assert_eq!(admitted.map(|(_, workers)| workers), used, "{name}");
     }
+}
+
+#[tokio::test]
+async fn full_disk_budget_retry_reports_the_full_queue_without_claiming_an_admission() {
+    let _guard = test_guard!();
+    let warm = [WorkerId::new("warm")];
+    let messages = std::cell::RefCell::new(Vec::new());
+    let answer = readmit_with_full_disk_budget(
+        &warm,
+        &warm,
+        true,
+        async |_, wait| {
+            Ok(Some(SelectionResponse {
+                worker: None,
+                build_id: None,
+                reason: SelectionReason::AllWorkersBusy,
+                diagnostics: wait.then_some(rch_common::SelectionDiagnostics {
+                    required_runtime: RequiredRuntime::None,
+                    estimated_cores: 2,
+                    min_success_rate: 0.5,
+                    fallback_min_success_rate: 0.3,
+                    active_project_exclusion_count: 0,
+                    full_queue_limit: Some(17),
+                    workers: Vec::new(),
+                }),
+            }))
+        },
+        |message| messages.borrow_mut().push(message.to_owned()),
+    )
+    .await
+    .unwrap();
+    assert!(answer.is_none());
+    let messages = messages.into_inner();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("wait queue is full"));
+    assert!(messages[0].contains("`[queue] max_depth` is 17"));
 }
 
 #[test]

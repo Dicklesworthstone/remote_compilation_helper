@@ -4167,12 +4167,25 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
 | Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE` or `rch exec --require-remote` | Refuse local fallback. Takes precedence over `RCH_FORCE_REMOTE`. Use the per-call flag to override local settings such as `force_local` and `cargo_run_local`. |
 | Force remote | `RCH_FORCE_REMOTE` | Bypass the local-time and speedup checks for eligible commands. Classification, admission and local fallback policy still apply. |
-| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. It also keeps its place while that worker is out of memory or its disk stalls, unless that has already lasted longer than ten minutes and longer than the build may wait. It does not wait like this for a worker without the free disk space it needs, and for a full `/tmp` only in the first ten minutes. |
+| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. At startup the daemon reads `[queue] max_depth` (default 100, `0` for no limit). A build that finds the queue full holds no place. It asks again every 10 to 15 seconds while its wait budget allows. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
 | Source-sync timeout | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout in milliseconds (1000..=3600000). Unset uses the payload-aware default. This does not change remote Cargo or artifact-return timeouts. |
 | Test-runner default | `RCH_REMOTE_TEST_THREADS` | `slots` (default), `off`, or a positive count capped by the current attempt's admitted CPU slots. Applies to remote Unix libtest/nextest execution, including runners launched inside jobs. |
+
+A full queue can turn a build away even when some workers have free slots.
+The refusal names the limit in effect when the daemon made that decision.
+If a worker needs a larger disk reservation and the retry finds the queue
+full, the client reports both causes. The daemon logs the first full-queue
+refusal immediately and groups subsequent refusals into at most one warning
+per minute.
+
+A build that must run remotely also waits when another build of its project
+holds the only eligible worker. It keeps its place while that worker is out
+of memory or its disk stalls, unless the problem has lasted longer than both
+ten minutes and the build's wait limit. A shortage of free disk space does
+not qualify for this wait. A full `/tmp` qualifies for the first ten minutes.
 
 For example, `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=1500 rch exec -- cargo test`
 gives the client 1,500 seconds to receive a selection response. With queueing
