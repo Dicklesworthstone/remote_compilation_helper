@@ -1942,8 +1942,9 @@ async fn probe_rustup_inventory() -> (Vec<String>, Vec<String>, Vec<String>) {
 const INVENTORY_CACHE_LIMIT: usize = 2 * 1024 * 1024;
 const INVENTORY_FRESH_MS: i64 = 300_000;
 const INVENTORY_FAILURE_MS: i64 = 5_000;
-/// The lock holder may be mid-scan (up to the scan budget) and fsyncs under the lock;
-/// on a saturated disk a 1s wait made concurrent health checks report no runtime.
+/// The lock holder may be mid-scan (up to the scan budget), and on a saturated disk
+/// even its reads and writes are slow; a 1s wait made concurrent health checks
+/// report no runtime.
 const INVENTORY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const INVENTORY_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -2187,17 +2188,32 @@ async fn lock_inventory_cache(
     }
 }
 
-fn write_inventory_cache(file: &mut std::fs::File, cache: &RustupInventoryCache) -> Result<()> {
+/// Keep the inventory for the next report, unless the file already holds it.
+/// `stored` is what the file holds.
+///
+/// The file is not synced: the reports to all dispatchers wait for its lock,
+/// and on a stalling disk each sync held that lock for seconds, until other
+/// reports gave up and listed no toolchain (bd-ivsyn). It is only a cache.
+/// After a crash a damaged file is scanned again, and no entry is used for
+/// longer than [`INVENTORY_FRESH_MS`].
+fn write_inventory_cache(
+    file: &mut std::fs::File,
+    cache: &RustupInventoryCache,
+    stored: &mut Vec<u8>,
+) -> Result<()> {
     use std::io::{Seek, Write};
     let bytes = serde_json::to_vec(cache)?;
     anyhow::ensure!(
         bytes.len() <= INVENTORY_CACHE_LIMIT,
         "inventory cache exceeds byte limit"
     );
+    if bytes == *stored {
+        return Ok(());
+    }
     file.rewind()?;
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;
-    file.sync_data()?;
+    *stored = bytes;
     Ok(())
 }
 
@@ -2334,7 +2350,7 @@ async fn cached_rustup_inventory(
                 == *generation,
             "rustup installation changed during inventory scan"
         );
-        write_inventory_cache(&mut file, &cache)?;
+        write_inventory_cache(&mut file, &cache, &mut bytes)?;
     }
     anyhow::ensure!(
         inventory_fingerprint(executable, home, environment)? == fingerprint,
@@ -2344,7 +2360,7 @@ async fn cached_rustup_inventory(
         inventory_toolchain_fingerprints(home)? == generations,
         "rustup toolchains changed during inventory read/scan"
     );
-    write_inventory_cache(&mut file, &cache)?;
+    write_inventory_cache(&mut file, &cache, &mut bytes)?;
     let mut components = Vec::new();
     let mut warnings = cache.list_error.into_iter().collect::<Vec<_>>();
     for toolchain in &cache.toolchains {
@@ -3255,6 +3271,60 @@ esac
             11,
             "channel manifest participates in invalidation"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_inventory_is_not_written_again() {
+        let fixture = Fixture::new();
+        let initial = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let backdate = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&fixture.cache)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        };
+        let written = || {
+            std::fs::metadata(&fixture.cache)
+                .unwrap()
+                .modified()
+                .unwrap()
+                != long_ago
+        };
+
+        backdate();
+        assert!(!written());
+        let stored = std::fs::read(&fixture.cache).unwrap();
+        for _ in 0..3 {
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), initial);
+        }
+        assert!(!written(), "a report without news wrote the cache");
+        assert_eq!(std::fs::read(&fixture.cache).unwrap(), stored);
+
+        // A change is kept, and so is a list that has become shorter.
+        std::fs::write(
+            fixture.home.join("toolchains/tc-b/lib/rustlib/components"),
+            b"clippy-test-host\n",
+        )
+        .unwrap();
+        let changed = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
+        assert_eq!(changed.1.len(), 5);
+        assert!(written(), "a changed inventory was not kept");
+        let commands = fixture.command_count();
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+        assert_eq!(fixture.command_count(), commands, "the kept list is used");
+
+        // A damaged file, as a crash can leave it, is scanned again and replaced.
+        for damaged in [vec![0; stored.len()], stored[..stored.len() / 2].to_vec()] {
+            std::fs::write(&fixture.cache, &damaged).unwrap();
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+            assert_ne!(std::fs::read(&fixture.cache).unwrap(), damaged);
+            let commands = fixture.command_count();
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+            assert_eq!(fixture.command_count(), commands, "the new file is whole");
+        }
     }
 
     #[tokio::test]
