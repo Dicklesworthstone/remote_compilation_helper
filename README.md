@@ -1862,6 +1862,13 @@ directory. A nested file from the first job may still be there when the
 second job publishes an empty directory. The test checks both wrappers
 again after a merge and checks the first after a local edit.
 
+Each job must run in one remote attempt. If a partial delivery returns
+before acknowledgment, the test must observe it pending before it calls
+`jobs recover` twice on the same wrapper. Automatic recovery can finish
+first. In that case the test fails because it missed the pending state.
+Check the saved receipt and the current journal before interpreting the
+failure.
+
 Set `RCH_E2E_PACKAGED_RCH` to an absolute path to a separate installed
 client supporting `--fresh-result-dirs`, `--result-dest` and `--verify-result`
 to include a cross-version pair. The installed client writes the first
@@ -2839,6 +2846,12 @@ records, busy locks and pruned evidence cannot establish absence. Retry a
 busy check later. Preserve the receipt if history is unavailable. Verification
 never starts a job, contacts a worker, repairs history or changes retention.
 Omit the flag for the ordinary single-journal lookup.
+
+If `--verify-result` reports `invalid_history` on a dispatcher with
+multiple client versions, check which `rch` wrote the journal. A reader
+that does not recognize `transfer.upload_min_free_bytes` rejects a recipe
+that stores it, even when the value is zero. Keep the journal intact and
+repeat the check with a client that understands the setting.
 
 Use ASCII paths without traversal, redundant separators or dot components
 (at most 4,096 bytes and 64 components). The check accepts a symlinked
