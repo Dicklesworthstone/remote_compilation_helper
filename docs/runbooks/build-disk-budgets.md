@@ -687,6 +687,11 @@ Before launch only the first output scan may run on, up to five minutes: every
 answers does not get that far, so the build is refused there and can go to
 another worker.
 
+A network share mounted `soft` reports a late answer as an error of the one
+lookup that waited for it (`Operation timed out`). Probes and walks then look
+again until their deadline, so only a share that stays away longer ends the
+build.
+
 A complete usage receipt certifies that execution ended, remaining writers
 stopped, and the final output scan passed. It also binds the original exit
 status. Completion does not imply a successful build: ordinary nonzero compiler

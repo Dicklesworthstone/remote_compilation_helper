@@ -46,6 +46,8 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+/// The rest between two looks at a disk that did not answer in time.
+const LATE_ANSWER_PAUSE: Duration = Duration::from_millis(100);
 
 type Identity = (u64, u64);
 type Records = BTreeMap<Identity, Signature>;
@@ -288,9 +290,25 @@ fn root_error(operation: &str, index: usize, error: rustix::io::Errno) -> Failur
     ))
 }
 
+/// Look again when a network share did not answer in time. A share mounted
+/// `soft` reports that as an error of the one lookup it hit, and that ended
+/// healthy builds (bd-m1nfs). A share that stays away is no different from a
+/// stalled disk: the supervisor waits for its helper threads only until their
+/// deadline. So only they may call this.
+fn answered<T>(mut look: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    loop {
+        #[cfg(test)]
+        let mut look = || tests::late_answer().map_or_else(&mut look, Err);
+        match look() {
+            Err(rustix::io::Errno::TIMEDOUT) => thread::sleep(LATE_ANSWER_PAUSE),
+            result => return result,
+        }
+    }
+}
+
 fn output_identity(path: &Path, index: usize) -> Result<Identity> {
-    let info = rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|error| root_error("stat output", index, error))?;
+    let look = || rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW);
+    let info = answered(look).map_err(|error| root_error("stat output", index, error))?;
     if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
         return Err(Failure::unavailable(format!(
             "output[{index}] root is not a physical directory"
@@ -360,9 +378,9 @@ fn hold_outputs(paths: &[PathBuf], bindings: &Bindings) -> Result<Vec<OwnedFd>> 
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            let held = rustix::fs::open(path, DIRECTORY_FLAGS, Mode::empty())
+            let held = answered(|| rustix::fs::open(path, DIRECTORY_FLAGS, Mode::empty()))
                 .map_err(|error| root_error("open output", index, error))?;
-            let opened = rustix::fs::fstat(&held)
+            let opened = answered(|| rustix::fs::fstat(&held))
                 .map_err(|error| root_error("stat held output", index, error))?;
             if bindings.get(path) != Some(&identity(&opened)) {
                 return Err(Failure::unavailable(format!(
@@ -406,24 +424,24 @@ fn resolve_cache_path(path: &Path) -> Result<PathBuf> {
             }
             Some(Component::Normal(_)) => {
                 resolved.push(&component);
-                match fs::symlink_metadata(&resolved) {
-                    Ok(info) if info.file_type().is_symlink() => {
+                let at = rustix::fs::CWD;
+                let info =
+                    answered(|| rustix::fs::statat(at, &resolved, AtFlags::SYMLINK_NOFOLLOW));
+                match info.map(|info| FileType::from_raw_mode(info.st_mode)) {
+                    Ok(FileType::Symlink) => {
                         if !resolving.insert(resolved.clone()) {
                             return Err(Failure::unavailable("Cargo cache redirect loop"));
                         }
-                        let destination = fs::read_link(&resolved)?;
+                        let destination =
+                            answered(|| rustix::fs::readlinkat(at, &resolved, Vec::new()))?;
+                        let destination = Path::new(OsStr::from_bytes(destination.to_bytes()));
                         pending.push_front(Step::ResolvedLink(resolved.clone()));
                         resolved.pop();
                         for part in destination.components().rev() {
                             pending.push_front(Step::Component(part.as_os_str().to_owned()));
                         }
                     }
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) => {}
+                    Ok(_) | Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -573,21 +591,28 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 pub(super) fn filesystem_sample(paths: &[PathBuf]) -> Result<BTreeMap<u64, u64>> {
+    free_space(paths, false)
+}
+
+/// `patient` looks again after a late answer, see [`answered`].
+fn free_space(paths: &[PathBuf], patient: bool) -> Result<BTreeMap<u64, u64>> {
     let mut samples = BTreeMap::<u64, u64>::new();
     for (index, path) in paths.iter().enumerate() {
+        let mut operation = "open probe";
         // One open directory binds the device and unprivileged available blocks.
         // Probes may be symlinks; managed output roots are checked separately.
-        let descriptor = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| root_error("open probe", index, error))?;
-        let stat = rustix::fs::fstat(&descriptor)
-            .map_err(|error| root_error("fstat probe", index, error))?;
+        let mut look = || -> rustix::io::Result<_> {
+            operation = "open probe";
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let descriptor = rustix::fs::open(path, flags, Mode::empty())?;
+            operation = "fstat probe";
+            let stat = rustix::fs::fstat(&descriptor)?;
+            operation = "fstatvfs probe";
+            Ok((stat, rustix::fs::fstatvfs(&descriptor)?))
+        };
+        let looked = if patient { answered(look) } else { look() };
+        let (stat, info) = looked.map_err(|error| root_error(operation, index, error))?;
         let device = identity(&stat).0;
-        let info = rustix::fs::fstatvfs(&descriptor)
-            .map_err(|error| root_error("fstatvfs probe", index, error))?;
         #[allow(clippy::unnecessary_cast)]
         let available = (info.f_bavail as u64)
             .checked_mul(info.f_frsize as u64)
@@ -876,6 +901,22 @@ impl Walker<'_> {
     }
 }
 
+/// The names in a directory, and the error that ended the listing before its
+/// end. After a late answer nothing says where the listing stood, so that is an
+/// error of the whole listing.
+fn directory_names(file: &File) -> rustix::io::Result<(Vec<OsString>, Option<rustix::io::Errno>)> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(file)? {
+        match entry {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => {}
+            Ok(entry) => names.push(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()),
+            Err(rustix::io::Errno::TIMEDOUT) => return Err(rustix::io::Errno::TIMEDOUT),
+            Err(error) => return Ok((names, Some(error))),
+        }
+    }
+    Ok((names, None))
+}
+
 /// One walk, shared by the threads that work on it. They wait for the disk
 /// without holding the lock.
 struct Walk<'a, F> {
@@ -913,7 +954,8 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
     }
 
     fn begin(&self, root: PathBuf, relative: Option<Vec<u32>>) -> Result<()> {
-        match rustix::fs::statat(rustix::fs::CWD, &root, AtFlags::SYMLINK_NOFOLLOW) {
+        let at = rustix::fs::CWD;
+        match answered(|| rustix::fs::statat(at, &root, AtFlags::SYMLINK_NOFOLLOW)) {
             Ok(info) => {
                 let mut shared = self.shared();
                 let root = root.into_os_string();
@@ -927,14 +969,15 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
 
     fn open(&self, parent: Option<Arc<Directory>>, mut found: Found) -> Result<Vec<Task>> {
         let at = (parent.as_ref()).map_or(rustix::fs::CWD, |parent| parent.file.as_fd());
-        let file = match rustix::fs::openat(at, &found.name, DIRECTORY_FLAGS, Mode::empty()) {
+        let look = || rustix::fs::openat(at, &found.name, DIRECTORY_FLAGS, Mode::empty());
+        let file = match answered(look) {
             Ok(descriptor) => File::from(descriptor),
             Err(error) => {
                 self.skip(error, found.is_output_root)?;
                 return Ok(Vec::new());
             }
         };
-        let current = match rustix::fs::fstat(&file) {
+        let current = match answered(|| rustix::fs::fstat(&file)) {
             Ok(current) => current,
             Err(error) => {
                 self.skip(error, found.is_output_root)?;
@@ -958,40 +1001,25 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
             self.shared().walker.incomplete();
         }
         (self.observe_directory.lock().expect("no observer panicked"))();
-        let entries = match Dir::read_from(&file) {
-            Ok(entries) => entries,
+        let (names, ended_early) = match answered(|| directory_names(&file)) {
+            Ok(listing) => listing,
             Err(error) => {
                 self.skip(error, found.is_output_root)?;
                 return Ok(Vec::new());
             }
         };
+        if let Some(error) = ended_early {
+            self.skip(error, found.is_output_root)?;
+        }
         let directory = Arc::new(Directory {
             file,
             signature: found.signature,
             relative: found.relative,
             parent,
         });
-        let mut tasks = Vec::new();
-        let mut names = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => {}
-                Ok(entry) => {
-                    names.push(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned());
-                    if names.len() == LOOK_UP_AT_ONCE {
-                        let names = std::mem::take(&mut names);
-                        tasks.push(Task::LookUp(Arc::clone(&directory), names));
-                    }
-                }
-                Err(error) => {
-                    self.skip(error, found.is_output_root)?;
-                    break;
-                }
-            }
-        }
-        if !names.is_empty() {
-            tasks.push(Task::LookUp(Arc::clone(&directory), names));
-        }
+        let tasks = (names.chunks(LOOK_UP_AT_ONCE))
+            .map(|names| Task::LookUp(Arc::clone(&directory), names.to_vec()))
+            .collect();
         self.finish(directory)?;
         Ok(tasks)
     }
@@ -999,7 +1027,8 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
     fn look_up(&self, directory: Arc<Directory>, names: Vec<OsString>) -> Result<Vec<Task>> {
         let mut entries = Vec::with_capacity(names.len());
         for name in names {
-            match rustix::fs::statat(&directory.file, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            let at = &directory.file;
+            match answered(|| rustix::fs::statat(at, &name, AtFlags::SYMLINK_NOFOLLOW)) {
                 Ok(info) => {
                     let relative = directory.relative.as_ref().map(|parent| {
                         let mut child = parent.clone();
@@ -1031,7 +1060,7 @@ impl<'a, F: FnMut() + Send> Walk<'a, F> {
     fn finish(&self, directory: Arc<Directory>) -> Result<()> {
         let mut above = Some(directory);
         while let Some(finished) = above.and_then(Arc::into_inner) {
-            match rustix::fs::fstat(&finished.file) {
+            match answered(|| rustix::fs::fstat(&finished.file)) {
                 Ok(info) if Signature::of(&info)? == finished.signature => {}
                 Ok(_) => self.shared().walker.incomplete(),
                 Err(error) => self.skip(error, finished.parent.is_none())?,
@@ -1312,7 +1341,7 @@ impl Scanner {
 
     pub(super) fn sample(&self) -> Result<(BTreeMap<u64, u64>, Instant)> {
         self.verify_bindings()?;
-        let samples = filesystem_sample(&self.paths)?;
+        let samples = free_space(&self.paths, true)?;
         // Timestamp receipt, before post-probe validation or supervisor delay.
         let sampled_at = Instant::now();
         verify_output_bindings(&self.outputs, &self.bindings)?;
@@ -1934,12 +1963,36 @@ impl Accounting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+
+    thread_local! {
+        /// Whether the next look of this thread is answered late, and how many
+        /// were. Without a value the disk answers in time.
+        static LATE: Cell<Option<(bool, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Stands in for a network share that stalls. [`answered`] asks before each
+    /// look.
+    pub(super) fn late_answer() -> Option<rustix::io::Errno> {
+        let (late, count) = LATE.get()?;
+        LATE.set(Some((!late, count + usize::from(late))));
+        late.then_some(rustix::io::Errno::TIMEDOUT)
+    }
+
+    /// Do `work` on a disk that answers every look late at first. Returns the
+    /// number of looks as well.
+    fn on_a_late_disk<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        LATE.set(Some((true, 0)));
+        let result = work();
+        let (_, looks) = LATE.take().expect("only this function ends the lateness");
+        (result, looks)
+    }
 
     fn tree() -> (TempDir, PathBuf) {
         let temporary = fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -2266,6 +2319,88 @@ mod tests {
         let entries = 1 + 40 * 4 + 3 * LOOK_UP_AT_ONCE + 1 + 1;
         assert_eq!(single.records.as_ref().unwrap().len(), entries);
         assert_eq!(helped.records, single.records);
+    }
+
+    /// bd-m1nfs: one late answer of a network share ended builds that were
+    /// well within their budget.
+    #[test]
+    fn late_answers_of_a_share_change_neither_a_walk_nor_a_sample() {
+        let (root, target) = tree();
+        fs::create_dir(target.join("sub")).unwrap();
+        write_output(&target.join("flat"), 16 * 1024);
+        write_output(&target.join("sub/leaf"), 64 * 1024);
+        let outputs = [target.clone()];
+        let value = scanner(&target, &outputs);
+        let added = write_output(&target.join("sub/new"), 32 * 1024);
+
+        let walk = || {
+            walk_outputs(
+                &outputs,
+                &target,
+                value.initial.records.as_deref(),
+                MAX_INCREMENTAL_ENTRIES,
+                // Only this thread's disk is late.
+                Duration::MAX,
+                &AtomicU64::new(0),
+                || {},
+            )
+            .unwrap()
+        };
+        let in_time = walk();
+        let (late, looks) = on_a_late_disk(walk);
+        // The root for its binding and for the walk, each of two directories
+        // to open, bind, list and check again, and four entries.
+        assert_eq!(looks, 2 + 2 * 4 + 4);
+        assert!(late.output_complete);
+        assert!(late.added.unwrap() >= added);
+        assert_eq!(late.added, in_time.added);
+        assert_eq!(late.total, in_time.total);
+        assert_eq!(late.records, in_time.records);
+        assert_eq!(late.pool_state, in_time.pool_state);
+
+        let (sample, looks) = on_a_late_disk(|| value.sample());
+        // The output before and after the one probe.
+        assert_eq!(looks, 3);
+        assert!(
+            sample
+                .unwrap()
+                .0
+                .keys()
+                .eq(value.sample().unwrap().0.keys())
+        );
+
+        let (held, looks) = on_a_late_disk(|| hold_outputs(&outputs, &value.bindings));
+        assert_eq!((held.unwrap().len(), looks), (1, 2));
+
+        // Every component, and the destination of the redirect.
+        let redirect = root.path().join("cache");
+        symlink(&target, &redirect).unwrap();
+        let (resolved, looks) = on_a_late_disk(|| resolve_cache_path(&redirect));
+        assert_eq!(resolved.unwrap(), target);
+        let components = redirect.components().count() + target.components().count() - 2;
+        assert_eq!(looks, components + 1);
+    }
+
+    #[test]
+    fn only_a_late_answer_is_asked_for_again() {
+        use rustix::io::Errno;
+        let mut answers = vec![Ok(7), Err(Errno::TIMEDOUT), Err(Errno::TIMEDOUT)];
+        assert_eq!(answered(|| answers.pop().unwrap()), Ok(7));
+        for other in [Errno::IO, Errno::ACCESS, Errno::NOENT, Errno::STALE] {
+            let mut looks = 0;
+            let result = answered(|| {
+                looks += 1;
+                Err::<(), _>(other)
+            });
+            assert_eq!((result, looks), (Err(other), 1));
+        }
+
+        // Nobody waits with a deadline for the calls of the ledger's probe.
+        let (_root, target) = tree();
+        let ((), looks) = on_a_late_disk(|| {
+            filesystem_sample(&[target]).unwrap();
+        });
+        assert_eq!(looks, 0, "it must not wait for a late answer");
     }
 
     /// A build replaces directories while they wait for a free thread.
