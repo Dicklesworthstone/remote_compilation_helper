@@ -543,7 +543,16 @@ mod tests {
 
     #[test]
     fn refinement_preserves_identity_outputs_prior_journal_and_old_stage_across_retry() {
-        let (root, session, _pipeline, _worker) = fixture(true);
+        check_refinement_retry(0);
+        check_refinement_retry(4096);
+    }
+
+    fn check_refinement_retry(upload_reserve: u64) {
+        let (root, mut session, _pipeline, _worker) = fixture(true);
+        if upload_reserve != 0 {
+            session.recipe.transfer.upload_min_free_bytes = upload_reserve;
+            session.persist().unwrap();
+        }
         let writer = &session.writer;
         let old_stage = session.stage(0);
         std::fs::write(old_stage.join("retained-output"), b"original bytes").unwrap();
@@ -598,6 +607,19 @@ mod tests {
             "repeat request must not rewrite evidence"
         );
         let disk = DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap();
+        // The logical recipe above always contains the reserve. The 2.1.51
+        // journal spelling omits exactly the default zero. Derive this
+        // independently of the storage writer used by apply().
+        assert_eq!(
+            expected["transfer"]["upload_min_free_bytes"],
+            upload_reserve
+        );
+        if upload_reserve == 0 {
+            expected["transfer"]
+                .as_object_mut()
+                .unwrap()
+                .remove("upload_min_free_bytes");
+        }
         assert_eq!(disk.recovery.unwrap(), expected);
         assert!(!disk.terminal_acknowledged);
         let mut next = load_recipe(writer).unwrap();
