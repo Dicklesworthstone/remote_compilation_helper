@@ -1860,9 +1860,27 @@ execution and artifact delivery, use the live test below.
 
 The [strict delivery test](tests/true_e2e/performance_tests.rs) exercises
 the actual CLI, daemon and one selected Linux worker. Build the `true_e2e`
-test binary with the `true-e2e` feature. Run it on a dispatcher with a
-writable canonical project root and set `RCH_WORKER` to the worker ID.
-In an environment where Cargo runs the test on that dispatcher, use
+test binary with the `true-e2e` feature. On a dispatcher with a writable
+canonical project root, select a dedicated Linux worker. Start the
+prebuilt harness from the matching checkout.
+
+```bash
+RCH_WORKER=builder-1 RCH_E2E_RCH_BIN=/opt/candidate/rch \
+  scripts/run_true_e2e.sh --strict-delivery /opt/candidate/true_e2e
+```
+
+To check the command through the hook, a shell list, a configured job
+and the Cargo shim, place the matching `rch-hook` beside `rch` and run
+
+```bash
+RCH_WORKER=builder-1 RCH_E2E_RCH_BIN=/opt/candidate/rch \
+  scripts/run_true_e2e.sh --command-identity /opt/candidate/true_e2e
+```
+
+Both commands check the client's path, version and BLAKE3 fingerprint
+in the preflight and the live test. The runner keeps the two logs in a
+private directory. When Cargo runs the test on the dispatcher itself,
+the equivalent delivery test is
 
 ```bash
 RCH_WORKER=builder-1 cargo test --locked -p rch --features true-e2e --test true_e2e -- \

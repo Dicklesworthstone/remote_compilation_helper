@@ -10,11 +10,17 @@
 #
 # Options:
 #   --filter PATTERN     Only run tests matching PATTERN
+#   --command-identity BIN
+#                        Check hook, shell list, configured job and Cargo shim.
+#                        Put rch-hook beside the candidate named rch.
+#   --strict-delivery BIN
+#                        Check delivered bytes, exits and same-job reattachment.
 #   --report-attribution BIN
-#                        Run just the report test from a prebuilt true_e2e binary
-#                        on this dispatcher. Requires a dedicated RCH_WORKER
-#                        and an absolute path to the candidate in RCH_E2E_RCH_BIN.
+#                        Check sealed report membership and digests.
 #                        Set RCH_E2E_PACKAGED_RCH for a cross-version pair.
+#   Each BIN selects one test from a prebuilt true_e2e on this dispatcher.
+#   Set RCH_WORKER to one dedicated Linux worker and RCH_E2E_RCH_BIN to
+#   the absolute path of the candidate rch.
 #   --verbose, -v        Enable verbose output
 #   --ci                 CI mode: skip gracefully if no workers available
 #   --junit FILE         Write JUnit XML report to FILE
@@ -56,11 +62,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/e2e_common.sh
+source "$SCRIPT_DIR/lib/e2e_common.sh"
 
 # Default settings
 FILTER=""
-REPORT_TEST_BIN=""
+PREBUILT_BIN=""
+PREBUILT_TEST=""
 readonly REPORT_TEST='performance_tests::strict_remote_report_attribution'
+readonly IDENTITY_TEST='performance_tests::hook_and_shim_run_a_literal_command_once'
+readonly DELIVERY_TEST='performance_tests::strict_remote_delivery'
 VERBOSE=0
 CI_MODE=0
 JUNIT_FILE=""
@@ -174,9 +185,15 @@ parse_args() {
                 FILTER="${2:-}"
                 shift 2
                 ;;
-            --report-attribution)
-                REPORT_TEST_BIN="${2:-}"
-                [[ -n "$REPORT_TEST_BIN" ]] || die_config "Missing true_e2e binary"
+            --report-attribution|--command-identity|--strict-delivery)
+                [[ -z "$PREBUILT_BIN" ]] || die_config "Select just one prebuilt test"
+                PREBUILT_BIN="${2:-}"
+                [[ -n "$PREBUILT_BIN" ]] || die_config "Missing true_e2e binary"
+                case "$1" in
+                    --report-attribution) PREBUILT_TEST="$REPORT_TEST" ;;
+                    --command-identity) PREBUILT_TEST="$IDENTITY_TEST" ;;
+                    --strict-delivery) PREBUILT_TEST="$DELIVERY_TEST" ;;
+                esac
                 shift 2
                 ;;
             --verbose|-v)
@@ -222,16 +239,21 @@ parse_args() {
                 ;;
         esac
     done
-    if [[ -n "$REPORT_TEST_BIN" ]]; then
-        [[ -z "$FILTER" ]] || die_config "Report attribution selects its own exact test"
+    if [[ -n "$PREBUILT_BIN" ]]; then
+        [[ -z "$FILTER" ]] || die_config "A prebuilt run selects its own exact test"
         [[ -n "${RCH_WORKER:-}" && "$RCH_WORKER" != *,* ]] ||
             die_config "Pin one dedicated Linux worker with RCH_WORKER"
-        [[ -f "$REPORT_TEST_BIN" && -x "$REPORT_TEST_BIN" ]] ||
+        [[ -f "$PREBUILT_BIN" && -x "$PREBUILT_BIN" ]] ||
             die_config "Expected an executable true_e2e binary"
         [[ "${RCH_E2E_RCH_BIN:-}" == /* && -f "$RCH_E2E_RCH_BIN" && -x "$RCH_E2E_RCH_BIN" ]] ||
             die_config "Set RCH_E2E_RCH_BIN to the absolute path of the candidate rch"
-        REPORT_TEST_BIN="$(realpath "$REPORT_TEST_BIN")" || die_config "Cannot resolve true_e2e binary"
-        FILTER="$REPORT_TEST"
+        if [[ "$PREBUILT_TEST" == "$IDENTITY_TEST" ]]; then
+            local hook="${RCH_E2E_RCH_BIN%/*}/rch-hook"
+            [[ "${RCH_E2E_RCH_BIN##*/}" == rch && -f "$hook" && -x "$hook" ]] ||
+                die_config "Put executable rch and rch-hook together for --command-identity"
+        fi
+        PREBUILT_BIN="$(realpath "$PREBUILT_BIN")" || die_config "Cannot resolve true_e2e binary"
+        FILTER="$PREBUILT_TEST"
         umask 077
     fi
 }
@@ -387,7 +409,7 @@ setup_test_environment() {
     log "INFO" "SETUP" "Setting up test environment..."
 
     # Create results directory
-    if [[ -n "$REPORT_TEST_BIN" ]]; then
+    if [[ -n "$PREBUILT_BIN" ]]; then
         # Keep each run's receipts private, including consecutive invocations
         # during the same second and runs sharing a log directory.
         mkdir -p "$PROJECT_ROOT/test-results"
@@ -417,7 +439,7 @@ setup_test_environment() {
 build_project() {
     log "INFO" "BUILD" "Building project with true-e2e feature..."
 
-    cd "$PROJECT_ROOT"
+    cd "$PROJECT_ROOT" || return 1
 
     local build_log="$LOG_DIR/build.log"
 
@@ -432,7 +454,7 @@ build_project() {
 run_tests() {
     log "INFO" "TEST" "Running true E2E tests..."
 
-    cd "$PROJECT_ROOT"
+    cd "$PROJECT_ROOT" || return 1
 
     local test_cmd=(cargo test --features true-e2e)
     local test_args=()
@@ -455,17 +477,34 @@ run_tests() {
         test_args+=("--nocapture")
     fi
 
-    if [[ -n "$REPORT_TEST_BIN" ]]; then
+    local client_identity=""
+    if [[ -n "$PREBUILT_BIN" ]]; then
         # The dispatcher owns the journals. Keep this invocation here even
         # when Cargo builds the binaries on a different host.
-        test_cmd=("$REPORT_TEST_BIN")
-        test_args=(--ignored --exact "$REPORT_TEST" --show-output --test-threads=1)
+        test_cmd=("$PREBUILT_BIN")
+        test_args=(--ignored --exact "$PREBUILT_TEST" --show-output --test-threads=1)
+        if [[ "$PREBUILT_TEST" != "$REPORT_TEST" ]]; then
+            # Older harnesses use the builder's rch for these tests. Check
+            # client selection offline before allowing a live invocation.
+            local check='performance_tests::live_probe_client_identity'
+            local check_log="$LOG_DIR/client.log"
+            if ! "$PREBUILT_BIN" --exact "$check" --show-output --test-threads=1 >"$check_log" 2>&1 ||
+               ! grep -Fxq "test $check ... ok" "$check_log"; then
+                log "ERROR" "TEST" "Cannot verify the dispatcher client with this harness. See $check_log"
+                return 1
+            fi
+            if ! client_identity=$(grep -F "cli=$RCH_E2E_RCH_BIN version=rch " "$check_log" |
+                grep -E ' blake3=[0-9a-f]{64}$') || [[ "$client_identity" == *$'\n'* ]]; then
+                log "ERROR" "TEST" "Expected one version and fingerprint for the selected rch in $check_log"
+                return 1
+            fi
+        fi
     fi
 
     local test_log="$LOG_DIR/tests.log"
     local test_exit_code=0
 
-    START_TIME=$(date +%s%3N)
+    START_TIME=$(e2e_now_ms)
 
     # Run tests and capture output
     if "${test_cmd[@]}" "${test_args[@]}" 2>&1 | tee "$test_log"; then
@@ -474,16 +513,22 @@ run_tests() {
         test_exit_code=$?
     fi
 
-    END_TIME=$(date +%s%3N)
+    END_TIME=$(e2e_now_ms)
     TOTAL_DURATION_MS=$((END_TIME - START_TIME))
 
     # Parse test results from output
     parse_test_results "$test_log"
-    if [[ -n "$REPORT_TEST_BIN" && "$test_exit_code" == 0 ]] &&
-       { [[ "$TESTS_RUN" != 1 || "$TESTS_PASSED" != 1 ]] ||
-         ! grep -Fxq "test $REPORT_TEST ... ok" "$test_log"; }; then
-        log "ERROR" "TEST" "Expected exactly one successful $REPORT_TEST"
-        return 1
+    if [[ -n "$PREBUILT_BIN" && "$test_exit_code" == 0 ]]; then
+        if [[ "$TESTS_RUN" != 1 || "$TESTS_PASSED" != 1 ]] ||
+           ! grep -Fxq "test $PREBUILT_TEST ... ok" "$test_log" ||
+           ! grep -Fq "cli=$RCH_E2E_RCH_BIN version=rch " "$test_log"; then
+            log "ERROR" "TEST" "Expected exactly one successful $PREBUILT_TEST with the selected client"
+            return 1
+        fi
+        if [[ -n "$client_identity" ]] && ! grep -Fxq "$client_identity" "$test_log"; then
+            log "ERROR" "TEST" "The live client fingerprint differs from the preflight"
+            return 1
+        fi
     fi
 
     return $test_exit_code
@@ -841,10 +886,10 @@ main() {
     # Setup
     setup_test_environment
 
-    # The report test uses the pinned worker in the dispatcher's live
+    # Prebuilt tests use the pinned worker in the dispatcher's live
     # configuration. Probing the first host in workers_test.toml is unrelated.
-    if [[ -n "$REPORT_TEST_BIN" ]]; then
-        log "INFO" "PREFLIGHT" "Running the prebuilt report test on $RCH_WORKER"
+    if [[ -n "$PREBUILT_BIN" ]]; then
+        log "INFO" "PREFLIGHT" "Running $PREBUILT_TEST on $RCH_WORKER"
     elif [[ "$SKIP_PREFLIGHT" == "0" ]]; then
         if ! run_preflight_checks; then
             if [[ "$CI_MODE" == "1" ]]; then
@@ -860,7 +905,7 @@ main() {
     fi
 
     # Build
-    if [[ -z "$REPORT_TEST_BIN" ]] && ! build_project; then
+    if [[ -z "$PREBUILT_BIN" ]] && ! build_project; then
         log "ERROR" "MAIN" "Build failed"
         exit 2
     fi
