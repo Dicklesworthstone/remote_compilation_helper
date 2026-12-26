@@ -47,6 +47,8 @@ pub struct StagingTree {
     /// Age of the most recently modified file in the tree (`now - newest_mtime`).
     pub age: Duration,
     witness: Option<StagingWitness>,
+    /// Why the tree could not be looked through. Size and age are unknown then.
+    unread: Option<String>,
 }
 
 /// GC policy.
@@ -174,6 +176,11 @@ pub fn plan_staging_gc(
                 GcAction::KeepSourceCustody,
                 "source-content containers are not legacy project/hash staging".to_string(),
             )
+        } else if let Some(problem) = &tree.unread {
+            (
+                GcAction::KeepUnavailable,
+                format!("could not be looked through: {problem}"),
+            )
         } else if tree.age < policy.min_age {
             (
                 GcAction::KeepRecent,
@@ -265,9 +272,9 @@ pub fn enumerate_staging_trees(
             let observation = observe_tree(remote_base, &tree_path);
             // An incomplete traversal never contributes deletion authority.
             // Keep the path visible so preview can explain the refusal.
-            let (size_bytes, newest, witness) = match observation {
-                Ok((bytes, modified, witness)) => (bytes, Some(modified), Some(witness)),
-                Err(_) => (0, None, None),
+            let (size_bytes, newest, witness, unread) = match observation {
+                Ok((bytes, modified, witness)) => (bytes, Some(modified), Some(witness), None),
+                Err(error) => (0, None, None, Some(error.to_string())),
             };
             let age = newest
                 .and_then(|m| now.duration_since(m).ok())
@@ -277,6 +284,7 @@ pub fn enumerate_staging_trees(
                 size_bytes,
                 age,
                 witness,
+                unread,
             });
         }
     }
@@ -382,7 +390,7 @@ fn inspect_staging_gc_plan_with_registry(
         if verdict != "ready" {
             entry.action = match verdict.as_str() {
                 "source-ownership" | "retention" => GcAction::KeepSourceCustody,
-                "in-use" => GcAction::KeepInUse,
+                verdict if verdict.starts_with("in-use") => GcAction::KeepInUse,
                 "changed" => GcAction::KeepChanged,
                 "recent" => GcAction::KeepRecent,
                 _ => GcAction::KeepUnavailable,
@@ -487,18 +495,22 @@ if ! rch_wkr_locate; then
 fi
 {source_guard}
 unclaimed='unavailable, the claims of builds could not be checked'
+held() {{
+    verdict=retention
+    [ -z "$rch_hold_mount" ] || verdict="in-use, something is mounted at $rch_hold_mount"
+}}
 mode=$3
 if [ "$mode" = apply ]; then
     if __gc_source_begin "$1"; then :; else
         status=$?
-        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; 4) verdict=changed;; *) verdict=$unclaimed;; esac
+        case "$status" in 1) verdict=source-ownership;; 3) held;; 4) verdict=changed;; *) verdict=$unclaimed;; esac
         printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
         exit 0
     fi
 else
     if __gc_source_inspect "$1"; then :; else
         status=$?
-        case "$status" in 1) verdict=source-ownership;; 3) verdict=retention;; *) verdict=$unclaimed;; esac
+        case "$status" in 1) verdict=source-ownership;; 3) held;; *) verdict=$unclaimed;; esac
         printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
         exit 0
     fi
@@ -740,6 +752,7 @@ mod tests {
             size_bytes,
             age: Duration::from_secs(age_secs),
             witness: None,
+            unread: None,
         }
     }
 
@@ -1171,6 +1184,72 @@ mod tests {
         }
     }
 
+    /// bd-igg12: a build's test can leave something mounted in the tree.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_with_something_mounted_in_it_is_in_use() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::a_tree_with_something_mounted_in_it_is_in_use"
+        )) {
+            return;
+        }
+        let (_guard, root) = staging_fixture("staging-gc-mounted-");
+        let base = root.join("staging");
+        let registry = root.join("claims");
+        let registry = registry.to_str().unwrap();
+        let tree = base.join("project/hash");
+        let outside = root.join("outside");
+        for folder in [&tree.join("mnt"), &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(outside.join("input"), b"not RCH's").unwrap();
+        let before = proposed(&base);
+        let mount = TestMount::bind(&outside, &tree.join("mnt"));
+
+        let preview = inspect_staging_gc_plan_with_registry(proposed(&base), &base, registry);
+        assert_eq!(preview.entries[0].action, GcAction::KeepInUse);
+        assert_eq!(
+            preview.entries[0].reason,
+            format!(
+                "collection refused: in-use, something is mounted at {}/mnt",
+                tree.display()
+            )
+        );
+        assert_eq!(preview.prunable_count, 0);
+        // Also when it came after the preview.
+        for plan in [before, proposed(&base)] {
+            let outcome = execute_staging_gc_with_registry(&plan, &base, registry);
+            assert_eq!(outcome.removed_count, 0);
+            assert!(outside.join("input").is_file() && tree.is_dir());
+        }
+
+        drop(mount);
+        // Another disk already ends the look through the tree. The preview says
+        // so, not that the tree was changed just now.
+        let disk = TestMount::tmpfs(&tree.join("mnt"));
+        let preview = plan_staging_gc(
+            &enumerate_staging_trees(&base, None, SystemTime::now()).unwrap(),
+            policy(86_400),
+            &base,
+        );
+        assert_eq!(preview.entries[0].action, GcAction::KeepUnavailable);
+        assert_eq!(
+            preview.entries[0].reason,
+            format!(
+                "could not be looked through: a filesystem is mounted at {}/mnt in the staging tree",
+                tree.canonicalize().unwrap().display()
+            )
+        );
+
+        drop(disk);
+        let outcome = execute_staging_gc_with_registry(&proposed(&base), &base, registry);
+        assert_eq!(outcome.removed_count, 1);
+        assert!(!tree.exists() && outside.join("input").is_file());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn changed_inputs_replaced_trees_and_aliased_parents_refuse_the_old_proposal() {
@@ -1427,25 +1506,20 @@ mod tests {
     /// (bd-lpmnt): no witness, so no removal, until it is unmounted.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs root to mount a tmpfs"]
     fn staging_witness_refuses_a_tree_with_a_mounted_filesystem() {
-        struct Mounted(PathBuf);
-        impl Drop for Mounted {
-            fn drop(&mut self) {
-                let _ = std::process::Command::new("umount").arg(&self.0).status();
-            }
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::staging_witness_refuses_a_tree_with_a_mounted_filesystem"
+        )) {
+            return;
         }
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("base");
         let point = base.join("project/hash/.rch-tmp/mnt");
         std::fs::create_dir_all(&point).unwrap();
-        let mounted = std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "-o", "size=1m", "rch-staging-test"])
-            .arg(&point)
-            .status()
-            .unwrap();
-        assert!(mounted.success());
-        let guard = Mounted(point.clone());
+        let guard = TestMount::tmpfs(&point);
         std::fs::write(point.join("held"), "inside the mount").unwrap();
 
         let tree = base.join("project/hash");

@@ -259,6 +259,54 @@ mod native {
         Ok(names)
     }
 
+    /// The last thing that was mounted at or in `path`, a path without links,
+    /// written as in the kernel's list (`\040` for a blank). A test can leave
+    /// something there, and what is mounted is not part of the tree. A bind
+    /// mount, also one of a single file, can have the tree's own device number,
+    /// so only the list shows it (bd-igg12). `MOUNT_GUARD_SHELL` is the same for
+    /// the shell passes.
+    fn mounted_in(path: &Path) -> Result<Option<String>> {
+        let root = as_listed(path);
+        let points = mount_points()?;
+        let point = points.iter().rfind(|point| {
+            point
+                .strip_prefix(&root[..])
+                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+        });
+        Ok(point.map(|point| String::from_utf8_lossy(point).into_owned()))
+    }
+
+    /// Every mount point of this host as the kernel writes it, oldest first.
+    #[cfg(target_os = "linux")]
+    fn mount_points() -> io::Result<Vec<Vec<u8>>> {
+        let list = std::fs::read("/proc/self/mountinfo")?;
+        if list.is_empty() {
+            return Err(io::Error::other("the list of mounts is empty"));
+        }
+        Ok(list
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| line.split(|&byte| byte == b' ').nth(4))
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    /// macOS has no such list.
+    #[cfg(not(target_os = "linux"))]
+    fn mount_points() -> io::Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+
+    fn as_listed(path: &Path) -> Vec<u8> {
+        let mut listed = Vec::new();
+        for &byte in path.as_os_str().as_bytes() {
+            match byte {
+                b' ' | b'\t' | b'\n' | b'\\' => listed.extend(format!("\\{byte:03o}").bytes()),
+                _ => listed.push(byte),
+            }
+        }
+        listed
+    }
+
     fn named(descriptor: &OwnedFd, name: &CStr) -> Result<Stat> {
         Ok(rustix::fs::statat(
             descriptor,
@@ -589,6 +637,10 @@ mod native {
 
     /// The `.rch-tmp` of every mirror below a base: directly, or one folder
     /// deeper as in `/data/projects/.worktrees/<name>`.
+    ///
+    /// A mount at that deeper place is something a test left in a mirror. When
+    /// it is another project, the processes that use that project's temp folder
+    /// do not name it by this path (bd-igg12).
     pub(super) fn scratch_folders(
         bases: &[PathBuf],
     ) -> io::Result<std::collections::BTreeSet<PathBuf>> {
@@ -598,6 +650,7 @@ mod native {
                 .is_ok_and(|info| info.is_dir())
                 .then_some(path)
         };
+        let mounts = mount_points()?;
         let mut found = std::collections::BTreeSet::new();
         for base in bases {
             let base = match base.canonicalize() {
@@ -609,7 +662,9 @@ mod native {
                 found.extend(scratch_of(&mirror));
                 // A mirror this login cannot list is not its own to prune.
                 for nested in directories(&mirror).unwrap_or_default() {
-                    found.extend(scratch_of(&nested));
+                    if !mounts.contains(&as_listed(&nested)) {
+                        found.extend(scratch_of(&nested));
+                    }
                 }
             }
         }
@@ -684,6 +739,13 @@ mod native {
         require(!rch_common::job_results::is_retention_path(
             canonical.to_str().ok_or(Error::Unavailable)?,
         ))?;
+        // Then none of the entries is the mirror's.
+        let listed = as_listed(&canonical);
+        if mount_points()?.contains(&listed) {
+            let point = String::from_utf8_lossy(&listed).into_owned();
+            found.mounted.push(point);
+            return Ok("ok");
+        }
         let base = open(root, DIRECTORY_FLAGS, Mode::empty())?;
         let info = fstat(&base)?;
         require(info.st_uid == rustix::process::geteuid().as_raw())?;
@@ -722,12 +784,19 @@ mod native {
                 return Ok("later");
             }
             found.entries += 1;
-            let Ok(before) = named(&tree.base, &name) else {
-                continue;
+            let before = match named(&tree.base, &name) {
+                Ok(info) if mtime_ns(&info) >= cutoff => continue,
+                // Not even a stat works on a FUSE mount without its process.
+                before => before,
             };
-            if mtime_ns(&before) >= cutoff {
+            let entry = canonical.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+            if let Some(point) = mounted_in(&entry)? {
+                found.mounted.push(point);
                 continue;
             }
+            let Ok(before) = before else {
+                continue;
+            };
             if busy.is_none() {
                 busy = Some(busy_scratch_entries(&canonical)?);
             }
@@ -800,6 +869,10 @@ mod native {
             rustix::fs::fstat(tree.descriptor())?.st_uid == rustix::process::geteuid().as_raw(),
         )?;
         tree.unchanged()?;
+        // The shell around this said why already. This is for a later mount.
+        if mounted_in(claimed)?.is_some() {
+            return Err(Error::Unavailable);
+        }
         if !apply {
             return Ok("ready");
         }
@@ -963,6 +1036,9 @@ mod native {
             rustix::fs::fstat(tree.descriptor())?.st_uid == rustix::process::geteuid().as_raw(),
         )?;
         tree.unchanged()?;
+        if mounted_in(path)?.is_some() {
+            return Err(Error::Unavailable);
+        }
         // Inventory limits and metadata stability are checked before mutation.
         // Explicit force-resync has no age policy.
         let mut digest = Sha256::new();

@@ -372,13 +372,20 @@ fn checked_source_admission(trigger_argument: &str) -> String {
 }
 
 fn checked_source_admission_with_hold(trigger_argument: &str, on_hold: &str) -> String {
-    let skip = if on_hold.is_empty() { "1|3" } else { "1" };
+    let on_hold = if on_hold.is_empty() {
+        format!(
+            "3) printf 'RCH_GC_SKIP %s %s %s\\n' {trigger_argument} \
+                \"${{rch_hold_mount:+mounted:}}${{rch_hold_mount:-source-ownership}}\" \"$d\"; continue;; "
+        )
+    } else {
+        on_hold.to_owned()
+    };
     format!(
         "if __gc_source_begin \"$d\"; then d=$__gc_candidate; __gc_source_yield; else \
            __gc_admission_status=$?; \
            case \"$__gc_admission_status\" in \
              {on_hold}\
-             {skip}) printf 'RCH_GC_SKIP %s source-ownership %s\\n' {trigger_argument} \"$d\"; continue;; \
+             1) printf 'RCH_GC_SKIP %s source-ownership %s\\n' {trigger_argument} \"$d\"; continue;; \
              4) continue;; \
              *) printf 'RCH_GC_ADMISSION_UNKNOWN %s\\n' \"$d\" >&2; exit 1;; \
            esac; \
@@ -426,12 +433,83 @@ pub fn source_claim_gc_guard_fragment() -> String {
     source_claim_gate_fragment(SOURCE_CLAIM_REGISTRY)
 }
 
+macro_rules! mount_guard_shell {
+    () => {
+        r#"
+rch_mounted_in() {
+    rch_mount= rch_mount_around=
+    if [ ! -e /proc/self/mountinfo ]; then
+        # Only macOS has no such list.
+        if [ "$(uname -s)" = Darwin ]; then return 1; else return 2; fi
+    fi
+    rch_mount_root=$1
+    while [ "$rch_mount_root" != "${rch_mount_root%/}" ]; do rch_mount_root=${rch_mount_root%/}; done
+    # Nobody may take the whole host for the folder of a build.
+    case "${rch_mount_root##*/}" in ''|.|..) return 2;; esac
+    # The folder itself can be a link, which a removal does not follow.
+    rch_mount_parent=$(CDPATH= cd -P -- "${rch_mount_root%/*}/" && pwd -P) || return 2
+    # The list writes these four characters as octal numbers. No gsub: busybox
+    # awk gets the backslashes wrong and would find nothing.
+    rch_mount=$(LC_ALL=C RCH_MOUNT_ROOT=${rch_mount_parent%/}/${rch_mount_root##*/} awk '
+        BEGIN {
+            path = ENVIRON["RCH_MOUNT_ROOT"]
+            for (i = 1; i <= length(path); i++) {
+                c = substr(path, i, 1)
+                if (c == " ") c = "\\040"; else if (c == "\\") c = "\\134"
+                else if (c == "\t") c = "\\011"; else if (c == "\n") c = "\\012"
+                root = root c
+            }
+        }
+        { on[$1] = $2; at[$1] = $5 }
+        $5 == root || index($5, root "/") == 1 {
+            last = $5; newest = $1; inside[$1] = 1
+            for (i = 7; i <= NF && $i != "-"; i++) if ($i ~ /^shared:/) shared[$1] = 1
+        }
+        END {
+            if (NR == 0) exit 1
+            # A path leads to what is on top there. That is not the newest
+            # mount if another one covers the way to it, on any mount below.
+            for (id = next_up = newest; (id in at) && !(id in way); id = on[id]) {
+                way[id] = at[next_up] "/"; next_up = id
+                if (id in inside) outermost = at[id]
+            }
+            if (on[newest] in shared) around = outermost
+            for (id in at) if (!(id in way) && (on[id] in way) && index(way[on[id]], at[id] "/") == 1) around = last
+            print last, around
+        }' /proc/self/mountinfo) || return 2
+    rch_mount_around=${rch_mount#* }
+    rch_mount=${rch_mount%% *}
+    [ -n "$rch_mount" ]
+}
+"#
+    };
+}
+
+/// Defines `rch_mounted_in <folder>`, for everything that removes a folder a
+/// build wrote to. A test can mount something there and leave it behind, and
+/// `rm -rf` then empties what is mounted (bd-igg12). A bind mount can have the
+/// device number of the folder around it, so only the kernel's list shows it.
+///
+/// Returns 0 when something is mounted at or in the folder, 1 when nothing is
+/// and 2 when that is unknown. On 0, `rch_mount` is the mount point that was
+/// mounted last, written as in the list (`\040` for a blank). `rch_mount_around`
+/// says what is in the way of its unmount, see `UNMOUNT_TREE` in `rch`. If that
+/// one lies on a mount in the folder which shares its mounts, it is the
+/// outermost mount in the folder below that one. If another mount hides that
+/// one, it is `rch_mount` itself. It is empty otherwise.
+///
+/// macOS has no such list: there the answer is always 1.
+pub const MOUNT_GUARD_SHELL: &str = mount_guard_shell!();
+
 /// Retired source trees keep this marker after their active claim is released.
 /// Hold a candidate containing a marker or nested beneath a marked ancestor.
 /// Inspect only each ancestor's immediate marker, never its sibling trees.
 /// Marker presence alone is a hold; symlink targets are not followed.
 /// Return 0 for retained, 1 for known unmarked, and 2 for unknown inspection.
 /// On 0, `rch_retained_marker` names the marker that holds the candidate.
+///
+/// The first thing that holds is a mount in or at the folder ([`MOUNT_GUARD_SHELL`]):
+/// a removal would go on inside it (bd-igg12). `rch_hold_mount` then names it.
 ///
 /// The staging-mirror sweep sets `rch_ignore_synced_markers=1`. A mirror is a
 /// copy of a dispatcher's source, and a project may commit a `.sbh-protect`
@@ -449,6 +527,7 @@ pub fn source_claim_gc_guard_fragment() -> String {
 /// wrote for that identity stops holding, and only at the candidate's root. A
 /// Git repository inside starts to hold: it can carry unpushed commits.
 pub const RETAINED_SOURCE_GC_GUARD: &str = concat!(
+    mount_guard_shell!(),
     "rch_job_results_pattern='",
     crate::job_results::retention_exclude_pattern!(),
     r#"'
@@ -500,7 +579,16 @@ $rch_inner_markers
 RCH_INNER_MARKERS
 }
 rch_retained_source_gc_hold() {
+    rch_hold_mount=
     case "$1" in /*) ;; *) return 2;; esac
+    # Before the search for markers, which would walk through the mount.
+    if rch_mounted_in "$1"; then
+        rch_hold_mount=$rch_mount; rch_retained_marker="$rch_mount (mounted)"
+        return 0
+    elif [ "$?" -ne 1 ]; then
+        printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s reason=mounts\n' "$1" >&2
+        return 2
+    fi
     # A configured staging base can overlap the shared cache. Guard the
     # physical candidate even if the caller used an alias to reach it.
     case "$1/" in
@@ -780,7 +868,7 @@ __gc_source_begin() {
         return 2;
     fi;
     if rch_retained_source_gc_hold "$__gc_candidate"; then
-        printf 'RCH_GC_RETENTION_HOLD %s\n' "$__gc_candidate" >&2;
+        printf 'RCH_GC_RETENTION_HOLD %s marker=%s\n' "$__gc_candidate" "$rch_retained_marker" >&2;
         if ! __gc_source_end; then return 2; fi;
         return 3;
     else
@@ -1135,6 +1223,58 @@ for candidate do
 done
 [ -z "$__odd" ] || printf "%s\n" "$0" >&2'; "#;
 
+/// `__gc_drop_mounted <list> <root> <file with more roots>` takes the folders
+/// out of a list of candidates that must stay because of a mount (bd-igg12):
+///
+/// - those with something mounted at or in them,
+/// - all that the walk found inside a mount below its root. When a test binds
+///   `/` into its temp folder, the caches of all projects show up there under
+///   other paths, which no claim and no running process names. The report has
+///   one line for each such mount, `behind:<mount point>`. Without more roots
+///   it has none: such a caller has no use for any other disk.
+///
+/// Mounts at or above the root are the worker's own disks. Later passes thus
+/// never measure or search such a folder. That would fail in a FUSE mount
+/// without its process and end the sweep, and the size limit would count what
+/// is mounted. [`MOUNT_GUARD_SHELL`] still looks right before each removal.
+const DROP_MOUNTED: &str = r#"__gc_drop_mounted() {
+  if [ ! -e /proc/self/mountinfo ] && [ "$(uname -s)" = Darwin ]; then return 0; fi
+  __gc_kept=$(rch_gc_mktemp) || return 1
+  if RCH_GC_ROOT=$2 LC_ALL=C awk '
+    function listed(path,  i, c, out) {
+      if (path !~ /[ \t\\]/) return path
+      for (i = 1; i <= length(path); i++) {
+        c = substr(path, i, 1)
+        if (c == " ") c = "\\040"; else if (c == "\t") c = "\\011"; else if (c == "\\") c = "\\134"
+        out = out c
+      }
+      return out
+    }
+    # As a string: busybox awk takes the backslash of /[^\/]/ for a character.
+    BEGIN { name = "/[^/]*$"; root[listed(ENVIRON["RCH_GC_ROOT"])] = 1 }
+    part == 1 {
+      mounts = 1; mount[$5] = 1
+      for (up = $5; up != ""; sub(name, "", up)) holds[up] = $5
+      next
+    }
+    part == 2 { root[listed($0)] = 1; more = 1; next }
+    {
+      path = listed($0)
+      if (path in holds) why = "mounted:" holds[path]
+      else {
+        for (up = path; up != "" && !(up in root) && !(up in mount); ) sub(name, "", up)
+        if (up == "" || (up in root)) { print; next }
+        why = "behind:" up
+        if (!more || told[up]++) next
+      }
+      print "RCH_GC_SKIP discovery " why " " $0 | "cat >&3"
+    }
+    END { if (!mounts) exit 1 }
+  ' part=1 /proc/self/mountinfo part=2 "$3" part=3 "$1" 3>&1 > "$__gc_kept" &&
+    mv -f "$__gc_kept" "$1"; then return 0; fi
+  rm -f -- "$__gc_kept"; return 1
+}; "#;
+
 /// `__gc_walk <root> <maxdepth> <find name expression>...` writes the
 /// validated record of every matching directory under one scan root.
 ///
@@ -1163,6 +1303,10 @@ done
 /// opening, so a complete walk is repeated, twice at most, when a vanished
 /// entry was its only complaint (bd-lvebw). Only a walk without any error is
 /// used, and a failed one leaves no records behind.
+///
+/// A FUSE mount whose process is gone cannot even be examined, by nobody and
+/// until it is unmounted. Such mounts are the one other complaint after which
+/// the rest of the walk is used (bd-igg12).
 ///
 /// On macOS the temp base also holds a `TemporaryItems` folder for the login
 /// and for many system services. Opening a protected one blocks for about ten
@@ -1197,10 +1341,14 @@ __gc_walk() {
   __gc_walk_out=$(rch_gc_mktemp) || return 1
   __gc_walk_left=3
   until __gc_walk_err=$(__gc_walk_once "$@" 2>&1 > "$__gc_walk_out"); do
+    __gc_walk_dead=': Transport endpoint is not connected$'
+    if printf '%s\n' "$__gc_walk_err" | grep -q "$__gc_walk_dead" &&
+       ! printf '%s\n' "$__gc_walk_err" |
+         grep -qvE "$__gc_walk_dead|^RCH_GC_DISCOVERY_SKIPPED_PATH\$"; then break; fi
     __gc_walk_left=$((__gc_walk_left - 1))
     if [ "$__gc_walk_left" -eq 0 ] || [ -z "$__gc_walk_err" ] ||
        printf '%s\n' "$__gc_walk_err" |
-         grep -qvE ': No such file or directory$|^RCH_GC_DISCOVERY_SKIPPED_PATH$'; then
+         grep -qvE "$__gc_walk_dead|: No such file or directory\$|^RCH_GC_DISCOVERY_SKIPPED_PATH\$"; then
       printf '%s\n' "$__gc_walk_err" >&2
       rm -f -- "$__gc_walk_out"; return 1
     fi
@@ -1359,6 +1507,8 @@ fn candidate_discovery_preamble(
            then __gc_discovery_failed; fi; \
          fi; \
          {dedup}\
+         {DROP_MOUNTED}\
+         __gc_drop_mounted \"$__all\" \"$__tmpscan\" \"$__gc_roots\" || __gc_discovery_failed; \
          {SELECT_CANDIDATES}\
          __tmpf=$(rch_gc_mktemp) || {{ rm -f \"$__all\" \"$__gc_roots\"; {cleanup}{on_guard_exit}exit 0; }}; \
          __gc_select \"$__tmpf\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \"rch_target_*\"; ",
@@ -1858,9 +2008,11 @@ if [ "$remove_errors" -eq 0 ] && [ "$pressure_trigger_kb" -gt 0 ] &&
    rch_cleanup_measure_disk && [ "$available_kb" -lt "$pressure_trigger_kb" ]; then
   __rt=$base; __tmpbase=$base
   {DISCOVERY_PATH_RECORDS}
+  {DROP_MOUNTED}
   if ! find "$base" -mindepth 2 -maxdepth 2 -type d \
       \( -name ".rch-target-*-pool-*" -o -name "{DEFAULT_TARGET_NAME}" \) \
-      -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {{}} + > "$candidates"; then
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {{}} + > "$candidates" ||
+     ! __gc_drop_mounted "$candidates" "$base" /dev/null; then
     printf 'RCH_GC_DISCOVERY_INCOMPLETE admission_line\n' >&2
     exit 1
   fi
@@ -2886,12 +3038,16 @@ fn collect_paths_script(
     ))
 }
 
-/// One dir a `--apply` run declined at removal time.
+/// One dir a `--apply` run declined at removal time, or that an inventory or a
+/// sweep left out from the start because of a mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcSkip {
-    /// Trigger tag of the pass that declined it.
+    /// Trigger tag of the pass that declined it, or `discovery`.
     pub trigger: String,
-    /// Why: `missing`, `active`, `gate`, or `source-ownership`.
+    /// Why: `missing`, `active`, `gate`, `source-ownership`,
+    /// `mounted:<mount point>` for what is mounted at or in it, or
+    /// `behind:<mount point>` for the first of all dirs found inside a mount
+    /// (bd-igg12).
     pub reason: String,
     /// Absolute path.
     pub path: String,
@@ -3159,10 +3315,7 @@ __rs_old() {{
     [ "$((__rs_now - __rs_time))" -gt {min_age_seconds} ] || return 1;
   done;
 }};
-__rs_unmounted() {{
-  RCH_GC_MATCH_PATH=$1 awk 'BEGIN {{p=ENVIRON["RCH_GC_MATCH_PATH"]}}
-    $5==p || index($5, p "/")==1 {{f=1; exit}} END {{exit f}}' /proc/self/mountinfo;
-}};
+__rs_unmounted() {{ rch_mounted_in "$1"; [ "$?" -eq 1 ]; }};
 __rs_unmapped() {{
   # Processes come and go, and another login's maps are unreadable, so only a
   # match proves anything here. The snapshot is the check that fails closed.
@@ -3189,6 +3342,10 @@ __rs_unmarked() {{
   rch_retained_source_gc_hold "$1"; [ "$?" -eq 1 ];
 }};
 __rs_skip() {{ printf 'RCH_GC_SKIP retained-source %s %s\n' "$1" "$d"; }};
+__rs_held() {{
+  if [ -n "$rch_hold_mount" ]; then busy=$((busy + 1)); __rs_skip "mounted:$rch_hold_mount";
+  else held=$((held + 1)); __rs_skip marker; fi;
+}};
 __held=""; __proc=""; __rs_start=$(date +%s) || exit 1;
 seen=0; removed=0; freed_kb=0; young=0; held=0; claimed=0; busy=0; unknown=0; failed=0; stopped=no;
 shared=0; shared_kb=0; sharing=no; __rs_plan="";
@@ -3212,19 +3369,18 @@ for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"
   case "$d" in *[!A-Za-z0-9._/+@=,:-]*) unknown=$((unknown + 1)); __rs_skip unusual-path; continue;; esac;
   if [ "$(cd "$d" 2>/dev/null && pwd -P)" != "$d" ]; then unknown=$((unknown + 1)); __rs_skip aliased; continue; fi;
   rch_retiring_identity=$__rs_id;
-  if rch_retained_source_gc_hold "$d"; then held=$((held + 1)); __rs_skip marker; continue;
+  if rch_retained_source_gc_hold "$d"; then __rs_held; continue;
   elif [ "$?" -ne 1 ]; then unknown=$((unknown + 1)); __rs_skip marker-unknown; continue; fi;
   if __gc_source_begin "$d"; then __gc_source_yield; else
     case "$?" in
       1) claimed=$((claimed + 1)); __rs_skip source-ownership; continue;;
-      3) held=$((held + 1)); __rs_skip marker; continue;;
+      3) __rs_held; continue;;
       4) continue;;
       *) printf 'RCH_GC_ADMISSION_UNKNOWN %s\n' "$d" >&2; exit 1;;
     esac;
   fi;
   __rs_why="";
   __rs_old "$d" || __rs_why=active;
-  if [ -z "$__rs_why" ]; then __rs_unmounted "$d" || __rs_why=mounted; fi;
   if [ -z "$__rs_why" ]; then __rs_snapshot; __gc_gates_ok "$d" || __rs_why=gate; fi;
   if [ -z "$__rs_why" ]; then __rs_unmapped "$d" || __rs_why=mapped; fi;
   if [ -n "$__rs_why" ]; then
@@ -3260,9 +3416,9 @@ if [ "$stopped" = no ] && [ "$seen" -gt 0 ]; then
     __rs_may_share || break;
     # Read both trees before the claim. The check under the registry lock is
     # quick then, and a tree that cannot be read costs no more than its pair.
-    if ! __rs_unmarked "$__rs_earlier"; then __rs_skip earlier-marker; continue; fi;
+    if ! __rs_unmarked "$__rs_earlier"; then __rs_skip "earlier-${{rch_hold_mount:+mounted:}}${{rch_hold_mount:-marker}}"; continue; fi;
     if ! __gc_source_records_free "$__rs_earlier" read-only; then __rs_skip earlier-ownership; continue; fi;
-    if ! __rs_unmarked "$d"; then __rs_skip marker; continue; fi;
+    if ! __rs_unmarked "$d"; then __rs_skip "${{rch_hold_mount:+mounted:}}${{rch_hold_mount:-marker}}"; continue; fi;
     if __gc_source_begin "$d"; then __gc_source_yield; else
       case "$?" in
         1) __rs_skip source-ownership; continue;;
@@ -3542,6 +3698,11 @@ pub struct ScratchFolder {
     pub idle_kb: u64,
     pub removed: u64,
     pub removed_kb: u64,
+    /// What is mounted in old entries, which stay because of it: one mount
+    /// point for each, written as in the kernel's list (`\040` for a blank).
+    /// The folder itself, when it is a mount and nothing in it was looked at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounted: Vec<String>,
 }
 
 /// Last line of a complete `scratch-gc` report. Without it the list was cut
@@ -7405,6 +7566,329 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                 .starts_with(".record-write.")
         );
         assert_eq!(std::fs::read(retained[0].path()).unwrap(), b"/source\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mount_guard_finds_what_is_mounted_in_a_folder_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for folder in ["plain/in/deep", "plai", "with space", "with\\back"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("plain", root.join("link")).unwrap();
+        let list = root.join("mountinfo");
+        let point = |name: &str| format!("{}/{name}", root.display());
+        // Each lies on the one before it. The one at `with\back` is not shared,
+        // although its device has a name which looks like that.
+        let lines: String = [
+            ("/".to_string(), "shared:1"),
+            (point("plain/in"), "shared:2 master:7"),
+            (point("plain/in/deep"), "shared:3"),
+            (point("plainer"), "shared:4"),
+            (point("with\\040space/m"), "shared:5"),
+            (point("with\\134back"), "master:6"),
+            (point("with\\134back/m"), "shared:7"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (mounted, sharing))| {
+            let on = id.wrapping_sub(1);
+            format!("{id} {on} 8:1 / {mounted} rw {sharing} - ext4 shared:9 rw\n")
+        })
+        .collect();
+        let ask_on = |system: &str, folder: &str| {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "uname() {{ echo {system}; }}\n{}\nrch_mounted_in \"$1\"\n\
+                     printf '%s %s %s' \"$?\" \"$rch_mount\" \"$rch_mount_around\"",
+                    MOUNT_GUARD_SHELL.replace("/proc/self/mountinfo", list.to_str().unwrap())
+                ))
+                .args(["sh", folder])
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let ask = |folder: &str| ask_on("Linux", folder);
+        // Only macOS is known to have no list.
+        for (system, answer) in [("Darwin", "1  "), ("Linux", "2  "), ("", "2  ")] {
+            assert_eq!(ask_on(system, &point("plain")), answer, "{system}");
+        }
+        std::fs::write(&list, "").unwrap();
+        assert_eq!(ask(&point("plain")), "2  ", "an empty list");
+        std::fs::write(&list, lines).unwrap();
+        // The last one lies on the third one, a shared mount in the folder.
+        for (folder, last, around) in [
+            ("plain", "plain/in/deep", "plain/in"),
+            ("plain///", "plain/in/deep", "plain/in"),
+            ("plain/in/deep", "plain/in/deep", ""),
+            ("alias/plain", "plain/in/deep", "plain/in"),
+            ("with space", "with\\040space/m", ""),
+            ("with\\back", "with\\134back/m", ""),
+        ] {
+            let around = if around.is_empty() {
+                String::new()
+            } else {
+                point(around)
+            };
+            let expected = format!("0 {} {around}", point(last));
+            assert_eq!(ask(&point(folder)), expected, "{folder}");
+        }
+        // Removing a link leaves alone what it points to.
+        for folder in ["plai", "link"] {
+            assert_eq!(ask(&point(folder)), "1  ", "{folder}");
+        }
+        for folder in ["/", "//", "", &point("gone/child"), &point("plain/..")] {
+            assert_eq!(ask(folder), "2  ", "{folder}");
+        }
+        // Another mount hides the newest one, or hides an old one of the host.
+        // In the last case it lies on two with the same path, of which only one
+        // can be named, so the outermost one has to stand for them.
+        for (mounts, around) in [
+            (
+                &[(2, 1, "plain/in"), (3, 1, "plain/in/deep")][..],
+                "plain/in/deep",
+            ),
+            (
+                &[(2, 1, "plain/in"), (3, 1, "plain"), (4, 3, "plain/in/deep")][..],
+                "plain",
+            ),
+            (
+                &[
+                    (2, 1, "plain"),
+                    (3, 2, "plain/in"),
+                    (4, 3, "plain/in"),
+                    (5, 4, "plain/in/deep"),
+                ][..],
+                "plain",
+            ),
+        ] {
+            let mut lines = "1 0 8:1 / / rw shared:1 - ext4 d rw\n".to_string();
+            for (id, on, name) in mounts {
+                let mounted = point(name);
+                lines += &format!("{id} {on} 8:1 / {mounted} rw shared:{id} - ext4 d rw\n");
+            }
+            std::fs::write(&list, lines).unwrap();
+            let expected = format!("0 {} {}", point("plain/in/deep"), point(around));
+            assert_eq!(ask(&point("plain")), expected);
+        }
+    }
+
+    /// A test can leave something mounted in its output folder. No pass may
+    /// empty what is mounted there (bd-igg12).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gc_never_empties_what_is_mounted_in_a_candidate() {
+        use crate::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::gc_never_empties_what_is_mounted_in_a_candidate"
+        )) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (base, scratch) = (root.join("projects"), root.join("scratch"));
+        let registry = root.join("claims");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let outside = root.join("outside");
+        source_gc_fixture_dir(&outside);
+        let run = |command: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", command])
+                .env("TMPDIR", &scratch)
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            (parse_worker_reap_metrics(&stdout).unwrap().0, stdout)
+        };
+        let sweep = |pooled_minutes, cap_kb| {
+            worker_sweep_command_with_registry(
+                base.to_str().unwrap(),
+                60,
+                pooled_minutes,
+                cap_kb,
+                registry.to_str().unwrap(),
+            )
+        };
+        for (pass, folder) in [
+            ("ttl", ".rch-target-w-job-1"),
+            ("pooled-ttl", ".rch-target-w-pool-1"),
+            ("cap", ".rch-target-w-pool-1"),
+            ("collect", ".rch-target-w-pool-1"),
+        ] {
+            let mounted = base.join("mounted").join(folder);
+            let free = base.join("free").join(folder);
+            let point = mounted.join("mnt point");
+            std::fs::create_dir_all(&point).unwrap();
+            for path in [&mounted, &free] {
+                source_gc_fixture_dir(path);
+            }
+            let command = match pass {
+                "ttl" => sweep(None, None),
+                "pooled-ttl" => sweep(Some(60), None),
+                "cap" => sweep(None, Some(1)),
+                _ => {
+                    let targets = [&mounted, &free].map(|path| GcCollectTarget {
+                        path: path.to_string_lossy().into_owned(),
+                        idle_minutes: 60,
+                        trigger: "manual",
+                    });
+                    collect_paths_command_with_registry(&targets, registry.to_str().unwrap())
+                        .unwrap()
+                }
+            };
+
+            let mount = TestMount::bind(&outside, &point);
+            let (removed, stdout) = run(&command);
+            assert!(outside.join("artifact.o").is_file(), "{pass}: {stdout}");
+            assert!(mounted.join("artifact.o").is_file(), "{pass}: {stdout}");
+            assert!(!free.exists(), "{pass}: {stdout}");
+            assert_eq!(removed, 1, "{pass}: {stdout}");
+            let skips = parse_gc_skips(&stdout);
+            let skip = skips
+                .iter()
+                .find(|skip| std::path::Path::new(&skip.path) == mounted)
+                .unwrap_or_else(|| panic!("{pass}: {stdout}"));
+            assert_eq!(
+                skip.reason,
+                format!("mounted:{}/mnt\\040point", mounted.display()),
+                "{pass}"
+            );
+
+            // Only the mount held it.
+            drop(mount);
+            let (removed, stdout) = run(&command);
+            assert_eq!(removed, 1, "{pass}: {stdout}");
+            assert!(!mounted.exists(), "{pass}: {stdout}");
+        }
+        assert!(outside.join("artifact.o").is_file());
+
+        // The size limit removes no idle folder to make up for what is mounted
+        // in one that stays.
+        let [mounted, free] =
+            ["mounted", "free"].map(|name| base.join(name).join(".rch-target-w-pool-1"));
+        std::fs::create_dir_all(mounted.join("mnt")).unwrap();
+        for path in [&mounted, &free] {
+            source_gc_fixture_dir(path);
+        }
+        std::fs::write(outside.join("large"), vec![b'x'; 4 << 20]).unwrap();
+        let mount = TestMount::bind(&outside, &mounted.join("mnt"));
+        let (removed, stdout) = run(&sweep(None, Some(1024)));
+        assert!(!stdout.contains("RCH_REAP_CAP "), "{stdout}");
+        assert!(removed == 0 && free.exists(), "{stdout}");
+        drop(mount);
+    }
+
+    /// When a test leaves the whole disk mounted in its folder, a walk finds the
+    /// caches of all projects there, under paths which no claim and no process
+    /// names. A FUSE mount whose process is gone must not end the walk either
+    /// (bd-igg12).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leftover_mount_adds_no_candidates_and_hides_no_others() {
+        use crate::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::a_leftover_mount_adds_no_candidates_and_hides_no_others"
+        )) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // The worker's program walks the first one, `find` the other.
+        let (base, temp) = (root.join("projects"), root.join("temp"));
+        let registry = root.join("claims");
+        let cache = |project: &std::path::Path| project.join(".rch-target-w-pool-1");
+        let others = ["one", "two"].map(|name| cache(&root.join("disk").join(name)));
+        let free = [base.join("free"), temp.join("free")].map(|project| cache(&project));
+        let broken = cache(&base.join("broken"));
+        std::fs::create_dir_all(broken.join("mnt")).unwrap();
+        for folder in others.iter().chain(&free).chain([&broken]) {
+            source_gc_fixture_dir(folder);
+        }
+        // A disk of the worker's own, and a scan root like the base.
+        let volume = base.join("volume");
+        let left = [
+            base.join("project/.rch-tmp/a b/disk"),
+            temp.join("test/disk"),
+        ];
+        let dead = [
+            base.join("project/mnt"),
+            temp.join("mnt"),
+            broken.join("mnt"),
+        ];
+        for folder in left.iter().chain(&dead).chain([&volume]) {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let disk = root.join("disk");
+        let mut mounts = vec![TestMount::bind(&disk.join("one"), &volume)];
+        mounts.extend(left.iter().map(|point| TestMount::bind(&disk, point)));
+        mounts.extend(dead.iter().map(|point| TestMount::dead_fuse(point)));
+
+        let run = |command: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", command])
+                .env("TMPDIR", &temp)
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let text = |path: &std::path::Path| path.to_str().unwrap().to_string();
+        let left_out = |stdout: &str| {
+            let mut points: Vec<_> = parse_gc_skips(stdout)
+                .into_iter()
+                .map(|skip| (skip.trigger, skip.reason))
+                .collect();
+            points.sort();
+            points
+        };
+        // One line for each mount, however many caches lie behind it.
+        let mut skips = [
+            ("behind", &left[0]),
+            ("behind", &left[1]),
+            ("mounted", &dead[2]),
+        ]
+        .map(|(why, point)| {
+            let point = text(point).replace(' ', "\\040");
+            ("discovery".to_string(), format!("{why}:{point}"))
+        });
+        skips.sort();
+
+        let stdout =
+            run(&enumerate_targets_command_for_roots(&[text(&base), text(&volume)]).unwrap());
+        let mut found: Vec<_> = parse_target_entries(&stdout)
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        found.sort();
+        let mut expected = [&free[0], &free[1], &cache(&volume)].map(|path| text(path));
+        expected.sort();
+        assert_eq!(found, expected, "{stdout}");
+        assert_eq!(left_out(&stdout), skips, "{stdout}");
+
+        let stdout = run(&worker_sweep_command_with_registry(
+            &text(&base),
+            60,
+            Some(60),
+            Some(1),
+            registry.to_str().unwrap(),
+        ));
+        assert!(!free[0].exists() && !free[1].exists(), "{stdout}");
+        for kept in others.iter().chain([&broken]) {
+            assert!(kept.join("artifact.o").is_file(), "{stdout}");
+        }
+        // Without its own entry the volume counts as something left over.
+        assert_eq!(left_out(&stdout).len(), 4, "{stdout}");
+        drop(mounts);
     }
 
     #[cfg(target_os = "linux")]

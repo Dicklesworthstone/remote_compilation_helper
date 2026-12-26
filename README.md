@@ -978,6 +978,33 @@ stays if anything in it changed within 24 hours, if a process uses it, or if it
 holds a `.git` or a keep marker. A `.sbh-protect` on the project or above it
 keeps the whole folder.
 
+A test can leave something mounted in its build's folder. On a Linux worker no
+cleanup goes into such a mount: it keeps the folder and names the mount, until
+the worker reboots or someone unmounts it. `rch gc` lists such a target as `left
+out`, with the mount point after `mounted:`. For targets behind a mount it prints
+one line per mount, with `behind:`. That one can also be a disk of the worker's
+own, which should stay and belongs in `gc_extra_roots`.
+
+**macOS has no such protection.** RCH cannot see mounts there, so deleting a
+build's folder can also empty a disk image or network share that a test left
+mounted in it.
+
+The folder of an isolated build is RCH's own. On Linux, when RCH deletes that one
+after the build, it unmounts what the build left there first. If it cannot, it
+deletes nothing, and the message names the mount and says what to do: end what
+still uses it, or reboot the worker. Then run `rch jobs recover JOB`. Where RCH
+does not log in as root, it can unmount only its own FUSE mounts. If a worker
+shows the same disk at two paths, a mount can remain at the other path. Deleting
+then stops with `Device or resource busy`, and the worker needs a reboot too.
+
+Do not simply run `umount` on what a test left. Below a shared mount, which is
+the default with systemd, the kernel repeats an unmount on the worker's own
+mounts. After a test's `mount --rbind /dev`, that takes away the worker's
+`/dev/mqueue`. Run `mount --make-rprivate` on the outermost mount in the folder
+first, then `umount -R` on the same path. Repeat both for any other mount in the
+folder. If the worker's `/proc/self/mountinfo` lists one of these paths twice,
+reboot the worker instead.
+
 On an updated Unix worker, `rch-wkr cleanup [--max-age-hours 168] PATH...`
 collects the named absolute target or Cargo cache directories immediately
 after checking age, active use, retention and ownership. Each per-job target

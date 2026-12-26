@@ -3152,6 +3152,7 @@ case "$request" in
         echo 'RCH_GC_ROOT resolved /data/projects'
         echo 'RCH_GC_GATES handles=0 handles_source=none procs=1'
         echo 'RCH_TARGET_ENTRY 1 2048 unknown free /data/projects/test/.rch-target-w-pool-2'
+        echo 'RCH_GC_SKIP discovery behind:/data/projects/t/mnt /data/projects/t/mnt/p/.rch-target-w-pool-3'
         echo 'RCH_GC_CENSUS_BLOCKER {"pid":13,"comm":"(sd-pam)","error":"PermissionDenied"}' >&2
         echo 'RCH_GC_CENSUS_BLOCKER {"pid":0,"comm":"bad","error":"error"}' >&2
         echo 'RCH_GC_CENSUS_BLOCKER {"pid":' >&2 ;;
@@ -3194,7 +3195,16 @@ echo 'RCH_GC_CENSUS_BLOCKER {"pid":7,"comm":"sshd-session","error":"PermissionDe
             {"pid":13,"comm":"(sd-pam)","error":"PermissionDenied"}
         ])
     );
+    let path = "/data/projects/t/mnt/p/.rch-target-w-pool-3";
+    let behind = "behind:/data/projects/t/mnt";
+    assert_eq!(worker["dirs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        worker["skipped"],
+        serde_json::json!([{"path": path, "trigger": "discovery", "reason": behind}])
+    );
     let text = run("--verbose");
+    let left_out = format!("left out [discovery] {path} — {behind}\n");
+    assert!(text.contains(&left_out), "{text}");
     assert!(text.contains("pid=7 comm=\"sshd-session\""), "{text}");
     assert!(text.contains("pid=13 comm=\"(sd-pam)\""), "{text}");
     assert!(text.contains("gc-proc-references-v1"), "{text}");

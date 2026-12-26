@@ -889,6 +889,63 @@ mod retirement {
         fleet.assert_no_grant_left();
     }
 
+    /// bd-igg12: `rm -rf` would empty what a test left mounted in its copy.
+    #[test]
+    fn a_copy_with_something_mounted_in_it_stays_until_that_is_unmounted() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::a_copy_with_something_mounted_in_it_stays_until_that_is_unmounted"
+        )) {
+            return;
+        }
+        let mut fleet = Fleet::new();
+        let [before, mounted, after] =
+            std::array::from_fn(|_| fleet.retain(&format!("project/paired-{KEY}")));
+        let outside = fleet.root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("input"), b"not RCH's").unwrap();
+        let mount = TestMount::bind(&outside, &mounted.join("src"));
+        let reason = format!("mounted:{}/src", mounted.display());
+        let skips = |stdout: &str| -> Vec<_> {
+            parse_gc_skips(stdout)
+                .into_iter()
+                .map(|skip| (skip.reason, PathBuf::from(skip.path)))
+                .collect()
+        };
+
+        // Too young to go, and it shares no files with its neighbours.
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!((sweep.young, sweep.shared), (3, 0), "{stdout}");
+        assert_eq!(
+            skips(&stdout),
+            [
+                (reason.clone(), mounted.clone()),
+                (format!("earlier-{reason}"), after.clone()),
+            ],
+            "{stdout}"
+        );
+
+        age();
+        let (sweep, stdout) = fleet.sweep(0, None);
+        assert!(outside.join("input").is_file(), "{stdout}");
+        assert!(mounted.is_dir(), "{stdout}");
+        assert!(!before.exists() && !after.exists(), "{stdout}");
+        assert_eq!(
+            (sweep.seen, sweep.removed, sweep.busy, sweep.held),
+            (3, 2, 1, 0),
+            "{stdout}"
+        );
+        assert_eq!(skips(&stdout), [(reason, mounted.clone())], "{stdout}");
+
+        drop(mount);
+        let (sweep, stdout) = fleet.sweep(0, None);
+        assert_eq!(sweep.removed, 1, "{stdout}");
+        assert!(!mounted.exists() && outside.join("input").is_file());
+        fleet.assert_no_grant_left();
+    }
+
     #[test]
     fn a_recent_rename_keeps_a_copy_whose_files_are_old() {
         let mut fleet = Fleet::new();

@@ -598,24 +598,19 @@ fn force_resync_requires_inherited_lock_and_exact_active_claim() {
 /// unmounted, then removes all of it.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs root to mount a tmpfs"]
 fn force_resync_keeps_a_tree_with_a_mounted_filesystem() {
-    struct Mounted(PathBuf);
-    impl Drop for Mounted {
-        fn drop(&mut self) {
-            let _ = Command::new("umount").arg(&self.0).status();
-        }
+    use rch_common::testing::{TestMount, in_private_mounts};
+
+    if !in_private_mounts(concat!(
+        module_path!(),
+        "::force_resync_keeps_a_tree_with_a_mounted_filesystem"
+    )) {
+        return;
     }
     let fixture = Fixture::new();
     let point = fixture.tree.join("mnt");
     fs::create_dir(&point).unwrap();
-    let mounted = Command::new("mount")
-        .args(["-t", "tmpfs", "-o", "size=1m", "rch-resync-test"])
-        .arg(&point)
-        .status()
-        .unwrap();
-    assert!(mounted.success());
-    let guard = Mounted(point.clone());
+    let guard = TestMount::tmpfs(&point);
     fs::write(point.join("held"), b"inside the mount").unwrap();
     let witness = force_resync_witness(&fixture);
 
@@ -853,6 +848,131 @@ fn idle_entry(scratch: &Path, name: &str, file: &str) {
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
     }
+}
+
+/// bd-igg12: what a test left mounted in its folder does not belong to the
+/// folder, although a bind mount can have the same device number.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_cleaners_never_enter_what_is_mounted_in_a_folder() {
+    use rch_common::stale_target_reap::{ScratchFolder, parse_scratch_report};
+    use rch_common::testing::{TestMount, in_private_mounts};
+
+    if !in_private_mounts(concat!(
+        module_path!(),
+        "::native_cleaners_never_enter_what_is_mounted_in_a_folder"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new();
+    idle_entry(&fixture.root, "outside", "artifact");
+    let outside = fixture.root.join("outside");
+    let foreign = outside.join("artifact");
+
+    let base = fixture.root.join("projects");
+    let scratch = base.join("project/.rch-tmp");
+    for entry in ["above", "be low", "file", "free"] {
+        idle_entry(&scratch, entry, "deep/artifact");
+    }
+    let mounts = [
+        TestMount::bind(&outside, &scratch.join("above")),
+        TestMount::bind(&outside, &scratch.join("be low/deep")),
+        TestMount::bind(&foreign, &scratch.join("file/deep/artifact")),
+    ];
+    let scratch_gc = |arguments: &[&str]| -> Vec<ScratchFolder> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .arg("scratch-gc")
+            .args(arguments)
+            .arg("--")
+            .arg(&base)
+            .env("RABS_STATE_DIR", fixture.root.join("state"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        parse_scratch_report(&String::from_utf8(output.stdout).unwrap()).unwrap()
+    };
+    for (arguments, removed) in [(&[][..], 0), (&["--apply"][..], 1)] {
+        let found = scratch_gc(arguments).remove(0);
+        assert_eq!((found.status.as_str(), found.entries), ("ok", 4));
+        assert_eq!((found.idle, found.removed), (1, removed), "{found:?}");
+        assert_eq!(
+            found.mounted,
+            ["above", "be\\040low/deep", "file/deep/artifact"]
+                .map(|point| format!("{}/{point}", scratch.display()))
+        );
+        assert!(foreign.is_file() && scratch.join("be low/deep").is_dir());
+        assert!(scratch.join("file/deep/artifact").is_file());
+        assert_eq!(scratch.join("free").exists(), removed == 0);
+    }
+    drop(mounts);
+    let found = scratch_gc(&["--apply"]).remove(0);
+    assert_eq!((found.removed, found.mounted.len()), (3, 0), "{found:?}");
+    assert!(foreign.is_file());
+
+    // Another project's temp folder that a test left mounted in a mirror, or in
+    // place of its own, is not the mirror's. A project on a disk of its own is
+    // cleaned as every other.
+    let [other, volume] = ["other", "volume"].map(|name| fixture.root.join(name));
+    for project in [&other, &volume] {
+        idle_entry(&project.join(".rch-tmp"), "free", "artifact");
+    }
+    let [nested, replaced, own_disk] =
+        ["project/nested", "replaced/.rch-tmp", "volume"].map(|name| base.join(name));
+    for point in [&nested, &replaced, &own_disk] {
+        fs::create_dir_all(point).unwrap();
+    }
+    let mounts = [
+        TestMount::bind(&other, &nested),
+        TestMount::bind(&other.join(".rch-tmp"), &replaced),
+        TestMount::bind(&volume, &own_disk),
+    ];
+    let found = scratch_gc(&["--apply"]);
+    let folders: Vec<_> = found
+        .iter()
+        .map(|folder| (folder.path.as_str(), folder.removed, folder.mounted.len()))
+        .collect();
+    let [project, replaced, volume_scratch] =
+        [scratch.clone(), replaced, own_disk.join(".rch-tmp")]
+            .map(|path| path.to_str().unwrap().to_string());
+    assert_eq!(
+        folders,
+        [
+            (project.as_str(), 0, 0),
+            (replaced.as_str(), 0, 1),
+            (volume_scratch.as_str(), 1, 0)
+        ]
+    );
+    assert_eq!(found[1].mounted, [replaced]);
+    assert!(other.join(".rch-tmp/free/artifact").is_file());
+    drop(mounts);
+
+    // The script around this command stops at a mount before. The command
+    // itself must not enter one either.
+    fs::create_dir(fixture.tree.join("mnt")).unwrap();
+    let witness = force_resync_witness(&fixture);
+    let mount = TestMount::bind(&outside, &fixture.tree.join("mnt"));
+    let resync = || {
+        force_resync_command(&fixture, "apply", Some(&witness))
+            .output()
+            .unwrap()
+    };
+    let refused = resync();
+    assert_eq!(refused.status.code(), Some(73), "{refused:?}");
+    assert!(foreign.is_file());
+    drop(mount);
+    assert_eq!(resync().stdout, b"removed\n");
+    assert!(!fixture.tree.exists() && foreign.is_file());
+
+    let (temporary, base, candidate, registry) = invalidation_fixture();
+    fs::create_dir(candidate.join("mnt")).unwrap();
+    let mount = TestMount::bind(&outside, &candidate.join("mnt"));
+    let refused = run_invalidation_fixture(&base, &candidate, &registry);
+    assert_eq!(refused.status.code(), Some(73), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("/project/mnt (mounted)"), "{stderr}");
+    assert!(foreign.is_file() && candidate.join("output").is_file());
+    drop(mount);
+    drop(temporary);
 }
 
 /// The daemon's periodic sweep (bd-8p44a): the same rules as an upload, for

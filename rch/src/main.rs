@@ -6405,6 +6405,17 @@ fn gc_scratch_text(report: &serde_json::Value, apply: bool) -> String {
             largest.len() - SHOWN
         );
     }
+    let mounted = folders
+        .iter()
+        .filter_map(|folder| folder["mounted"].as_array())
+        .flatten();
+    for point in mounted.take(SHOWN) {
+        let _ = writeln!(
+            text,
+            "      kept, something is mounted at {}",
+            point.as_str().unwrap_or("?"),
+        );
+    }
     text
 }
 
@@ -7047,7 +7058,16 @@ async fn handle_gc(
         let mut freed_kb_total: u64 = 0;
         let mut removed_paths: Vec<serde_json::Value> = Vec::new();
         let mut rm_errors: Vec<serde_json::Value> = Vec::new();
-        let mut skipped: Vec<serde_json::Value> = Vec::new();
+        let skip_report = |skip: reap::GcSkip| {
+            serde_json::json!({
+                "path": skip.path, "trigger": skip.trigger, "reason": skip.reason,
+            })
+        };
+        // Folders the inventory leaves out because of a mount (bd-igg12).
+        let mut skipped: Vec<serde_json::Value> = reap::parse_gc_skips(&stdout)
+            .into_iter()
+            .map(skip_report)
+            .collect();
         let mut apply_error = (apply && windows).then(|| {
             "Windows collection is unavailable without native process/handle and durable ownership checks; inventory was read only".to_string()
         });
@@ -7105,11 +7125,9 @@ async fn handle_gc(
                                 })
                             },
                         ));
-                        skipped.extend(reap::parse_gc_skips(&result.stdout).into_iter().map(|e| {
-                            serde_json::json!({
-                                "path": e.path, "trigger": e.trigger, "reason": e.reason,
-                            })
-                        }));
+                        skipped.extend(
+                            reap::parse_gc_skips(&result.stdout).into_iter().map(skip_report),
+                        );
                         if apply_error.is_some() { break; }
                     }
                     Ok(result) => {
@@ -7539,21 +7557,26 @@ async fn handle_gc(
                     );
                 }
             }
+            for skip in report["skipped"].as_array().into_iter().flatten() {
+                let trigger = skip["trigger"].as_str().unwrap_or("?");
+                println!(
+                    "    {} {} [{trigger}] {} — {}",
+                    style.muted("!"),
+                    if trigger == "discovery" {
+                        "left out"
+                    } else {
+                        "declined at removal time"
+                    },
+                    skip["path"].as_str().unwrap_or("?"),
+                    skip["reason"].as_str().unwrap_or("?"),
+                );
+            }
             if apply {
                 println!(
                     "    → removed {} dir(s), freed {} MB",
                     report["removed"].as_u64().unwrap_or(0),
                     report["freed_kb"].as_u64().unwrap_or(0) / 1024,
                 );
-                for skip in report["skipped"].as_array().into_iter().flatten() {
-                    println!(
-                        "    {} declined at removal time [{}] {} — {}",
-                        style.muted("!"),
-                        skip["trigger"].as_str().unwrap_or("?"),
-                        skip["path"].as_str().unwrap_or("?"),
-                        skip["reason"].as_str().unwrap_or("?"),
-                    );
-                }
                 for e in report["rm_errors"].as_array().into_iter().flatten() {
                     println!(
                         "    {} rm FAILED [{}] {} — {}",
@@ -10830,7 +10853,16 @@ mod tests {
         );
         assert!(preview.find("/p/large").unwrap() < preview.find("/p/small").unwrap());
         assert!(!preview.contains("/p/marked"), "{preview}");
+        assert!(!preview.contains("mounted"), "{preview}");
         assert!(gc_scratch_text(&report, true).contains("removed 0 MB in 0 folder(s)"));
+        let mut mounted = report;
+        let points = ["/p/small/.rch-tmp/a/mnt", "/p/small/.rch-tmp/b"];
+        mounted["folders"][0]["mounted"] = serde_json::json!(points);
+        let text = gc_scratch_text(&mounted, true);
+        for point in points {
+            let line = format!("kept, something is mounted at {point}\n");
+            assert!(text.contains(&line), "{text}");
+        }
 
         let failed = serde_json::json!({
             "status": "error", "error": "cut off", "outcome_unknown": true,
