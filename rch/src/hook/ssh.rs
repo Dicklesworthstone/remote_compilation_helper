@@ -2517,6 +2517,7 @@ async fn spawn_source_authority_lock_once(
     }
     let child = cmd
         .spawn()
+        .map_err(|error| ssh_spawn_error(&worker.id, error))
         .with_context(|| format!("failed to start source-authority lock on {}", worker.id))?;
     finish_source_authority_lock_acquisition_until(
         child,
@@ -2868,6 +2869,31 @@ pub(super) async fn run_offload_preflight_script(
     .await
 }
 
+/// Only a local spawn failure identifies the dispatcher's executable. A
+/// remote exit or a missing file during transfer cannot establish that.
+pub(crate) fn ssh_spawn_error(worker: &WorkerId, error: std::io::Error) -> anyhow::Error {
+    let (reason, message) = match error.kind() {
+        std::io::ErrorKind::NotFound => ("not_found", "Could not find the local SSH client"),
+        std::io::ErrorKind::PermissionDenied => (
+            "permission_denied",
+            "Permission denied starting the local SSH client",
+        ),
+        _ => return error.into(),
+    };
+    let diagnostic = rch_common::ApiError {
+        message: message.into(),
+        remediation: vec![
+            "Check that `command -v ssh` and `ssh -V` work in the dispatcher's PATH".into(),
+            "For an existing job, inspect `rch jobs show <wrapper-id>` before taking action".into(),
+        ],
+        ..rch_common::ApiError::from_code(rch_common::ErrorCode::SshConnectionFailed)
+            .with_context("worker_id", worker.as_str())
+            .with_context("program", "ssh")
+            .with_context("reason", reason)
+    };
+    anyhow::Error::new(error).context(diagnostic)
+}
+
 /// `remote_arg` must be a fixed reader or the output of `build_remote_shell_command`.
 async fn run_offload_ssh_transport(
     worker: &WorkerConfig,
@@ -2931,6 +2957,7 @@ async fn run_offload_ssh_transport(
     );
     let child = cmd
         .spawn()
+        .map_err(|error| ssh_spawn_error(&worker.id, error))
         .with_context(|| format!("Failed to spawn ssh to {}", destination))?;
 
     collect_offload_ssh_child(child, stdin_payload, timeout_duration, deadline).await
@@ -3514,6 +3541,24 @@ pub(super) async fn ensure_worker_projects_topology(
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[test]
+    fn ssh_spawn_errors_preserve_the_os_cause_and_distinguish_resource_failures() {
+        use std::io::ErrorKind;
+        let worker = WorkerId::new("builder");
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::WouldBlock,
+        ] {
+            let error = ssh_spawn_error(&worker, kind.into()).context("outer operation");
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            assert_eq!(
+                error.is::<rch_common::ApiError>(),
+                kind != ErrorKind::WouldBlock
+            );
+        }
+    }
 
     /// bd-bwf18: how often a step opens its connection, by what stopped it.
     #[tokio::test(start_paused = true)]

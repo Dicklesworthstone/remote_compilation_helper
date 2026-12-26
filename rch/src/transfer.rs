@@ -10613,6 +10613,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         let start = std::time::Instant::now();
         let mut child = OwnedProcessGroup::spawn(&mut cmd)
+            .map_err(|error| crate::hook::ssh::ssh_spawn_error(&worker.id, error))
             .with_context(|| format!("Failed to spawn ssh to {}", destination))?;
 
         // Take every pipe before uploading the script. SSH and the remote shell

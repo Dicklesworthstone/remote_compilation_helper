@@ -1366,7 +1366,60 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                 assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
             }
         }
+        if delivered && payload == 102 {
+            // Repeat the same acknowledged failure with a retired source grant.
+            // Recovery must check for cancellation on the worker, even though
+            // the recorded program exit remains readable without SSH.
+            fixture.lease.recovery.as_mut().unwrap()["source_roots"] =
+                json!(["/private/fixture-source"]);
+            write_lease(&fixture.lease_path, &fixture.lease);
+            assert_offline_recovery_diagnostic(&fixture);
+        }
         assert!(daemon().is_empty());
+    }
+}
+
+fn assert_offline_recovery_diagnostic(fixture: &Fixture) {
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let bin = fixture.root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for reason in ["not_found", "permission_denied"] {
+        if reason == "permission_denied" {
+            fs::write(bin.join("ssh"), b"not executable").unwrap();
+        }
+        for format in ["--json", "--format=toon"] {
+            for action in ["show", "attach", "recover"] {
+                let output = fixture
+                    .jobs_command_with_format(format)
+                    .env("PATH", &bin)
+                    .args([action, &fixture.lease.identity.local_wrapper_id])
+                    .output()
+                    .unwrap();
+                let raw = std::str::from_utf8(&output.stdout).unwrap();
+                let mut report: Value = if format == "--json" {
+                    serde_json::from_str(raw).unwrap()
+                } else {
+                    serde_json::from_str(&toon_rust::toon_to_json(raw).unwrap()).unwrap()
+                };
+                rch_common::testing::normalize_toon_integral_floats(&mut report);
+                if action == "recover" {
+                    assert_eq!(output.status.code(), Some(1), "{report}");
+                    let error = &report["error"];
+                    assert_eq!(error["code"], "RCH-E100", "{report}");
+                    assert_eq!(error["context"]["program"], "ssh");
+                    assert_eq!(error["context"]["reason"], reason);
+                    assert_eq!(error["context"]["worker_id"], "worker-a");
+                    let advice = error["remediation"].to_string();
+                    assert!(advice.contains("command -v ssh") && advice.contains("jobs show"));
+                    assert!(!raw.contains("fixture-source") && !raw.contains("worker-key"));
+                } else {
+                    assert!(output.status.success(), "{report}");
+                    assert_eq!(report["data"]["exit_code"], 102);
+                    assert_eq!(report["data"]["terminal_acknowledged"], true);
+                }
+                assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+            }
+        }
     }
 }
 

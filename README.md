@@ -2900,6 +2900,14 @@ Keep a missing `command_started` value distinct from `false`. A resource
 refusal can explicitly say that nothing started, while a program that ran
 and exited 120 can return a complete report and its own output files.
 
+For an acknowledged job, use `jobs show` or `jobs attach` to read the
+recorded exit offline. After a nonzero exit, `jobs recover` can still
+contact the worker to reconcile cancellation records for the source tree.
+If it returns `RCH-E100` with `error.context.program` set to `ssh`, check
+`command -v ssh` and `ssh -V` on the dispatcher. Once the client works,
+use the same wrapper ID for recovery. The SSH error gives no reason to
+submit the build again.
+
 `jobs forget` still accepts a numeric build ID when it identifies a single
 lease. If several wrappers share that ID, use the wrapper ID to select the
 owning daemon. With no matching lease, the numeric ID addresses the configured
