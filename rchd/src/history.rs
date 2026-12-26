@@ -7,9 +7,10 @@ use crate::disk_pressure::{
     DiskHeadroomRejection,
 };
 use crate::headroom::{
-    FootprintBook, cold_job_footprint_gib, family_footprint_key, footprint_key, footprint_project,
-    legacy_footprint_key, legacy_scoped_family_footprint_keys, package_family_footprint_key,
-    unclassified_footprint_command, unscoped_family_footprint_key, warm_footprint_key,
+    FootprintBook, MemoryOf, cold_job_footprint_gib, family_footprint_key, footprint_key,
+    footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
+    package_family_footprint_key, unclassified_footprint_command, unscoped_family_footprint_key,
+    warm_footprint_key,
 };
 use crate::workers::{RefusedDiskPlacement, WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -2128,22 +2129,26 @@ impl BuildHistory {
         }
     }
 
-    /// Learn what a build's largest process held. Unlike the disk figures it
-    /// holds whatever became of the build: a compiler that was killed for
-    /// memory needs at least as much the next time (bd-4uo9p).
-    pub(crate) fn learn_largest_process(&self, state: &ActiveBuildState, bytes: u64) {
+    /// Learn what a build's largest process, or all of them, held. Unlike the
+    /// disk figures it holds whatever became of the build: one that was killed
+    /// for memory needs at least as much the next time (bd-4uo9p).
+    pub(crate) fn learn_memory(&self, state: &ActiveBuildState, of: MemoryOf, bytes: u64) {
         let now = Utc::now().timestamp();
         let mut book = self.footprints.write().unwrap_or_else(|e| e.into_inner());
-        if book.record_largest_process(&state.project_id, &state.command, bytes, now) {
+        if book.record_memory(of, &state.project_id, &state.command, bytes, now) {
             self.persist_footprints(&mut book, now);
         }
     }
 
-    /// What one process of this command is known to need, in GiB.
-    pub(crate) fn largest_process_gib(&self, project_id: &str, command: &str) -> Option<f64> {
+    /// The bytes that this command is known to need.
+    pub(crate) fn known_memory(
+        &self,
+        of: MemoryOf,
+        project_id: &str,
+        command: &str,
+    ) -> Option<u64> {
         let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
-        book.largest_process_bytes(project_id, command, Utc::now().timestamp())
-            .map(|bytes| bytes as f64 / rch_common::BuildDiskBudget::GIB as f64)
+        book.known_memory(of, project_id, command, Utc::now().timestamp())
     }
 
     fn persist_footprints(&self, book: &mut FootprintBook, now: i64) {

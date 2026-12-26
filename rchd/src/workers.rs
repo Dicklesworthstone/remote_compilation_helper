@@ -2205,6 +2205,13 @@ impl WorkerState {
         disk.as_ref()?.last_slots_elsewhere()
     }
 
+    /// See [`DiskCapacityObservation::ram_left_if_short`].
+    pub(crate) async fn ram_left_if_short(&self, bytes: u64) -> Option<u64> {
+        let config = self.config.read().await;
+        let disk = self.disk_capacity_observation.read().await;
+        disk.as_ref()?.ram_left_if_short(config.id.as_str(), bytes)
+    }
+
     /// Hold this worker at zero slots until its first disk capacity sample,
     /// or until `hold` elapses, whichever comes first.
     pub(crate) fn hold_until_capacity_measured(&self, hold: std::time::Duration) {

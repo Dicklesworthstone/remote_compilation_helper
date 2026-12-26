@@ -530,6 +530,10 @@ pub(crate) struct WorkerWait {
     /// instead of behind everything that came later (bd-qk7wt, bd-4irrn). Older
     /// daemons ignore the key.
     pub(crate) waited: Duration,
+    /// It does not wait now, but asks again and waits if this worker is busy.
+    /// Then rchd may call one busy that only lacks the RAM (bd-4uo9p). Older
+    /// daemons ignore the key.
+    pub(crate) asks_again: bool,
 }
 
 impl From<bool> for WorkerWait {
@@ -538,6 +542,7 @@ impl From<bool> for WorkerWait {
             wait,
             remote_only: false,
             waited: Duration::ZERO,
+            asks_again: false,
         }
     }
 }
@@ -869,6 +874,7 @@ async fn query_daemon_with_mode_excluding(
         wait: wait_for_worker,
         remote_only,
         waited,
+        asks_again,
     }: WorkerWait,
     preferred_workers: &[WorkerId],
     job_mode: bool,
@@ -1072,6 +1078,8 @@ async fn query_daemon_with_mode_excluding(
             if waited_secs > 0 {
                 query.push_str(&format!("&queue_waited_secs={waited_secs}"));
             }
+        } else if asks_again {
+            query.push_str("&asks_again=1");
         }
 
         // Bound writes independently from the longer, queue-aware response wait.
@@ -1267,6 +1275,8 @@ pub(crate) struct ReleaseFaults<'a> {
     /// The most memory that one process of the build held. The command needs at
     /// least that much, whatever became of this build.
     pub(crate) largest_process_bytes: Option<u64>,
+    /// The same for all its processes together.
+    pub(crate) build_memory_bytes: Option<u64>,
 }
 
 /// [`release_worker`] for a completed remote run, also telling the daemon
@@ -1365,6 +1375,9 @@ pub(crate) async fn release_worker_with_fault(
     }
     if let Some(bytes) = faults.largest_process_bytes {
         request.push_str(&format!("&largest_process_bytes={bytes}"));
+    }
+    if let Some(bytes) = faults.build_memory_bytes {
+        request.push_str(&format!("&build_memory_bytes={bytes}"));
     }
     if let Some(observation) = faults.disk_observation {
         anyhow::ensure!(
@@ -2852,6 +2865,7 @@ mod bounded_ipc_tests {
                     disk_growth_stopped: false,
                     disk_observation: None,
                     largest_process_bytes: worker_fault.then_some(8),
+                    build_memory_bytes: worker_fault.then_some(9),
                 },
             );
             let (result, request) = timeout(Duration::from_secs(2), async {
@@ -2879,7 +2893,7 @@ mod bounded_ipc_tests {
                 "{request}"
             );
             assert_eq!(
-                request.contains("&largest_process_bytes=8"),
+                request.contains("&largest_process_bytes=8&build_memory_bytes=9"),
                 worker_fault,
                 "{request}"
             );

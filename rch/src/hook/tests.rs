@@ -5318,6 +5318,7 @@ fn test_selected_worker_to_config() {
         speed_score: 75.5,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -6137,6 +6138,7 @@ fn retry_admission(build: u64) -> SelectionResponse {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         build_id: Some(build),
@@ -8026,6 +8028,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
                         speed_score: 90.0,
                         declared_os: None,
                         project_lane: 0,
+                        memory: None,
                         disk_budget: None,
                     }),
                     build_id: Some(42 + u64::try_from(index).unwrap()),
@@ -8367,6 +8370,7 @@ async fn test_daemon_query_protocol() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8462,6 +8466,7 @@ async fn test_daemon_query_sends_preferred_workers() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8555,6 +8560,7 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
                     speed_score: 90.0,
                     declared_os: None,
                     project_lane: 0,
+                    memory: None,
                     disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
@@ -8665,6 +8671,7 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
                     speed_score: 90.0,
                     declared_os: None,
                     project_lane: 0,
+                    memory: None,
                     disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
@@ -8788,6 +8795,7 @@ async fn test_daemon_query_wait_parameters() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8876,6 +8884,7 @@ async fn test_daemon_query_url_encoding() {
                 speed_score: 1.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -9008,6 +9017,7 @@ async fn test_process_hook_remote_success_mocked() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9093,6 +9103,7 @@ async fn test_force_local_allows_even_when_remote_available() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9166,6 +9177,7 @@ async fn test_force_remote_bypasses_confidence_threshold() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9358,6 +9370,7 @@ async fn test_process_hook_remote_nonzero_exit_uses_transparent_interception() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9414,6 +9427,7 @@ fn test_worker_config_from_selected_worker() {
         speed_score: 88.8,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -9947,6 +9961,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         };
@@ -10348,6 +10363,7 @@ async fn namespace_preflight_failure_retries_only_after_confirmed_release() {
                         speed_score: 90.0,
                         declared_os: None,
                         project_lane: 0,
+                        memory: None,
                         disk_budget: None,
                     }),
                     build_id: Some(42),
@@ -11303,6 +11319,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         });
@@ -11493,6 +11510,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
         disk_raised_growth_bytes: None,
         disk_observation: None,
         largest_process_bytes: None,
+        build_memory_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -11591,6 +11609,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         disk_raised_growth_bytes: None,
         disk_observation: None,
         largest_process_bytes: None,
+        build_memory_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -12050,6 +12069,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: Some(1002),
@@ -12104,6 +12124,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: Some(1003),
@@ -12351,6 +12372,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             requested_slots: 4,
             capacity_slots: 10,
             reserved_slots: 8,
+            memory: None,
             detail: "worker CPU capacity cannot cover active build reservations".into(),
             worker_id: "refused-a".into(),
         })
@@ -12930,6 +12952,16 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                         !wait.is_empty() && case.killed_with.is_none(),
                         "{name}: {request}"
                     );
+                    // bd-4uo9p: only if a wait follows may rchd call a worker
+                    // busy that lacks nothing but RAM. A killed build cannot
+                    // count on one.
+                    let asks_again = values("asks_again=") == "1";
+                    let (last_ask, last_answer) = case.exchanges.last().unwrap();
+                    if !wait.is_empty() || case.killed_with.is_some() || *last_answer == "busy" {
+                        assert!(!asks_again, "{name}: {request}");
+                    } else if last_ask.ends_with(" wait") {
+                        assert!(asks_again, "{name}: {request}");
+                    }
                     format!("{} cores={}{wait}", values("worker="), values("cores="))
                 };
                 assert_eq!(asked, *expected, "{name}: {request}");
@@ -12950,6 +12982,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: placed.then_some(1003),
@@ -13186,6 +13219,7 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             requested_slots: 4,
             capacity_slots: if reason == "capacity_busy" { 8 } else { 0 },
             reserved_slots: if reason == "capacity_busy" { 6 } else { 0 },
+            memory: None,
             detail: "worker admission refused before execution".into(),
             worker_id: worker.as_str().into(),
         };
@@ -13279,6 +13313,7 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         speed_score: 50.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 3 * gib,
             uncapped_growth_bytes: None,
@@ -13395,6 +13430,7 @@ async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
             speed_score: 50.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         build_id: placed.then_some(1003),
@@ -17231,6 +17267,7 @@ async fn native_budget_refusal_precedes_transfer_and_does_not_blame_the_worker()
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17352,6 +17389,7 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         speed_score: 1.0,
         declared_os: Some("windows".to_string()),
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17528,6 +17566,7 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -17646,6 +17685,7 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let transfer_config = TransferConfig {
@@ -17851,6 +17891,10 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: Some(rch_common::types::BuildMemoryNeed {
+            bytes: 21_000_000_000.try_into().unwrap(),
+            required: true,
+        }),
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17917,6 +17961,11 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         unquoted.contains("RUST_TEST_THREADS=4; export RUST_TEST_THREADS;"),
         "the admitted grant must reach the executed command: {execute_command}"
     );
+    // So must the RAM that the worker shall reserve (bd-4uo9p).
+    assert!(
+        unquoted.contains(r#""memory":{"bytes":21000000000,"required":true}"#),
+        "{execute_command}"
+    );
     // The selected toolchain used to stop at the managed cache's shell, and
     // the worker built with its own default (bd-wr7tc).
     let handover = unquoted.find("rch_tc=nightly-2026-08-31;");
@@ -17980,6 +18029,7 @@ async fn test_pooling_disabled_in_config_uses_unique_per_job_target_dir() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         };
         let reporter = HookReporter::new(OutputVisibility::None);
@@ -18090,6 +18140,7 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -18565,6 +18616,7 @@ async fn test_cargo_test_remote_build_failure() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18632,6 +18684,7 @@ async fn test_cargo_test_with_filter() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18699,6 +18752,7 @@ async fn test_cargo_test_with_test_threads() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18771,6 +18825,7 @@ async fn test_cargo_test_signal_killed() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18843,6 +18898,7 @@ async fn test_cargo_test_signal_killed_with_toolchain_path_does_not_fallback_loc
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18909,6 +18965,7 @@ async fn test_cargo_test_toolchain_fallback() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,

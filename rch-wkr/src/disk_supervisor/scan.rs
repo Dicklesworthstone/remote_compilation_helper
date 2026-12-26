@@ -1418,7 +1418,7 @@ pub(super) struct Accounting {
     /// The budget uses room that other builds have reserved (bd-xpan4.12).
     borrows: bool,
     pub(super) elsewhere: Elsewhere,
-    pub(super) largest_process: super::ledger::LargestProcess,
+    pub(super) memory: super::ledger::BuildMemory,
     /// Free space last observed before the running output walk began.
     walk_start_free: Option<BTreeMap<u64, u64>>,
     /// Growth proven by the last complete walk since admission, and the free
@@ -1476,7 +1476,7 @@ impl Accounting {
             margin: 0,
             borrows: false,
             elsewhere: Elsewhere::default(),
-            largest_process: super::ledger::LargestProcess::default(),
+            memory: super::ledger::BuildMemory::default(),
             walk_start_free: None,
             proven_walk: None,
             last_growth: None,
@@ -1859,8 +1859,9 @@ impl Accounting {
         if elsewhere > 0 {
             usage["elsewhere_bytes"] = json!(elsewhere);
         }
-        if let Some(bytes) = self.largest_process.bytes() {
-            usage["largest_process_bytes"] = json!(bytes);
+        if let Some((together, largest)) = self.memory.peaks() {
+            usage["build_memory_bytes"] = json!(together);
+            usage["largest_process_bytes"] = json!(largest);
         }
         usage
     }

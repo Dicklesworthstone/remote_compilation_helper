@@ -6019,6 +6019,7 @@ mod tests {
                 declared_os: None,
                 remote_base: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: rch_common::SelectionReason::Success,
@@ -7707,6 +7708,7 @@ output_flag = "--output"
             speed_score: 50.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }
     }
@@ -8045,6 +8047,7 @@ output_flag = "--output"
             declared_os: None,
             remote_base: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         });
         let diagnostics = rch_common::SelectionDiagnostics {

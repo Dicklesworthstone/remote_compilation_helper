@@ -411,6 +411,7 @@ struct DiskUsageCapture {
     output_complete: Option<bool>,
     conflict: bool,
     largest_process_bytes: Option<u64>,
+    build_memory_bytes: Option<u64>,
 }
 
 impl DiskUsageCapture {
@@ -445,9 +446,10 @@ impl DiskUsageCapture {
         self.exit_code = status;
         self.output_complete = output_complete;
         self.peak_output_bytes = Some(self.peak_output_bytes.unwrap_or(0).max(peak));
-        // Unlike the disk figures it says the same whatever became of the
-        // output, so neither a conflict nor a partial walk takes it away.
+        // Unlike the disk figures these say the same whatever became of the
+        // output, so neither a conflict nor a partial walk takes them away.
         self.largest_process_bytes = self.largest_process_bytes.max(usage.largest_process_bytes);
+        self.build_memory_bytes = self.build_memory_bytes.max(usage.build_memory_bytes);
         true
     }
 
@@ -2777,6 +2779,7 @@ async fn execute_remote_compilation_inner(
             .with_remote_cargo_target_dir_override(target)
             .with_disk_budget(execution_disk_budget)
             .with_cpu_slots(execution_cpu_slots)
+            .with_memory_need(worker.memory)
             .with_overlay_pool(overlay_pool.clone())
         });
     // Ownership repair changes source-tree metadata too. It must wait for the
@@ -3080,6 +3083,7 @@ async fn execute_remote_compilation_inner(
                 .with_cargo_profile_forwarding(forward_cargo_profile_settings)
                 .with_disk_budget(execution_disk_budget)
                 .with_cpu_slots(execution_cpu_slots)
+                .with_memory_need(worker.memory)
                 .with_room_hold(room_hold.as_ref().map(super::ssh::RoomHold::name))
                 .with_overlay_pool(overlay_pool.clone())
                 .with_test_thread_slots(worker.reserved_slots);
@@ -3731,6 +3735,7 @@ async fn execute_remote_compilation_inner(
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: Some(report),
         });
@@ -5866,6 +5871,7 @@ async fn execute_remote_compilation_inner(
         disk_raised_growth_bytes: disk_usage.borrow().finished_growth(),
         disk_observation,
         largest_process_bytes: disk_usage.borrow().largest_process_bytes,
+        build_memory_bytes: disk_usage.borrow().build_memory_bytes,
         cargo_stdout,
         source_sync: None,
     })
@@ -6226,6 +6232,7 @@ mod tests {
             speed_score: 90.0,
             declared_os: Some("macos".into()),
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }
     }
@@ -6642,29 +6649,33 @@ mod tests {
         assert_eq!(captured.finished_growth(), None);
     }
 
-    /// bd-4uo9p: what the largest process held does not depend on the output,
-    /// so nothing that spoils the disk figures may lose it.
+    /// bd-4uo9p: the memory that a build held does not depend on its output, so
+    /// nothing that spoils the disk figures may lose it.
     #[test]
-    fn the_memory_of_the_largest_process_outlasts_incomplete_disk_figures() {
+    fn the_memory_of_a_build_outlasts_incomplete_disk_figures() {
         use super::*;
 
         let (pipeline, mut usage) = disk_usage_capture_fixture();
         let mut captured = DiskUsageCapture::default();
         // An older worker does not report it.
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
-        assert_eq!(captured.largest_process_bytes, None);
+        let memory =
+            |seen: &DiskUsageCapture| (seen.largest_process_bytes, seen.build_memory_bytes);
+        assert_eq!(memory(&captured), (None, None));
 
         usage["largest_process_bytes"] = (24_u64 << 30).into();
+        usage["build_memory_bytes"] = (40_u64 << 30).into();
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
-        assert_eq!(captured.largest_process_bytes, Some(24 << 30));
+        assert_eq!(memory(&captured), (Some(24 << 30), Some(40 << 30)));
 
         usage["largest_process_bytes"] = (3_u64 << 30).into();
+        usage["build_memory_bytes"] = (4_u64 << 30).into();
         usage["output_complete"] = false.into();
         usage["incremental"] = serde_json::Value::Null;
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
         assert!(captured.conflict);
         assert_eq!(captured.finished_growth(), None);
-        assert_eq!(captured.largest_process_bytes, Some(24 << 30));
+        assert_eq!(memory(&captured), (Some(24 << 30), Some(40 << 30)));
     }
 
     #[test]

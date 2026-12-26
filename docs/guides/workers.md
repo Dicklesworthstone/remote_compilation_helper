@@ -422,25 +422,35 @@ report; `rch workers capabilities --refresh` asks at once. Running builds go on.
 When a worker's memory runs out, the kernel kills a large process, often a
 compiler. Cargo then reports `signal: 9, SIGKILL`. To avoid that:
 
-- Each Linux worker measures how much memory the largest process of a build
-  holds, swap included. The daemon keeps the highest figure for 30 days, one for
-  all commands of a kind with the same `-p` packages, or for the command itself
-  if it names none.
-- Such a build goes to a worker whose RAM is larger than that and which has that
-  much free. If only a busy worker does, a build that can wait does so.
-  `rch queue` then names `memory.insufficient` for the others.
-- Free memory stops counting after two minutes, and the RAM after 30 minutes or
-  four fifths of the time that the build may wait.
+- Each Linux worker measures how much memory a build holds, swap included: all of
+  its processes together, and the largest one. The daemon keeps the highest
+  figures for 30 days, one pair for all commands of a kind with the same `-p`
+  packages, or for the command itself if it names none.
+- The next build of that kind reserves the first figure on its worker, as it does
+  disk space and CPU slots. A worker lends 15/16 of its RAM, without swap, to all
+  dispatchers together. If the builds there have reserved too much of it, the
+  build goes elsewhere or waits, and the worker refuses it (`capacity_busy`)
+  before it starts. Where no other build has reserved any, a build is never
+  refused for its RAM.
+- It also goes only to a worker whose RAM is larger than its largest process and
+  which has that much free. If only a busy worker does, a build that can wait
+  does so.
+- For a build that waits because of its memory, `rch queue` names
+  `memory.insufficient`. Free memory stops counting after two minutes, the rest
+  after 30 minutes or four fifths of the time that the build may wait.
 - If no worker in service qualifies that the command may use, the build runs
-  anyway. A worker with enough RAM, but too little of it free, comes first.
+  anyway. If the RAM is only reserved for other builds, one that can wait does.
 - A `cargo build`, `check` or `clippy` whose compiler was killed is tried again.
   Of the workers with enough memory free, the one with the most RAM comes first.
   One with less RAM than that process held is never used for it.
 
-This works with measurements and telemetry only. The first build of a new command
-is placed without it. So is one that starts while another build on the worker has
-not reached its peak yet. Both sides need a version newer than 2.1.51.
-`rch footprints forget` drops the figure with the others of the command.
+The first build of a new command is placed without any of this, and it reserves
+nothing, so it can still take the memory of others. How much a build needs also
+depends on how many compilers run at once: a figure from a worker with many slots
+is too high for one with few. Fewer builds run side by side, so they wait longer.
+With `-p`, a single test that needs much memory counts for all tests of those
+packages, whatever the filter. `rch footprints forget` drops the figures with the
+others of the command. Worker and dispatcher need a version newer than 2.1.51.
 
 ### Network Optimization
 

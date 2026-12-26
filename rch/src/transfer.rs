@@ -1567,10 +1567,21 @@ pub(crate) struct RemoteBuildCpuBudgetExceeded {
     pub requested_slots: u32,
     pub capacity_slots: u32,
     pub reserved_slots: u64,
+    /// Present if the RAM is what does not suffice.
+    #[serde(default)]
+    pub memory: Option<RemoteMemoryShortage>,
     #[serde(default)]
     pub detail: String,
     #[serde(skip)]
     pub worker_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteMemoryShortage {
+    pub requested_bytes: u64,
+    pub capacity_bytes: u64,
+    pub reserved_bytes: u64,
 }
 
 /// What a worker says about holding room for a build during its upload.
@@ -1613,6 +1624,9 @@ pub(crate) struct RemoteBuildDiskUsage {
     /// workers, macOS, and builds too short to be measured.
     #[serde(default)]
     pub(crate) largest_process_bytes: Option<u64>,
+    /// The most that all its processes held at one time.
+    #[serde(default)]
+    pub(crate) build_memory_bytes: Option<u64>,
 }
 
 impl RemoteBuildDiskUsage {
@@ -4166,6 +4180,8 @@ pub struct TransferPipeline {
     /// before a disk-supervised command starts. This is admission, not a
     /// kernel CPU quota or permission to change user compiler flags.
     cpu_slots: Option<u32>,
+    /// What the daemon knows about the build's memory, for the same ledger.
+    memory_need: Option<rch_common::types::BuildMemoryNeed>,
     /// The worker's name for the room it holds for this build during the
     /// upload. Its supervisor takes that room over.
     room_hold: Option<serde_json::Value>,
@@ -4399,6 +4415,7 @@ impl TransferPipeline {
             prepared_dependencies: None,
             disk_budget: None,
             cpu_slots: None,
+            memory_need: None,
             room_hold: None,
             overlay_pool: None,
             test_thread_slots: None,
@@ -5558,6 +5575,25 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     pub(crate) fn with_cpu_slots(mut self, slots: Option<u32>) -> Self {
         self.cpu_slots = slots;
         self
+    }
+
+    pub(crate) fn with_memory_need(
+        mut self,
+        need: Option<rch_common::types::BuildMemoryNeed>,
+    ) -> Self {
+        self.memory_need = need;
+        self
+    }
+
+    /// The slots and the memory that the worker's ledger shall reserve. Older
+    /// workers do not know the second key and leave it out.
+    fn plan_reservation(&self, plan: &mut serde_json::Value) {
+        if let Some(slots) = self.cpu_slots {
+            plan["cpu_slots"] = serde_json::json!(slots);
+            if let Some(need) = self.memory_need {
+                plan["memory"] = serde_json::json!(need);
+            }
+        }
     }
 
     pub(crate) fn with_room_hold(mut self, hold: Option<serde_json::Value>) -> Self {
@@ -7664,9 +7700,7 @@ printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2
             "cargo_cache_required": self.cargo_disk_cache.is_some()
                 || (!self.cargo_disk_scope_captured && command.contains("cargo")),
         });
-        if let Some(slots) = self.cpu_slots {
-            plan["cpu_slots"] = serde_json::json!(slots);
-        }
+        self.plan_reservation(&mut plan);
         if let Some(hold) = &self.room_hold {
             plan["hold"] = hold.clone();
         }
@@ -7818,8 +7852,8 @@ exit \"$__rch_disk_status\"; }}"
     /// Only for builds that the worker admits by both disk and CPU slots. A
     /// worker that does not know the request exits without an answer.
     pub(crate) fn room_hold_command(&self) -> Option<String> {
-        let (budget, slots) = (self.disk_budget?, self.cpu_slots?);
-        if self.worker_platform.is_windows() {
+        let budget = self.disk_budget?;
+        if self.cpu_slots.is_none() || self.worker_platform.is_windows() {
             return None;
         }
         // An upload under a warm budget reserves its own disk space, see
@@ -7830,7 +7864,8 @@ exit \"$__rch_disk_status\"; }}"
         };
         let target = self.remote_cargo_target_dir();
         let roots = [target.as_str(), &self.remote_path()];
-        let mut plan = serde_json::json!({"probe": roots, "output": roots, "cpu_slots": slots});
+        let mut plan = serde_json::json!({"probe": roots, "output": roots});
+        self.plan_reservation(&mut plan);
         if let Some(pool) = &self.overlay_pool {
             plan["overlay_pool"] = serde_json::json!(pool);
         }
@@ -7899,13 +7934,30 @@ exit \"$__rch_disk_status\"; }}"
         if failure.started || failure.requested_slots != slots {
             return None;
         }
-        let valid = match failure.reason.as_str() {
-            "capacity_busy" => {
-                failure.capacity_slots > 0
-                    && u128::from(failure.reserved_slots) + u128::from(slots)
-                        > u128::from(failure.capacity_slots)
+        let short = |requested: u64, reserved: u64, capacity: u64| {
+            capacity > 0 && u128::from(reserved) + u128::from(requested) > u128::from(capacity)
+        };
+        let valid = match (failure.reason.as_str(), failure.memory) {
+            ("capacity_busy", None) => short(
+                slots.into(),
+                failure.reserved_slots,
+                failure.capacity_slots.into(),
+            ),
+            // Only a figure that this build sent as binding can be refused, and
+            // only beside other builds.
+            ("capacity_busy", Some(memory)) => {
+                self.memory_need
+                    .is_some_and(|need| need.required && need.bytes.get() == memory.requested_bytes)
+                    && memory.reserved_bytes > 0
+                    && short(
+                        memory.requested_bytes,
+                        memory.reserved_bytes,
+                        memory.capacity_bytes,
+                    )
             }
-            "monitor_unavailable" => failure.capacity_slots == 0 && failure.reserved_slots == 0,
+            ("monitor_unavailable", None) => {
+                failure.capacity_slots == 0 && failure.reserved_slots == 0
+            }
             _ => false,
         };
         valid.then_some(failure)
@@ -17593,6 +17645,7 @@ Number of files transferred: 42
         let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
         assert_eq!(plan["cpu_slots"], 3);
         assert!(plan.get("overlay_pool").is_none(), "an ordinary build");
+        assert!(plan.get("memory").is_none(), "nothing known about it");
         assert_eq!(argv[7], "tracked");
         let wrapped = pipeline.wrap_with_disk_budget("cargo check", &[], 20);
         assert!(wrapped.contains("disk-supervise probe-cpu"));
@@ -17610,6 +17663,71 @@ Number of files transferred: 42
                 .contains("probe-cpu"),
             "disk-only transfer guards do not invent a compiler reservation"
         );
+    }
+
+    fn memory_need(bytes: u64, required: bool) -> Option<rch_common::types::BuildMemoryNeed> {
+        let bytes = std::num::NonZeroU64::new(bytes)?;
+        Some(rch_common::types::BuildMemoryNeed { bytes, required })
+    }
+
+    /// bd-4uo9p: the worker reserves what the daemon knows, from the upload on.
+    #[test]
+    fn the_known_memory_of_a_build_goes_to_the_worker_with_its_slots() {
+        for need in [memory_need(9, true), memory_need(9, false), None] {
+            let pipeline = disk_budget_test_pipeline(Path::new("/tmp/memory-plan"), Some(7), 20)
+                .with_cpu_slots(Some(3))
+                .with_memory_need(need);
+            let argv = disk_supervisor_argv_for_test(&pipeline, "cargo check");
+            let launch: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
+            let hold = pipeline.room_hold_command().unwrap();
+            let hold = shell_words::split(hold.lines().last().unwrap()).unwrap();
+            let hold: serde_json::Value = serde_json::from_str(&hold[hold.len() - 2]).unwrap();
+            for plan in [launch, hold] {
+                assert_eq!(plan["cpu_slots"], 3);
+                let expected =
+                    need.map(|need| serde_json::json!({"bytes": 9, "required": need.required}));
+                assert_eq!(plan.get("memory"), expected.as_ref(), "{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_ram_must_name_what_this_build_asked_for() {
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/memory-receipts"), Some(8), 20)
+            .with_cpu_slots(Some(3))
+            .with_memory_need(memory_need(9, true));
+        // The slots would suffice.
+        let refused = |requested: u64, capacity: u64, reserved: u64| {
+            let value = serde_json::json!({
+                "reason": "capacity_busy", "started": false,
+                "requested_slots": 3, "capacity_slots": 8, "reserved_slots": 2,
+                "memory": {
+                    "requested_bytes": requested,
+                    "capacity_bytes": capacity,
+                    "reserved_bytes": reserved,
+                },
+            });
+            format!("{}_CPU_BUDGET:{value}\n", pipeline.deadline_marker)
+        };
+        let parsed = pipeline
+            .parse_cpu_budget_marker(&refused(9, 30, 22))
+            .unwrap();
+        assert_eq!(parsed.memory.unwrap().reserved_bytes, 22);
+        for (case, line) in [
+            ("it fits", refused(9, 30, 21)),
+            ("another build's need", refused(10, 30, 22)),
+            ("no other build", refused(9, 8, 0)),
+            ("no RAM at all", refused(9, 0, 22)),
+        ] {
+            assert!(pipeline.parse_cpu_budget_marker(&line).is_none(), "{case}");
+        }
+        for need in [memory_need(9, false), None] {
+            let other = pipeline.clone().with_memory_need(need);
+            assert!(
+                other.parse_cpu_budget_marker(&refused(9, 30, 22)).is_none(),
+                "{need:?}"
+            );
+        }
     }
 
     #[test]

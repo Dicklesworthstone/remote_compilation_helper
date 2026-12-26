@@ -936,6 +936,7 @@ fn remote_release_faults<'a>(
             disk_growth_stopped: false,
             disk_observation: result.disk_observation,
             largest_process_bytes: result.largest_process_bytes,
+            build_memory_bytes: result.build_memory_bytes,
         },
         Err(error) if !requires_recovery_before_release(error) => {
             let live_checkout_refused = crate::transfer::sync_refused_by_live_checkout(error);
@@ -996,6 +997,7 @@ fn remote_release_faults<'a>(
                     disk_growth_stopped: false,
                     disk_observation: None,
                     largest_process_bytes: None,
+                    build_memory_bytes: None,
                 },
                 None => daemon_ipc::ReleaseFaults {
                     live_checkout_refused,
@@ -2254,7 +2256,8 @@ struct PlacementRefusal {
     /// retry attempt, and then one of the spare placements.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
-    /// The worker measured its CPU slots and had too few free.
+    /// The worker measured that it had too few CPU slots free, or too little RAM
+    /// beside its builds.
     cpu_busy: bool,
 }
 
@@ -2324,7 +2327,7 @@ impl RetryableRemoteFault {
         }
     }
 
-    /// The worker refused CPU admission before the build started.
+    /// The worker had no slots or RAM left before the build started.
     fn cpu_refusal(
         error: &anyhow::Error,
         reason: &str,
@@ -2336,7 +2339,7 @@ impl RetryableRemoteFault {
         Self {
             placement_refusal: PlacementRefusal::from_error(error, allow_queue_on_busy),
             ..Self::new(
-                format!("worker CPU admission refused: {reason}"),
+                format!("worker admission refused: {reason}"),
                 failed_worker,
                 RemoteFaultExhaustAction::ExitWithCode {
                     code: exit_code,
@@ -2428,7 +2431,8 @@ impl RetryableRemoteFault {
 /// A worker that had no room for the build.
 struct FullWorker {
     id: WorkerId,
-    /// It had too few free CPU slots, and not too little disk.
+    /// It had too few free CPU slots or too little RAM, and not too little disk.
+    /// Its reports count both the way it refuses by.
     lacked_cpu: bool,
 }
 
@@ -2651,6 +2655,7 @@ async fn try_retry_on_bigger_worker(
                     Some(&wrapper_id),
                     daemon_ipc::WorkerWait {
                         waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                        asks_again: !wait_for_worker && fault.allows_queued_retry_on_busy(),
                         ..wait_for_worker.into()
                     },
                     preferred,
@@ -6797,6 +6802,7 @@ pub async fn run_exec(
         wait: wait_for_worker,
         remote_only,
         waited: Duration::ZERO,
+        asks_again: false,
     };
     // A CLI pin is a singleton admission constraint, never the environment /
     // project preference union. Every retry keeps this same allowed set.
@@ -7690,6 +7696,7 @@ pub async fn run_exec(
                                 remote_only,
                                 // The build has not started (bd-4irrn).
                                 waited: retry_budget.waiting_since.elapsed(),
+                                asks_again: false,
                             },
                             workers,
                             classification.kind == Some(CompilationKind::Job),
@@ -8383,9 +8390,10 @@ pub async fn run_exec(
                     // and source ownership. The shared retry path below also
                     // requires acknowledged daemon release, excludes this
                     // worker, and consumes the ordinary bounded retry budget.
+                    let reason = failure.memory.map_or(&failure.reason, |_| &failure.detail);
                     RetryableRemoteFault::cpu_refusal(
                         &e,
-                        &failure.reason,
+                        reason,
                         worker.id.clone(),
                         release_exit_code,
                         wait_for_worker,

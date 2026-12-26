@@ -995,18 +995,29 @@ pub struct FootprintBook {
     /// The most memory that one process of a build has held (bd-4uo9p), by
     /// [`memory_key`].
     #[serde(default)]
-    largest_processes: HashMap<String, LargestProcess>,
+    largest_processes: HashMap<String, MemoryPeak>,
+    /// The most that all processes of a build have held at one time.
+    #[serde(default)]
+    whole_builds: HashMap<String, MemoryPeak>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryOf {
+    /// Shows which workers are too small, whatever else runs there.
+    LargestProcess,
+    /// What the worker's ledger has to keep free beside the other builds.
+    WholeBuild,
 }
 
 /// Only the largest one counts, for as long as a disk sample: a build that
 /// finds most crates compiled says nothing about the one that needs the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
-struct LargestProcess {
+struct MemoryPeak {
     bytes: u64,
     observed_unix: i64,
 }
 
-impl LargestProcess {
+impl MemoryPeak {
     /// Every worker has room for less, so the book does not keep it.
     const MIN_BYTES: u64 = rch_common::BuildDiskBudget::GIB;
 
@@ -1255,18 +1266,20 @@ impl FootprintBook {
             !selected
         });
         let memory_key = command.map(|command| memory_key(project, command.trim()));
-        self.largest_processes.retain(|key, _| {
-            let selected = match &memory_key {
-                Some(selected) => key == selected,
-                None => ParsedFootprintKey::parse(key, false)
-                    .is_some_and(|parsed| parsed.matches_project(project)),
-            };
-            if selected {
-                reset.removed_entries += 1;
-                reset.removed_samples += 1;
-            }
-            !selected
-        });
+        for peaks in [&mut self.largest_processes, &mut self.whole_builds] {
+            peaks.retain(|key, _| {
+                let selected = match &memory_key {
+                    Some(selected) => key == selected,
+                    None => ParsedFootprintKey::parse(key, false)
+                        .is_some_and(|parsed| parsed.matches_project(project)),
+                };
+                if selected {
+                    reset.removed_entries += 1;
+                    reset.removed_samples += 1;
+                }
+                !selected
+            });
+        }
         reset
     }
 
@@ -1520,45 +1533,56 @@ impl FootprintBook {
         })
     }
 
-    /// Keep the memory that a build's largest process held, unless a larger
-    /// one is known. Returns whether the book changed.
-    pub(crate) fn record_largest_process(
+    /// Keep the memory that a build held, unless more is known. Returns whether
+    /// the book changed.
+    pub(crate) fn record_memory(
         &mut self,
+        of: MemoryOf,
         project: &str,
         command: &str,
         bytes: u64,
         now_unix: i64,
     ) -> bool {
-        let seen = LargestProcess {
+        let seen = MemoryPeak {
             bytes,
             observed_unix: now_unix,
         };
+        let peaks = match of {
+            MemoryOf::LargestProcess => &mut self.largest_processes,
+            MemoryOf::WholeBuild => &mut self.whole_builds,
+        };
         let key = memory_key(project, command);
-        let known = self.largest_processes.get(&key);
+        let known = peaks.get(&key);
         let changed = seen.valid_at(now_unix)
             && known.is_none_or(|known| !known.valid_at(now_unix) || known.bytes <= bytes);
         if changed {
-            self.largest_processes.insert(key, seen);
+            peaks.insert(key, seen);
         }
         changed
     }
 
-    /// What one process of this command needs.
-    pub(crate) fn largest_process_bytes(
+    /// The memory that this command is known to need.
+    pub(crate) fn known_memory(
         &self,
+        of: MemoryOf,
         project: &str,
         command: &str,
         now_unix: i64,
     ) -> Option<u64> {
-        (self.largest_processes.get(&memory_key(project, command)))
+        let peaks = match of {
+            MemoryOf::LargestProcess => &self.largest_processes,
+            MemoryOf::WholeBuild => &self.whole_builds,
+        };
+        (peaks.get(&memory_key(project, command)))
             .filter(|known| known.valid_at(now_unix))
             .map(|known| known.bytes)
     }
 
     /// Drop expired samples and empty keys.
     pub fn prune(&mut self, now_unix: i64) {
-        self.largest_processes
-            .retain(|_, known| known.valid_at(now_unix));
+        for peaks in [&mut self.largest_processes, &mut self.whole_builds] {
+            peaks.retain(|_, known| known.valid_at(now_unix));
+        }
         for samples in self.entries.values_mut() {
             samples.retain(|sample| sample.valid_at(now_unix));
         }
@@ -2328,72 +2352,80 @@ mod tests {
     /// bd-4uo9p: a compiler needs its memory again whenever its crate is
     /// compiled again, whatever smaller builds came in between.
     #[test]
-    fn the_book_keeps_the_largest_process_of_a_package_set_or_command() {
+    fn the_book_keeps_the_most_memory_of_a_package_set_or_command() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
         let now = 1_800_000_000;
         let (first, second) = ("cargo test -p core one", "cargo test -p core two");
         let wide = "cargo test --workspace";
-        let mut book = FootprintBook::default();
-        let record = |book: &mut FootprintBook, command, gib: u64, at| {
-            book.record_largest_process("p", command, gib * GIB, at)
-        };
-        assert_eq!(book.largest_process_bytes("p", first, now), None);
-        assert!(!record(&mut book, first, 0, now), "too small to matter");
-        assert!(record(&mut book, first, 24, now));
-        assert!(!record(&mut book, first, 3, now + 60), "a cached rerun");
-        assert!(!record(&mut book, second, 5, now + 60), "the same crates");
-        assert!(record(&mut book, wide, 9, now + 60));
-
-        for (project, command, expected) in [
-            ("p", first, Some(24)),
-            ("p", second, Some(24)),
-            ("p", "cargo test -p other one", None),
-            ("p", "cargo build -p core", None),
-            ("p", wide, Some(9)),
-            ("p", "cargo test --workspace --release", None),
-            ("q", first, None),
+        for (of, other) in [
+            (MemoryOf::LargestProcess, MemoryOf::WholeBuild),
+            (MemoryOf::WholeBuild, MemoryOf::LargestProcess),
         ] {
-            assert_eq!(
-                book.largest_process_bytes(project, command, now + 60),
-                expected.map(|gib| gib * GIB),
-                "{project}: {command}"
-            );
-        }
-        let known = |book: &FootprintBook, command, at| {
-            book.largest_process_bytes("p", command, at)
-                .map(|bytes| bytes / GIB)
-        };
+            let mut book = FootprintBook::default();
+            let record = |book: &mut FootprintBook, command, gib: u64, at| {
+                book.record_memory(of, "p", command, gib * GIB, at)
+            };
+            assert_eq!(book.known_memory(of, "p", first, now), None);
+            assert!(!record(&mut book, first, 0, now), "too small to matter");
+            assert!(record(&mut book, first, 24, now));
+            assert!(!record(&mut book, first, 3, now + 60), "a cached rerun");
+            assert!(!record(&mut book, second, 5, now + 60), "the same crates");
+            assert!(record(&mut book, wide, 9, now + 60));
 
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("history.footprints.json");
-        book.persist(&path).unwrap();
-        let loaded = FootprintBook::load(&path);
-        assert_eq!(known(&loaded, first, now + 60), Some(24));
-        assert_eq!(known(&loaded, wide, now + 60), Some(9));
+            for (project, command, expected) in [
+                ("p", first, Some(24)),
+                ("p", second, Some(24)),
+                ("p", "cargo test -p other one", None),
+                ("p", "cargo build -p core", None),
+                ("p", wide, Some(9)),
+                ("p", "cargo test --workspace --release", None),
+                ("q", first, None),
+            ] {
+                assert_eq!(
+                    book.known_memory(of, project, command, now + 60),
+                    expected.map(|gib| gib * GIB),
+                    "{project}: {command}"
+                );
+            }
+            let known = |book: &FootprintBook, command, at| {
+                book.known_memory(of, "p", command, at)
+                    .map(|bytes| bytes / GIB)
+            };
 
-        // An old record ends, and then a smaller one replaces it.
-        let later = now + FOOTPRINT_MAX_AGE_SECS + 1;
-        assert_eq!(known(&book, first, later), None);
-        assert!(record(&mut book, first, 3, later));
-        assert_eq!(known(&book, first, later), Some(3));
-        assert_eq!(known(&loaded, first, later), None);
-        let mut pruned = loaded.clone();
-        pruned.prune(later);
-        assert_eq!(known(&pruned, wide, later), Some(9));
-        assert_eq!(pruned.largest_processes.len(), 1);
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("history.footprints.json");
+            book.persist(&path).unwrap();
+            let loaded = FootprintBook::load(&path);
+            assert_eq!(known(&loaded, first, now + 60), Some(24));
+            assert_eq!(known(&loaded, wide, now + 60), Some(9));
+            // One figure says nothing about the other.
+            assert_eq!(loaded.known_memory(other, "p", first, now + 60), None);
 
-        // `rch footprints forget`, for a command and for the project.
-        for (project, command, left) in [
-            ("p", Some(second), (None, Some(9))),
-            ("p", Some(wide), (Some(24), None)),
-            ("p", Some("cargo build -p core"), (Some(24), Some(9))),
-            ("p", None, (None, None)),
-            ("q", None, (Some(24), Some(9))),
-        ] {
-            let mut book = loaded.clone();
-            book.forget_selection(project, command);
-            let found = (known(&book, first, now + 60), known(&book, wide, now + 60));
-            assert_eq!(found, left, "{project}: {command:?}");
+            // An old record ends, and then a smaller one replaces it.
+            let later = now + FOOTPRINT_MAX_AGE_SECS + 1;
+            assert_eq!(known(&book, first, later), None);
+            assert!(record(&mut book, first, 3, later));
+            assert_eq!(known(&book, first, later), Some(3));
+            assert_eq!(known(&loaded, first, later), None);
+            let mut pruned = loaded.clone();
+            pruned.prune(later);
+            assert_eq!(known(&pruned, wide, later), Some(9));
+            let left = pruned.largest_processes.len() + pruned.whole_builds.len();
+            assert_eq!(left, 1);
+
+            // `rch footprints forget`, for a command and for the project.
+            for (project, command, left) in [
+                ("p", Some(second), (None, Some(9))),
+                ("p", Some(wide), (Some(24), None)),
+                ("p", Some("cargo build -p core"), (Some(24), Some(9))),
+                ("p", None, (None, None)),
+                ("q", None, (Some(24), Some(9))),
+            ] {
+                let mut book = loaded.clone();
+                book.forget_selection(project, command);
+                let found = (known(&book, first, now + 60), known(&book, wide, now + 60));
+                assert_eq!(found, left, "{project}: {command:?}");
+            }
         }
     }
 

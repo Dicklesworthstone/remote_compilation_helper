@@ -969,6 +969,7 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
             speed_score: 50.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,

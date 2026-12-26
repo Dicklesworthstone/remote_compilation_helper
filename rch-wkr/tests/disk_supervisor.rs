@@ -1079,7 +1079,7 @@ fn a_build_in_a_folder_that_was_there_before_it_finishes_on_a_nearly_full_disk()
 /// them again when the build ends with its own error.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_receipt_names_the_memory_of_the_largest_process() {
+fn the_receipt_names_the_memory_of_a_build_and_of_its_largest_process() {
     let fixture = Fixture::new();
     let (path, build) = fixture.shell(
         8 * MIB,
@@ -1090,10 +1090,11 @@ fn the_receipt_names_the_memory_of_the_largest_process() {
     let output = build.finish();
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     let usage = receipt(&path, USAGE);
-    let held = usage["largest_process_bytes"]
-        .as_u64()
-        .expect("it was measured");
-    assert!((40 * MIB..80 * MIB).contains(&held), "{usage}");
+    let held = |field| usage[field].as_u64().expect("it was measured");
+    let largest = held("largest_process_bytes");
+    assert!((40 * MIB..80 * MIB).contains(&largest), "{usage}");
+    let together = held("build_memory_bytes");
+    assert!((80 * MIB..160 * MIB).contains(&together), "{usage}");
 }
 
 /// A build with a 1 MiB budget that its ledger may raise up to `limit`.
@@ -2232,6 +2233,55 @@ fn the_report_names_the_target_pools_of_live_builds() {
     end("other", other);
     assert_eq!(pools(), none);
     end("old", old);
+}
+
+/// bd-4uo9p: where builds together need more RAM than there is, the kernel
+/// kills compilers.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_worker_refuses_a_build_that_its_ram_cannot_hold_beside_the_others() {
+    let fixture = Fixture::new();
+    let ram = || {
+        let caps = capabilities(&fixture);
+        let ram = caps.build_memory_reservation_v1.expect("RAM report");
+        (ram.capacity_bytes, ram.reserved_bytes)
+    };
+    let (capacity, reserved) = ram();
+    assert!(capacity > 0);
+    assert_eq!(reserved, 0);
+
+    let needs =
+        |bytes: u64| json!({ "cpu_slots": 1, "memory": { "bytes": bytes, "required": true } });
+    let first = Holder::start_with(&fixture, 0, needs(capacity - 1));
+    first.answered("_HOLD:");
+    assert_eq!(ram(), (capacity, capacity - 1));
+    let missing = json!({
+        "requested_bytes": 2, "capacity_bytes": capacity, "reserved_bytes": capacity - 1,
+    });
+    let refusal = Holder::start_with(&fixture, 0, needs(2)).answered("_CPU_BUDGET:");
+    assert_eq!(refusal["reason"], "capacity_busy");
+    assert_eq!(refusal["memory"], missing);
+
+    let launch = || {
+        let (path, mut plan, mut command) = fixture.invocation(8 * MIB, 0);
+        for (key, value) in needs(2).as_object().unwrap() {
+            plan[key] = value.clone();
+        }
+        command
+            .arg(plan.to_string())
+            .args(["tracked", "/bin/sh", "-c", "echo ran >ran"]);
+        let output = OwnedGroup::spawn(command, None).finish();
+        (path, output.status.code())
+    };
+    let (path, code) = launch();
+    assert_eq!(code, Some(120));
+    assert!(!fixture.target.join("ran").exists());
+    let refusal = receipt(&path, &MARKER.replace("_DISK_", "_CPU_"));
+    assert_eq!(refusal["memory"], missing);
+
+    drop(first);
+    assert_eq!(launch().1, Some(0));
+    assert!(fixture.target.join("ran").exists());
 }
 
 #[cfg(debug_assertions)]

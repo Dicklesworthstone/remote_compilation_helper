@@ -20286,6 +20286,7 @@ esac
             requested_slots: 2,
             capacity_slots: 4,
             reserved_slots: 4,
+            memory: None,
             started: false,
             detail: "every slot is held".into(),
         });

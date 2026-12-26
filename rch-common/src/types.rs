@@ -6,6 +6,7 @@ use rand::RngExt;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -1183,6 +1184,10 @@ pub struct SelectedWorker {
     /// The allowance committed with this build's durable admission record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_budget: Option<BuildDiskBudget>,
+    /// What the worker's ledger shall reserve for this build. Absent if the
+    /// daemon has not seen its command yet, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<BuildMemoryNeed>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1469,6 +1474,9 @@ pub struct ReleaseRequest {
     /// out. `None` if the worker did not measure it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub largest_process_bytes: Option<u64>,
+    /// The most that all its processes held at one time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_memory_bytes: Option<u64>,
     /// Optional per-phase timing breakdown for the build pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<CommandTimingBreakdown>,
@@ -1794,6 +1802,29 @@ pub struct BuildCpuReservation {
     pub reserved_slots: u64,
 }
 
+/// RAM in the same worker ledger snapshot as [`BuildCpuReservation`]. Live
+/// builds count if their dispatcher knew what they need (bd-4uo9p).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildMemoryReservation {
+    /// RAM the worker admits builds against.
+    pub capacity_bytes: u64,
+    /// Can exceed the capacity: a build alone is never refused.
+    pub reserved_bytes: u64,
+}
+
+/// The memory that all processes of a build held at one time in earlier runs of
+/// its command (bd-4uo9p). The daemon learns it, the client passes it on, and
+/// the worker's ledger reserves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildMemoryNeed {
+    pub bytes: NonZeroU64,
+    /// Refuse the build when it does not fit beside the others, instead of only
+    /// recording what it needs.
+    pub required: bool,
+}
+
 /// Mount reported by the same filesystem probe as a capacity reading.
 /// Diagnostic only. Neither location nor filesystem type authorizes placement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2007,6 +2038,10 @@ pub struct WorkerCapabilities {
     /// Older workers and unavailable snapshots omit this advisory constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cpu_reservation_v1: Option<BuildCpuReservation>,
+    /// RAM the worker's build ledger has given out, for all dispatchers. Older
+    /// workers and those that cannot read their RAM omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_memory_reservation_v1: Option<BuildMemoryReservation>,
     /// Target pools that live clean-overlay builds use, for all dispatchers, as
     /// [`crate::pooled_target_key::overlay_pool_digits`]. The worker has one
     /// source folder per pool, so another build of it can only wait there.
@@ -6325,6 +6360,19 @@ retry_max = 2
                 reserved_slots: 12,
             })
         );
+        assert_eq!(current.build_memory_reservation_v1, None);
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        wire["build_memory_reservation_v1"] = serde_json::json!({
+            "capacity_bytes": 32212254720u64, "reserved_bytes": 48318382080u64,
+        });
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            current.build_memory_reservation_v1,
+            Some(BuildMemoryReservation {
+                capacity_bytes: 30 * BuildDiskBudget::GIB,
+                reserved_bytes: 45 * BuildDiskBudget::GIB,
+            })
+        );
         assert!(current.build_overlay_pools_v1.is_empty());
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
         wire["build_overlay_pools_v1"] = serde_json::json!(["0123abcd"]);
@@ -6916,6 +6964,7 @@ retry_max = 2
                 declared_os: None,
                 remote_base: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -7089,6 +7138,7 @@ retry_max = 2
                 declared_os: None,
                 remote_base: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: BuildDiskBudget::cold_for_command("cargo test --workspace"),
             }),
             reason: SelectionReason::Success,

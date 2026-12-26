@@ -1306,6 +1306,7 @@ mod tests {
             declared_os: None,
             remote_base: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         };
         let worker_selection = DiagnoseWorkerSelection {
