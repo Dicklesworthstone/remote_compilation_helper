@@ -1067,17 +1067,36 @@ fn test_worker_default() -> String {
 /// Every recovery-reserve wrapper this module emits passes through here, so
 /// unit tests run the rch-wkr built from this tree, never one a test host
 /// happens to have installed, unless a fixture explicitly supplies a worker.
-/// Production wrappers are unchanged.
-fn reserve_wrapper(wrapper: String) -> String {
+/// A wrapper packs its payload, so the `ssh` of a fixture that has lock folders
+/// of its own cannot replace the paths in it. That happens here, before the
+/// packing. Production wrappers are unchanged.
+fn reserve_wrapper(wrap: fn(&str, &str) -> String, registry: &str, payload: &str) -> String {
     #[cfg(test)]
     {
-        format!("( {}{wrapper} )", test_worker_default())
+        let own = |text: &str| match std::env::var(TEST_LOCK_FOLDERS) {
+            Ok(folder) => text
+                .replace(REMOTE_SOURCE_AUTHORITY_LOCK_DIR, &format!("{folder}/locks"))
+                .replace(
+                    SourceAuthorityNamespace::Legacy.lock_dir(),
+                    &format!("{folder}/old-locks"),
+                ),
+            Err(_) => text.to_owned(),
+        };
+        format!(
+            "( {}{} )",
+            test_worker_default(),
+            wrap(&own(registry), &own(payload))
+        )
     }
     #[cfg(not(test))]
     {
-        wrapper
+        wrap(registry, payload)
     }
 }
+
+/// Names the folder below which a fixture keeps the worker's lock folders.
+#[cfg(test)]
+pub(super) const TEST_LOCK_FOLDERS: &str = "RCH_TEST_LOCK_FOLDERS";
 
 /// Every entry point embeds the same locator, record helpers and transaction.
 /// The registry's exact-file sync adapter must also exist in topology and
@@ -1128,9 +1147,11 @@ fn source_registry_invocation(
         // Only the short grant transaction owns this shared lease. The source
         // holder's release waiter and compilation must never keep emergency
         // bytes unavailable to worker GC.
-        reserve_wrapper(rch_common::recovery_reserve::admission_command(
-            registry, &command,
-        ))
+        reserve_wrapper(
+            rch_common::recovery_reserve::admission_command,
+            registry,
+            &command,
+        )
     } else {
         command
     }
@@ -1352,7 +1373,9 @@ fn source_intent_command(
         // full filesystem can still need bytes for directories and barriers.
         // The finite RPC guardian owns every process inheriting this lease.
         Ok(reserve_wrapper(
-            rch_common::recovery_reserve::recovery_command(registry, &command),
+            rch_common::recovery_reserve::recovery_command,
+            registry,
+            &command,
         ))
     } else {
         Ok(command)
@@ -1613,7 +1636,9 @@ fn source_cancellation_settlement_command(
         // Only the recorded namespace can supply storage; a legacy /tmp
         // registry must not borrow a reserve from another filesystem.
         Ok(reserve_wrapper(
-            rch_common::recovery_reserve::recovery_command(selected, &command),
+            rch_common::recovery_reserve::recovery_command,
+            selected,
+            &command,
         ))
     } else {
         // Discovery remains read-only and cannot spend emergency storage.
@@ -1886,10 +1911,23 @@ pub(super) async fn acquire_clean_overlay_source_pair(
     let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
     let command =
         clean_overlay_source_pair_lock_command(&lock_path, source_root, token, &ready, &release);
+    let (folder, attempt, worker_id) = (
+        source_root.to_owned(),
+        token.to_owned(),
+        worker.id.to_string(),
+    );
     let mut guard = wait_for_source_pair_predecessor(
         &worker.id,
         wait_timeout,
         rch_common::timing::scale_duration(SOURCE_PAIR_PREDECESSOR_WAIT),
+        move || {
+            crate::commands::jobs::source_folder_holder(
+                &rch_common::job_identity::default_job_lease_directory(),
+                &worker_id,
+                &folder,
+                &attempt,
+            )
+        },
         |remaining| spawn_source_authority_lock(worker, &command, &ready, remaining),
     )
     .await
@@ -1934,11 +1972,12 @@ const SOURCE_PAIR_PREDECESSOR_POLL: Duration = Duration::from_secs(2);
 /// acquisition deadline. Every refused attempt has already dropped its remote
 /// holder, so the recovery can take the pair lock between attempts. A
 /// predecessor that outlives the wait is a busy source on this worker, not a
-/// failed build.
+/// failed build. `holder` looks up meanwhile which job that is, for the error.
 async fn wait_for_source_pair_predecessor<F, Fut>(
     worker_id: &WorkerId,
     wait_timeout: Duration,
     predecessor_wait: Duration,
+    holder: impl FnOnce() -> Option<String> + Send + 'static,
     mut claim: F,
 ) -> anyhow::Result<RemoteSourceAuthorityLock>
 where
@@ -1950,6 +1989,8 @@ where
         .checked_add(wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT))
         .context("source pair acquisition deadline exceeds the clock range")?;
     let mut predecessor_deadline = None;
+    let mut holder = Some(holder);
+    let mut found = None;
     loop {
         // A recovery or competing claimant may take the flock between
         // probes. Do not give that second lock wait the full build timeout.
@@ -1960,6 +2001,11 @@ where
             Err(error) if error.is::<crate::transfer::SourcePairOccupied>() => error,
             result => return result,
         };
+        // A dispatcher can keep tens of thousands of journals, so the search
+        // runs beside the wait and must never prolong it by much.
+        if let Some(holder) = holder.take() {
+            found = Some(tokio::task::spawn_blocking(holder));
+        }
         let now = tokio::time::Instant::now();
         let wait_until = *predecessor_deadline.get_or_insert_with(|| {
             now.checked_add(predecessor_wait)
@@ -1969,9 +2015,18 @@ where
             tokio::time::sleep(SOURCE_PAIR_PREDECESSOR_POLL.min(wait_until - now)).await;
         }
         if tokio::time::Instant::now() >= wait_until {
+            let holder = match found.take() {
+                Some(search) => timeout(SOURCE_PAIR_PREDECESSOR_POLL, search)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten(),
+                None => None,
+            };
+            let holder = holder.map_or_else(String::new, |job| format!(". {job}"));
             return Err(error.context(crate::transfer::SourceAuthorityBusy(format!(
                 "the previous owner of this source pair on {worker_id} did not finish \
-                 retirement within the wait"
+                 retirement within the wait{holder}"
             ))));
         }
     }
@@ -2224,14 +2279,15 @@ fn clean_overlay_source_pair_lock_command(
         registry = quote(REMOTE_SOURCE_CLAIM_REGISTRY),
         claim = source_pair_custody_command("claim", lock_path, source_root, token),
     );
-    let creation = reserve_wrapper(rch_common::recovery_reserve::admission_command(
+    let creation = reserve_wrapper(
+        rch_common::recovery_reserve::admission_command,
         REMOTE_SOURCE_CLAIM_REGISTRY,
         &format!(
             "flock -x -- {} sh -c {}",
             quote(&format!("{REMOTE_SOURCE_CLAIM_REGISTRY}/metadata.lock")),
             quote(&creation),
         ),
-    ));
+    );
     let script = format!(
         "{setup}{creation}; \
          printf '%s\\n' {ready}; {waiter}; {retire}; printf '%s\\n' {release}",
@@ -4927,7 +4983,11 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         let script = format!(
             "{}{}\n",
             source_registry_recovery_setup(registry),
-            reserve_wrapper(rch_common::recovery_reserve::readiness_command(registry)),
+            reserve_wrapper(
+                |registry, _| rch_common::recovery_reserve::readiness_command(registry),
+                registry,
+                "",
+            ),
         );
         let output = Command::new("sh")
             .args(["-c", &script])
@@ -7566,6 +7626,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 &WorkerId::new("local-pair-test"),
                 TEST_LOCK_ACQUIRE_BUDGET,
                 TEST_LOCK_ACQUIRE_BUDGET,
+                || None,
                 |_| {
                     let (lock, root) = (claim_lock.clone(), claim_root.clone());
                     async move { claim_test_source_pair(&lock, &root).await }
@@ -7630,6 +7691,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             &WorkerId::new("pair-wait"),
             Duration::from_secs(600),
             Duration::from_secs(60),
+            || panic!("only an unfinished owner is looked up"),
             |_| {
                 attempts += 1;
                 // A malformed record is not a predecessor that recovery settles.
@@ -7673,10 +7735,15 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             "source-authority lock on pair-wait exited before acquisition; \
              stderr={SOURCE_PAIR_UNFINISHED_OWNER}"
         );
-        for (wait_timeout, bound) in [
-            (Duration::from_secs(600), Duration::from_secs(60)),
+        for (wait_timeout, bound, holder) in [
+            (Duration::from_secs(600), Duration::from_secs(60), None),
             // The caller's acquisition deadline bounds the wait too.
-            (Duration::from_secs(5), Duration::from_secs(5)),
+            (Duration::from_secs(5), Duration::from_secs(5), None),
+            (
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some("Job rchw-1 holds the folder"),
+            ),
         ] {
             let start = tokio::time::Instant::now();
             let mut offered = Vec::new();
@@ -7684,6 +7751,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 &WorkerId::new("pair-wait"),
                 wait_timeout,
                 Duration::from_secs(60),
+                move || holder.map(str::to_owned),
                 |remaining| {
                     offered.push(remaining);
                     std::future::ready(Err(anyhow::Error::new(
@@ -7702,7 +7770,13 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             assert!(offered.iter().all(|budget| !budget.is_zero()));
             assert!(error.is::<crate::transfer::SourcePairOccupied>());
             assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
-            assert!(format!("{error:#}").contains(SOURCE_PAIR_UNFINISHED_OWNER));
+            let error = format!("{error:#}");
+            assert!(error.contains(SOURCE_PAIR_UNFINISHED_OWNER));
+            let named = holder.map_or_else(
+                || "within the wait: ".to_owned(),
+                |job| format!("within the wait. {job}: "),
+            );
+            assert!(error.contains(&named), "{error}");
         }
     }
 

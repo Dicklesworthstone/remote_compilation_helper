@@ -626,6 +626,19 @@ pub(crate) fn recorded_daemon_exit(lease: &DurableJobLease) -> Option<i64> {
     lease.recovery.as_ref()?.get("daemon_exit_code")?.as_i64()
 }
 
+/// Name what `rch jobs recover --without-outputs` left out, next to the
+/// command's own exit status: such a job ends with 102 although its command
+/// may have succeeded.
+pub(crate) fn report_given_up_outputs(lease: &DurableJobLease, report: &mut serde_json::Value) {
+    let Some(recipe) = lease.recovery.as_ref() else {
+        return;
+    };
+    if recipe["outputs_given_up"] == true {
+        report["outputs_given_up"] = true.into();
+        report["command_exit_code"] = recipe["exit_code"].clone();
+    }
+}
+
 /// The worker's supervisor ends a cancelled build with 120, the code that
 /// otherwise means a resource refusal; rchd records 130 for it (bd-f2wt5).
 /// A refusal reported by the worker, or a retained job result, rules it out.
@@ -3422,6 +3435,7 @@ impl DurableLeaseWriter {
         if let Some(daemon_exit) = recorded_daemon_exit(&lease) {
             report["daemon_exit_code"] = daemon_exit.into();
         }
+        report_given_up_outputs(&lease, &mut report);
         if cancelled_build(&lease) {
             report["status"] = "cancelled".into();
         }
@@ -8898,8 +8912,9 @@ use transfer_orchestration::recovery::UploadedFile;
 #[cfg(unix)]
 pub(crate) use transfer_orchestration::recovery::inspect_result;
 pub(crate) use transfer_orchestration::recovery::{
-    abandoned_result_destination, daemon_absence_is_conclusive, recover_job,
-    recover_job_cargo_json, recover_job_locally, retained_job_result, unix_ms_now,
+    abandoned_result_destination, command_without_outputs, daemon_absence_is_conclusive,
+    recover_job, recover_job_cargo_json, recover_job_locally, recover_job_without_outputs,
+    retained_job_result, unix_ms_now,
 };
 
 // Exact source-byte manifest construction and worker-side re-verification for

@@ -5705,11 +5705,13 @@ async fn execute_remote_compilation_inner(
     );
     if collection_error.is_some()
         && !retrieval_complete
-        && recovery_session.is_some()
+        && let Some(session) = recovery_session.as_ref()
         && let Some(wrapper) = local_wrapper_id
     {
         reporter.summary_critical(&format!(
-            "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command."
+            "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command. \
+             If nobody needs the outputs, `{}` ends it instead.",
+            session.without_outputs_command()
         ));
     }
     if let Some(session) = recovery_session.as_mut() {

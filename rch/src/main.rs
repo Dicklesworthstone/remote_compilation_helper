@@ -3703,7 +3703,11 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             // here, the build was cancelled, not refused (bd-f2wt5): `jobs show`
             // says `cancelled: true`, attach and recover `status: "cancelled"`.
             "daemon_exit_code":{"type":["integer","null"]},
-            "cancelled":{"type":"boolean"}}
+            "cancelled":{"type":"boolean"},
+            // Only after `jobs recover --without-outputs` (bd-d4out): the
+            // job's exit_code can be 102 although its command succeeded.
+            "outputs_given_up":{"const":true},
+            "command_exit_code":{"type":["integer","null"]}}
         });
     }
     if path == "jobs show" {
@@ -5026,7 +5030,8 @@ Before retrying rch exec:
   Match the original wrapper, worker and decimal build ID. Inspect with
   rch jobs show <wrapper-id> and attach to observe the same attempt.
   Use rch jobs recover <wrapper-id> only for pending delivery. A terminal
-  acknowledgement can still mean outputs are missing.
+  acknowledgement can still mean outputs are missing. If nobody needs the
+  outputs, add --without-outputs: the source folder is free again at once.
   After cancellation, deadline_exceeded, a missing or contradictory receipt,
   or uncertain start, inspect the same job. Never infer non-start from a
   missing journal, a null field, a status number or RCH-E330 alone.

@@ -97,6 +97,19 @@ pub enum JobsAction {
         wrapper_id: String,
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
+        /// End a job whose command has finished, without copying its outputs back
+        ///
+        /// For outputs that nobody needs or that do not fit on this disk. Until
+        /// a job is settled, it keeps its source folder on the worker, and other
+        /// builds of the project cannot use that folder. Refused while the
+        /// command or its wrapper still runs. The report has the command's own
+        /// exit code as command_exit_code. The job itself ends with 102 if
+        /// something was left out.
+        #[arg(long, conflicts_with_all = ["cargo_json", "daemon_managed", "abandon_lost_results"])]
+        without_outputs: bool,
+        /// Give up this declared --result-dir as well. Repeat it for each one
+        #[arg(long, value_name = "DIR", requires = "without_outputs")]
+        without_result_dir: Vec<std::path::PathBuf>,
         /// Emit the original opt-in invocation's retained Cargo JSON on stdout
         #[arg(long)]
         cargo_json: bool,
@@ -786,14 +799,42 @@ fn abandoned_preparation_can_be_cancelled(lease: &DurableJobLease, status: &Valu
 fn completed_cancellation_report(lease: &DurableJobLease, code: i32) -> Value {
     // Remote completion is not evidence that local artifact retrieval or
     // terminal acknowledgement finished. Leave the owner's journal intact.
-    json!({
+    let mut report = json!({
         "status": "completed",
         "identity": lease.identity,
         "exit_code": code,
         "terminal_acknowledged": lease.terminal_acknowledged,
         "has_recovery_journal": lease.recovery.is_some(),
         "wrapper_stop_requested": false,
-    })
+    });
+    if !lease.terminal_acknowledged
+        && let Some(recipe) = &lease.recovery
+        && recipe["retired"] != true
+    {
+        report["next_step"] = format!(
+            "The command has ended, so there was nothing to cancel, but the job is not settled. {}",
+            how_to_settle(recipe, &lease.identity.local_wrapper_id)
+        )
+        .into();
+    }
+    report
+}
+
+/// How to settle a job whose command has ended.
+fn how_to_settle(recipe: &Value, wrapper: &str) -> String {
+    // Cargo's JSON reply still needs a copy after the delivery is recorded.
+    let reply_open = !recipe["caller_json_policy"].is_null() && recipe["retired"] != true;
+    // The result of such a job is decided: recovery only releases what it holds.
+    if recipe["outputs_given_up"] == true || (!recipe["returned"].is_null() && !reply_open) {
+        format!("`rch jobs recover {wrapper}` settles it and copies nothing")
+    } else {
+        let end = crate::hook::command_without_outputs(recipe)
+            .unwrap_or_else(|| format!("rch jobs recover --without-outputs {wrapper}"));
+        format!(
+            "`rch jobs recover {wrapper}` fetches its outputs. If nobody needs them, \
+             `{end}` ends it without them"
+        )
+    }
 }
 
 fn validate_queued_cancellation(wrapper: &str, reply: &Value) -> Result<()> {
@@ -1145,6 +1186,69 @@ fn visit_job_journals(
     Ok(journal_errors)
 }
 
+/// Which unsettled job of this dispatcher holds `folder` on `worker`, and how
+/// to end it. `attempt` is the asking build's own claim. Another dispatcher's
+/// job is unknown here.
+#[cfg(unix)]
+pub(crate) fn source_folder_holder(
+    directory: &std::path::Path,
+    worker: &str,
+    folder: &str,
+    attempt: &str,
+) -> Option<String> {
+    let mut holder: Option<((bool, u64), DurableJobLease)> = None;
+    visit_job_journals(
+        directory,
+        |lease| {
+            let Some(recipe) = &lease.recovery else {
+                return;
+            };
+            // A build has the folder in its journal before it gets it, so one
+            // that waits for it looks alike. A command that started is sure to
+            // have it. A client that died earlier may have had it.
+            let started = recipe["execution_started"] == true;
+            let rank = (started, lease.heartbeat_unix_ms);
+            if recipe["pair"][0] == folder
+                && recipe["pair"][1] != attempt
+                && recipe["pair_released"] != true
+                && !lease.terminal_acknowledged
+                && lease.worker_id.as_deref() == Some(worker)
+                && (started || owner_presence(&lease) == OwnerPresence::Absent)
+                && holder.as_ref().is_none_or(|(other, _)| *other < rank)
+            {
+                holder = Some((rank, lease));
+            }
+        },
+        |_, _| {},
+    )
+    .ok()?;
+    let ((started, _), lease) = holder?;
+    let wrapper = &lease.identity.local_wrapper_id;
+    let recipe = lease.recovery.as_ref()?;
+    Some(if !started {
+        format!(
+            "Job {wrapper} of this dispatcher asked for the folder, and its client is gone; \
+             `rch jobs recover {wrapper}` settles it"
+        )
+    } else if owner_presence(&lease) != OwnerPresence::Absent {
+        format!(
+            "Job {wrapper} of this dispatcher holds the folder and is not finished; \
+             see `rch jobs show {wrapper}`"
+        )
+    } else if recipe["exit_code"].is_null() {
+        format!(
+            "Job {wrapper} of this dispatcher holds the folder, but its client is gone; \
+             `rch jobs recover {wrapper}` settles it once its command has ended"
+        )
+    } else {
+        format!(
+            "Job {wrapper} of this dispatcher holds the folder: its command has ended, but it is \
+             not settled. {}",
+            how_to_settle(recipe, wrapper)
+        )
+    })
+}
+
 #[cfg(unix)]
 fn job_observation(lease: &DurableJobLease) -> Value {
     json!({
@@ -1460,6 +1564,54 @@ fn emit_job_history(ctx: &OutputContext, command: &str, data: &Value) -> Result<
     Ok(())
 }
 
+/// The daemon keeps retrying an unsettled job by itself and holds its journal
+/// meanwhile, so a busy journal is worth waiting for within the caller's limit.
+#[cfg(unix)]
+async fn recover_without_outputs(
+    ctx: &OutputContext,
+    wrapper_id: &str,
+    timeout: Duration,
+    result_dirs: &[std::path::PathBuf],
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let (code, settled) = loop {
+        let writer = crate::hook::DurableLeaseWriter::load(wrapper_id)?;
+        let lease = writer.snapshot();
+        anyhow::ensure!(
+            lease.recovery.is_some(),
+            "this job has no record of outputs on a worker; use `rch jobs recover {wrapper_id}`"
+        );
+        // A running client holds its journal as well. Waiting for it could give
+        // up what it is about to deliver, so its owner has to ask again.
+        anyhow::ensure!(
+            lease.terminal_acknowledged || owner_presence(&lease) != OwnerPresence::Live,
+            "the client of this job (PID {}) is still running and may deliver its outputs; nothing \
+             was changed. `rch jobs attach {wrapper_id}` waits for it",
+            lease.wrapper_pid
+        );
+        let settlement = within_job_deadline(
+            deadline,
+            "settlement without outputs (use the retained journal for same-id retry)",
+            crate::hook::recover_job_without_outputs(&writer, result_dirs),
+        )
+        .await;
+        match settlement {
+            Err(error)
+                if error.is::<crate::hook::JobJournalBusy>()
+                    && Instant::now() + Duration::from_secs(1) < deadline =>
+            {
+                wait_for_job_poll(deadline).await?;
+            }
+            settlement => break settlement?,
+        }
+    };
+    emit(
+        ctx,
+        "jobs recover",
+        &settled.terminal_job_report(wrapper_id, "recovered", Some(code))?,
+    )
+}
+
 #[cfg(unix)]
 fn emit_result_inspection(
     ctx: &OutputContext,
@@ -1515,6 +1667,17 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             }
         }
     }
+    if let JobsAction::Recover {
+        wrapper_id,
+        timeout_secs,
+        without_outputs: true,
+        without_result_dir,
+        ..
+    } = &action
+    {
+        let timeout = Duration::from_secs((*timeout_secs).min(86400));
+        return recover_without_outputs(ctx, wrapper_id, timeout, without_result_dir).await;
+    }
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
         JobsAction::Pending => {
@@ -1565,6 +1728,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             report["job_result"] = json!(crate::hook::retained_job_result(&lease));
             report["daemon_exit_code"] = json!(crate::hook::recorded_daemon_exit(&lease));
             report["cancelled"] = crate::hook::cancelled_build(&lease).into();
+            crate::hook::report_given_up_outputs(&lease, &mut report);
             return emit(ctx, "jobs show", &report);
         }
         JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,
@@ -1609,9 +1773,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             timeout_secs,
             cargo_json,
             abandon_lost_results: false,
-            daemon_managed: _,
             daemon_local_only,
             daemon_pre_admission,
+            ..
         } => (
             wrapper_id,
             true,
@@ -4003,6 +4167,8 @@ mod tests {
                 Some(JobsAction::Recover {
                     wrapper_id: std::env::var(CHILD_WRAPPER).unwrap(),
                     timeout_secs: if case == "timeout" { 1 } else { 5 },
+                    without_outputs: false,
+                    without_result_dir: Vec::new(),
                     cargo_json: false,
                     abandon_lost_results: false,
                     daemon_managed: None,
@@ -4229,6 +4395,8 @@ mod tests {
                 JobsAction::Recover {
                     wrapper_id,
                     timeout_secs: 5,
+                    without_outputs: false,
+                    without_result_dir: Vec::new(),
                     cargo_json: false,
                     abandon_lost_results: false,
                     daemon_managed: Some(false),
@@ -4633,6 +4801,258 @@ mod tests {
         assert_eq!(report["has_recovery_journal"], true);
         assert_eq!(report["wrapper_stop_requested"], false);
         assert_eq!(lease, before);
+        let wrapper = lease.identity.local_wrapper_id.clone();
+        let next = report["next_step"].as_str().unwrap();
+        for command in [
+            format!("`rch jobs recover {wrapper}`"),
+            format!("`rch jobs recover --without-outputs {wrapper}`"),
+        ] {
+            assert!(next.contains(&command), "{next}");
+        }
+        for decided in [
+            json!({"outputs_given_up": true}),
+            json!({"outputs_given_up": true, "returned": 102}),
+            json!({"returned": 0}),
+        ] {
+            lease.recovery = Some(decided);
+            let report = completed_cancellation_report(&lease, 0);
+            let next = report["next_step"].as_str().unwrap();
+            let settles = format!("`rch jobs recover {wrapper}` settles it and copies nothing");
+            assert!(next.contains(&settles), "{next}");
+            assert!(!next.contains("--without-outputs"), "{next}");
+        }
+        // Its outputs are back, but the JSON reply still needs a copy of them.
+        lease.recovery = Some(json!({"returned": 0, "caller_json_policy": {}}));
+        let report = completed_cancellation_report(&lease, 0);
+        let next = report["next_step"].as_str().unwrap();
+        assert!(next.contains("--without-outputs"), "{next}");
+        lease.recovery = Some(json!({"retired": true}));
+        let report = completed_cancellation_report(&lease, 0);
+        assert_eq!(report["next_step"], Value::Null);
+    }
+
+    #[test]
+    fn a_job_is_ended_without_outputs_only_when_the_caller_says_so() {
+        use clap::Parser;
+
+        let parse = |flags: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["rch", "jobs", "recover"]
+                    .iter()
+                    .chain(flags)
+                    .chain(&["wrapper"]),
+            )
+        };
+        for flags in [
+            &["--without-result-dir", "reports"][..],
+            &["--without-outputs", "--cargo-json"],
+            &["--without-outputs", "--daemon-managed", "false"],
+            &["--without-outputs", "--abandon-lost-results"],
+        ] {
+            assert!(parse(flags).is_err(), "accepted {flags:?}");
+        }
+        for (flags, given_up, dirs) in [
+            (&[][..], false, &[][..]),
+            (&["--without-outputs"], true, &[]),
+            (
+                &[
+                    "--without-outputs",
+                    "--without-result-dir",
+                    "a",
+                    "--without-result-dir",
+                    "b c",
+                ],
+                true,
+                &["a", "b c"],
+            ),
+        ] {
+            let Some(crate::Commands::Jobs {
+                action:
+                    Some(JobsAction::Recover {
+                        wrapper_id,
+                        without_outputs,
+                        without_result_dir,
+                        ..
+                    }),
+            }) = parse(flags).unwrap().command
+            else {
+                panic!("not a recovery: {flags:?}");
+            };
+            assert_eq!(wrapper_id, "wrapper");
+            assert_eq!(without_outputs, given_up);
+            let dirs = dirs
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>();
+            assert_eq!(without_result_dir, dirs);
+        }
+    }
+
+    /// bd-d4out: the refusal of a source folder named nobody, so the caller
+    /// could not tell which job to end, or how.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_refused_source_folder_names_its_holder_and_how_to_end_it() {
+        let live = rch_common::process_identity::current_process_identity().unwrap();
+        let mut gone = live.clone();
+        gone.boot_id = "3f1c2a9e-5b7d-4e2a-9c1f-0a1b2c3d4e5f".into();
+        let job = |heartbeat: u64, client_lives: bool, recipe: Value| {
+            let mut lease = admitted_lease();
+            lease.wrapper_pid = std::process::id();
+            lease.process_birth = Some(if client_lives { &live } else { &gone }.clone());
+            lease.heartbeat_unix_ms = heartbeat;
+            let mut full = json!({
+                "pair": ["/pool/x", "holder"],
+                "pair_released": false,
+                "execution_started": true,
+                "exit_code": null,
+            });
+            let changes = recipe.as_object().unwrap().clone();
+            full.as_object_mut().unwrap().extend(changes);
+            lease.recovery = Some(full);
+            lease
+        };
+        let holder = |leases: &[DurableJobLease]| {
+            let directory = tempfile::tempdir().unwrap();
+            for (index, lease) in leases.iter().enumerate() {
+                std::fs::write(
+                    directory.path().join(format!("{index}.json")),
+                    serde_json::to_vec(lease).unwrap(),
+                )
+                .unwrap();
+            }
+            source_folder_holder(directory.path(), "worker-a", "/pool/x", "asking")
+        };
+        let ended = json!({"exit_code": 0});
+
+        for (lives, recipe, says) in [
+            (false, ended.clone(), "`rch jobs recover --without-outputs"),
+            (false, json!({}), "settles it once its command has ended"),
+            (true, json!({}), "is not finished; see `rch jobs show"),
+            // It copies its outputs right now.
+            (true, ended.clone(), "is not finished; see `rch jobs show"),
+            (
+                false,
+                json!({"exit_code": 0, "outputs_given_up": true}),
+                "settles it and copies nothing",
+            ),
+            // Nobody knows whether it got the folder before its client died.
+            (
+                false,
+                json!({"execution_started": false}),
+                "asked for the folder, and its client is gone",
+            ),
+        ] {
+            let lease = job(7, lives, recipe);
+            let text = holder(std::slice::from_ref(&lease)).unwrap();
+            assert!(text.contains(says), "{text}");
+            assert!(text.contains(&lease.identity.local_wrapper_id), "{text}");
+        }
+
+        let mut settled = job(7, false, ended.clone());
+        settled.acknowledge_terminal(2);
+        let mut elsewhere = job(7, false, ended.clone());
+        elsewhere.worker_id = Some("worker-b".into());
+        let without_recipe = admitted_lease();
+        let others = [
+            settled,
+            elsewhere,
+            without_recipe,
+            job(7, false, json!({"pair": ["/pool/y", "holder"]})),
+            job(7, false, json!({"pair": null})),
+            job(7, false, json!({"pair_released": true})),
+            job(7, true, json!({"pair": ["/pool/x", "asking"]})),
+            // It waits for the folder itself.
+            job(9, true, json!({"execution_started": false})),
+        ];
+        for lease in &others {
+            assert_eq!(holder(std::slice::from_ref(lease)), None, "{lease:?}");
+        }
+        // A build that waited for the folder and lost its client asked for it
+        // later than the job that has it.
+        let newest = job(8, false, ended.clone());
+        let mut all = others.to_vec();
+        all.extend([
+            job(6, false, ended),
+            newest.clone(),
+            job(10, false, json!({"execution_started": false})),
+        ]);
+        let text = holder(&all).unwrap();
+        assert!(text.contains(&newest.identity.local_wrapper_id), "{text}");
+        assert!(text.contains("holds the folder"), "{text}");
+    }
+
+    /// A running client keeps its journal busy, just as the daemon's own retry
+    /// does. Only the retry is worth waiting for: a client that ends meanwhile
+    /// may have failed to deliver outputs that its owner still wants.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn outputs_are_not_given_up_while_the_client_runs() {
+        const CHILD: &str = "RCH_TEST_LIVE_CLIENT_ROOT";
+        const TEST: &str = "commands::jobs::tests::outputs_are_not_given_up_while_the_client_runs";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, root.path())
+                    .env("RCH_STATE_HOME", root.path().join("state"))
+                    .env("RCH_CONFIG_DIR", root.path().join("config"))
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("the refusal waited for the client")
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let journals = default_job_lease_directory();
+        assert!(journals.starts_with(std::env::var_os(CHILD).unwrap()));
+        let ctx = OutputContext::new(crate::ui::context::OutputConfig::default());
+        // This process is the client: its writer holds the journal.
+        let client =
+            crate::hook::DurableLeaseWriter::create_in(&journals, "cargo build", true, false)
+                .unwrap();
+        client
+            .admit(42, &rch_common::WorkerId::new("worker-a"))
+            .unwrap();
+        client
+            .set_recovery(json!({"execution_started": true}))
+            .unwrap();
+        let wrapper = client.snapshot().identity.local_wrapper_id;
+        let path = journals.join(format!("{wrapper}.json"));
+        let journal = std::fs::read(&path).unwrap();
+        let error = recover_without_outputs(&ctx, &wrapper, Duration::from_secs(600), &[])
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("is still running"), "{error}");
+        assert!(
+            error.contains(&format!("rch jobs attach {wrapper}")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), journal);
+
+        // The client is gone, and something else holds the journal for now.
+        let mut lease = client.snapshot();
+        lease.process_birth.as_mut().unwrap().boot_id =
+            "3f1c2a9e-5b7d-4e2a-9c1f-0a1b2c3d4e5f".into();
+        lease.boot_id = lease
+            .process_birth
+            .as_ref()
+            .map(|birth| birth.boot_id.clone());
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        let started = Instant::now();
+        let error = recover_without_outputs(&ctx, &wrapper, Duration::from_secs(3), &[])
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::hook::JobJournalBusy>(), "{error:#}");
+        assert!(started.elapsed() >= Duration::from_secs(1), "it gave up");
+        drop(client);
     }
 
     #[test]

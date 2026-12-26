@@ -2601,6 +2601,7 @@ rch jobs pending                              # find wrappers still awaiting set
 rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
+rch jobs recover --without-outputs <wrapper-id> # end a finished job, copy nothing
 rch jobs forget <wrapper-id>                   # retire an eligible phantom build
 ```
 
@@ -2611,6 +2612,30 @@ recorded endpoint is unavailable, the job remains unresolved; another daemon's
 missing history cannot settle it. `rch jobs --json` exposes the address as
 `data.jobs[].lease.daemon_socket_path`. Each daemon's background recovery and history
 maintenance leave other daemons' leases alone.
+
+#### Ending a finished job without its outputs
+
+A job keeps its source folder on the worker until its outputs are back. If they
+cannot come back, for example because the disk here is too small for them, every
+later build that needs the folder is refused there. The refusal names the job
+that holds it, if that job was started from this machine.
+`rch jobs recover --without-outputs <wrapper-id>` ends the job without copying
+anything, and the folder is free for the next build.
+
+If the `--result-dest` directory itself is gone, use `--abandon-lost-results`
+instead (see above). It checks the loss and keeps staged evidence, while
+`--without-outputs` discards what was staged. When RCH cannot prove the loss, for
+example because the parent directory is gone too, `--without-outputs` still ends
+the job.
+
+It changes nothing while the command or its `rch` process still runs. Result
+directories declared with `--result-dir` stay protected: name each one with
+`--without-result-dir DIR` to give it up too. The job then ends with exit code
+102, because something did not come back. `--json` reports the command's own
+status as `command_exit_code`, next to `"outputs_given_up": true`. A later
+recovery, also the daemon's own, copies nothing either. If a build's outputs were
+delivered and only the copy for its caller's Cargo JSON failed, the job ends with
+the build's own status.
 
 #### Inspecting one job without waiting
 

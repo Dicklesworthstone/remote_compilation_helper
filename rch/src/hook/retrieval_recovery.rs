@@ -141,6 +141,11 @@ pub(crate) struct RecoveryRecipe {
     /// there is not a delivery failure. Older journals keep the rejection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     program_run: bool,
+    /// The job's owner does not need its outputs (bd-d4out). Written only after
+    /// the command has ended. Every later recovery, also the daemon's own,
+    /// then settles the job without copying anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outputs_given_up: bool,
     /// Persisted before execution: a successful captured build cannot publish
     /// until its complete, same-attempt Cargo receipt supplies the output set.
     #[serde(default)]
@@ -734,6 +739,13 @@ struct InitialJobDelivery<'a> {
     terminal: bool,
 }
 
+/// The complete command that ends a job without its outputs, for a message that
+/// has only the job's journal. `None` if this version cannot read the record.
+pub(crate) fn command_without_outputs(recipe: &serde_json::Value) -> Option<String> {
+    let recipe = publication_state::decode_without_progress(recipe.clone()).ok()?;
+    Some(recipe.without_outputs_command())
+}
+
 /// A dead wrapper need not have written an initial job result. Show the
 /// separate decision only on its own acknowledged, failed delivery.
 pub(crate) fn abandoned_result_destination(lease: &DurableJobLease) -> Option<&'static str> {
@@ -900,6 +912,7 @@ impl RecoveryRecipe {
             || self.sources_released
             || self.retired
             || self.returned.is_some()
+            || self.outputs_given_up
             || !self
                 .phases
                 .iter()
@@ -1360,8 +1373,10 @@ impl RecoveryRecipe {
     }
 
     fn retain_staging_evidence(&self) -> bool {
-        (self.retained_root.is_some() && !self.successful_delivery_complete())
-            || self.retain_failed_delivery_evidence()
+        // A half-finished copy of outputs that nobody needs is no evidence.
+        !self.outputs_given_up
+            && ((self.retained_root.is_some() && !self.successful_delivery_complete())
+                || self.retain_failed_delivery_evidence())
     }
 
     fn staging_release_pending(&self) -> bool {
@@ -1369,6 +1384,57 @@ impl RecoveryRecipe {
             && self.staging_ownership.is_some()
             && !self.staging_released
             && !self.retain_staging_evidence()
+    }
+
+    /// The declared result directories that have not come back.
+    fn undelivered_result_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.phases
+            .iter()
+            .filter(|phase| !phase.complete && phase.missing_result.is_none())
+            .filter_map(|phase| phase.result_dir.as_ref())
+    }
+
+    /// The complete command that ends this job without its outputs. A result
+    /// folder that is provably lost has its own command (bd-lvm60): it records
+    /// that loss and keeps what was staged.
+    fn without_outputs_command(&self) -> String {
+        if self.lost_result_destination().is_some() {
+            return format!(
+                "rch jobs recover {} --abandon-lost-results",
+                self.wrapper_id
+            );
+        }
+        let mut command = String::from("rch jobs recover --without-outputs ");
+        for directory in self.undelivered_result_dirs() {
+            command.push_str("--without-result-dir ");
+            command.push_str(&shell_escape::escape(directory.to_string_lossy()));
+            command.push(' ');
+        }
+        command + &self.wrapper_id
+    }
+
+    /// What a job ends with whose outputs nobody needs. Whatever did not come
+    /// back is still a missing delivery. Only a command that owed nothing more
+    /// ends with its own status; the journal keeps that status in any case.
+    fn exit_without_outputs(&self, command_exit: i32) -> i32 {
+        // As in normal recovery, a failed command owes only its declared
+        // result directories and a coverage report that it did write. Nobody
+        // may have looked yet whether it wrote one.
+        let coverage = self
+            .go_coverage_capture
+            .as_ref()
+            .is_some_and(|capture| capture.present() != Some(false));
+        let undelivered = self.phases.iter().any(|phase| {
+            !phase.complete
+                && (command_exit == 0
+                    || phase.result_dir.is_some()
+                    || (coverage && phase.name == "project"))
+        });
+        if undelivered {
+            EXIT_ARTIFACT_TRANSFER_FAILED
+        } else {
+            command_exit
+        }
     }
 }
 
@@ -2468,6 +2534,7 @@ impl RecoverySession {
             allow_foreign: false,
             package_archive: false,
             program_run: false,
+            outputs_given_up: false,
             cargo_output_capture: None,
             build_system_output_capture: None,
             go_coverage_capture: None,
@@ -2812,6 +2879,7 @@ impl RecoverySession {
             allow_foreign: foreign_artifact_gate_disabled(),
             package_archive: sync_back_verified_zero_package_archives(Some(0), command),
             program_run: rch_common::patterns::is_cargo_run_invocation(command),
+            outputs_given_up: false,
             cargo_output_capture,
             build_system_output_capture: (!WorkerPlatform::from_worker(worker).is_windows())
                 .then(|| BuildSystemOutputDiscovery::for_command(kind, command))
@@ -2954,10 +3022,21 @@ impl RecoverySession {
     }
 
     fn verify_result_destination(&self) -> anyhow::Result<()> {
-        if let Some(destination) = &self.recipe.result_destination {
-            destination.verify()?;
+        let Some(destination) = &self.recipe.result_destination else {
+            return Ok(());
+        };
+        let verified = destination.verify();
+        if self.recipe.exit_code.is_none() {
+            return verified;
         }
-        Ok(())
+        // Such a folder may never be the recorded one again (bd-lvm60).
+        verified.with_context(|| {
+            format!(
+                "the outputs of this job cannot be copied to its result folder. If nobody needs \
+                 them, `{}` ends the job without them",
+                self.recipe.without_outputs_command()
+            )
+        })
     }
 
     fn persist(&self) -> anyhow::Result<()> {
@@ -3584,12 +3663,12 @@ impl RecoverySession {
             caller_parent.starts_with(&local_root),
             "caller Cargo target root escapes its verified output phase"
         );
-        let caller_root = caller_parent.join(format!(
-            ".rch-delivered-{}-{}",
-            self.recipe.wrapper_id,
-            uuid::Uuid::new_v4(),
-        ));
-        std::fs::create_dir(&caller_root)?;
+        // Removed again unless the copy is complete. On a full disk every later
+        // recovery would otherwise add a partial copy that no record names.
+        let unfinished = tempfile::Builder::new()
+            .prefix(&format!(".rch-delivered-{}-", self.recipe.wrapper_id))
+            .tempdir_in(&caller_parent)?;
+        let caller_root = unfinished.path().to_owned();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3680,13 +3759,18 @@ impl RecoverySession {
         delivery.read(receipt)?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.caller_delivery = Some(delivery);
+        // Kept from here on: a failed write can still have reached the journal.
+        let _ = unfinished.keep();
         self.writer.set_recovery(next_recipe.storage_value()?)?;
         self.recipe = next_recipe;
         Ok(projected.stdout)
     }
 
     async fn prepare_caller_delivery(&mut self) -> anyhow::Result<()> {
-        if self.recipe.caller_json_policy.is_some() && self.recipe.returned == Some(0) {
+        if self.recipe.caller_json_policy.is_some()
+            && self.recipe.returned == Some(0)
+            && !self.recipe.outputs_given_up
+        {
             self.caller_cargo_json().await?;
         }
         Ok(())
@@ -4518,6 +4602,8 @@ impl RecoverySession {
     /// into deletion authority from its current path, contents or permissions.
     fn prepare_staging(&mut self, index: usize) -> anyhow::Result<()> {
         let stage = self.stage(index);
+        // First, for its error: that one also says how the job can end.
+        self.verify_result_destination()?;
         if let Some(destination) = &self.recipe.result_destination {
             destination.verify_separate_from(&stage)?;
         }
@@ -4674,6 +4760,12 @@ impl RecoverySession {
             .max(current.retrieval_min_free_bytes);
         self.persist_next_recipe(next)
     }
+
+    /// The complete command that ends this job without its outputs.
+    pub(crate) fn without_outputs_command(&self) -> String {
+        self.recipe.without_outputs_command()
+    }
+
     pub(crate) fn staging_pipeline(
         &mut self,
         name: &str,
@@ -5857,10 +5949,35 @@ impl RecoverySession {
         );
         #[cfg(unix)]
         {
+            // The owner may have removed the half-finished copy already to make
+            // room, or its volume is gone. Nothing is left to discard here, and
+            // the job must not stay open for that (bd-d4out).
+            let gone = durable.recipe.outputs_given_up
+                && evidence
+                    .base
+                    .join(&durable.recipe.identity)
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if gone {
+                let mut next = durable.recipe.clone();
+                next.staging_released = true;
+                writer.set_recovery(next.storage_value()?)?;
+                self.recipe = next;
+                return ownership.verify();
+            }
             let held = HeldRetrievalStage::open(&durable.recipe, evidence)
                 .context("retired retrieval stage is not its original directory")?;
             let resolved =
                 output_lock_root_identity(&evidence.base.join(&durable.recipe.identity))?;
+            // The result folder was resolved when the job began. If a file or a
+            // broken link stands in its place now, that path still says where
+            // it was, and the job must not stay open for it (bd-d4out).
+            let unusable_result_folder = durable
+                .recipe
+                .result_destination
+                .as_ref()
+                .filter(|_| durable.recipe.outputs_given_up)
+                .map(JobResultDestination::root);
             for protected in std::iter::once(durable.recipe.project_root.as_path())
                 .chain(
                     durable
@@ -5892,8 +6009,12 @@ impl RecoverySession {
                         .chain(std::iter::once(delivery.output_root.as_path()))
                 }))
             {
+                let place = match output_lock_root_identity(protected) {
+                    Err(_) if unusable_result_folder == Some(protected) => protected.to_owned(),
+                    place => place?,
+                };
                 anyhow::ensure!(
-                    !output_lock_root_identity(protected)?.starts_with(&resolved),
+                    !place.starts_with(&resolved),
                     "retired retrieval stage contains caller outputs or retained receipts"
                 );
             }
@@ -6021,7 +6142,9 @@ impl RecoverySession {
             if let Some(pair) = pair.as_mut() {
                 pair.ensure_held()?;
             }
-            if self.recipe.caller_json_policy.is_some() {
+            // Compiler messages belong to the outputs. A lost log must not keep
+            // the folder of a job whose owner does not want them (bd-d4out).
+            if self.recipe.caller_json_policy.is_some() && !self.recipe.outputs_given_up {
                 let pipeline = self.completion_pipeline(
                     TransferPipeline::new(
                         self.recipe.project_root.clone(),
@@ -6111,6 +6234,11 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
     // Structural validation only: an unavailable output root must not prevent
     // cancellation or retirement of a job that has not exposed any outputs.
     // Publication rechecks the original physical root before every write.
+    anyhow::ensure!(
+        !recipe.outputs_given_up
+            || (recipe.prepared && recipe.execution_started && recipe.source_sync.is_none()),
+        "outputs were given up for a command that never started"
+    );
     recipe.validate_result_destination_contract()?;
     recipe.validate_fresh_job_results_contract()?;
     recipe.validate_cargo_retrieval_policy()?;
@@ -6522,6 +6650,107 @@ pub(crate) async fn recover_job(
     Ok((exit, owned))
 }
 
+/// End a job whose command has finished without copying its outputs (bd-d4out).
+/// The worker's source folder and claim are released as after any other
+/// recovery. `result_dirs` names the declared result directories that the
+/// owner gives up as well.
+pub(crate) async fn recover_job_without_outputs(
+    writer: &DurableLeaseWriter,
+    result_dirs: &[PathBuf],
+) -> anyhow::Result<(i32, DurableLeaseWriter)> {
+    // Also installs the timing scale for the worker's answer below.
+    crate::config::load_config()?;
+    let owned = recovery_owner::claim_journal(writer).await?;
+    give_up_outputs(&owned, result_dirs).await?;
+    let exit = Box::pin(recover_owned_job(&owned, false)).await?;
+    owned
+        .recovery_ownership
+        .as_ref()
+        .context("recovery has no journal owner")?
+        .verify()?;
+    Ok((exit, owned))
+}
+
+/// Record that the owner does not need the outputs, once the command is known
+/// to have ended. From then on no recovery of this job copies any.
+async fn give_up_outputs(
+    writer: &DurableLeaseWriter,
+    result_dirs: &[PathBuf],
+) -> anyhow::Result<()> {
+    let mut session = RecoverySession {
+        recipe: load_recipe(writer)?,
+        writer: writer.clone(),
+    };
+    let named = result_dirs
+        .iter()
+        .map(|directory| {
+            let directory =
+                crate::hook::normalize_repository_relative_path("result directory", directory)?;
+            anyhow::ensure!(
+                session
+                    .recipe
+                    .phases
+                    .iter()
+                    .any(|phase| phase.result_dir.as_ref() == Some(&directory)),
+                "this job has no declared result directory '{}'; nothing was changed",
+                directory.display()
+            );
+            Ok(directory)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let recipe = &session.recipe;
+    let delivered = recipe.returned.is_some() || recipe.phases.iter().all(|phase| phase.complete);
+    // Cargo's JSON reply is made after that, from the compiler log on the worker
+    // and a private copy of the outputs. Both can fail until the job is retired.
+    let reply_open = recipe.caller_json_policy.is_some() && !recipe.retired;
+    // These settle without copying anything, so there is nothing to give up.
+    if writer.snapshot().terminal_acknowledged
+        || recipe.outputs_given_up
+        || recipe.source_sync.is_some()
+        || recipe.source_cancellation_settled.is_some()
+        || !recipe.execution_started
+        || (delivered && !reply_open)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        recipe
+            .undelivered_result_dirs()
+            .all(|directory| named.contains(directory)),
+        "this job declared result directories that have not come back; nothing was changed. \
+         `rch jobs recover {}` tries to fetch them. To give them up as well, use `{}`",
+        recipe.wrapper_id,
+        recipe.without_outputs_command()
+    );
+    if recipe.exit_code.is_none() && recipe.returned.is_none() {
+        let worker = recipe.worker.clone();
+        let pipeline = session.completion_pipeline(TransferPipeline::new(
+            recipe.project_root.clone(),
+            "recovery".into(),
+            recipe.identity.clone(),
+            recipe.transfer.clone(),
+        ));
+        if read_dead_job_completion(&pipeline, &worker)
+            .await?
+            .is_none()
+        {
+            return Err(
+                anyhow::Error::new(rch_common::job_recovery::WorkerSettlementPending).context(
+                    format!(
+                        "worker {} has no record that the command of this job has ended, so its \
+                         source folder stays reserved; nothing was changed. If the command is \
+                         gone, `rch jobs recover {}` settles the job",
+                        worker.id, session.recipe.wrapper_id
+                    ),
+                ),
+            );
+        }
+    }
+    let mut next_recipe = session.recipe.clone();
+    next_recipe.outputs_given_up = true;
+    session.persist_next_recipe(next_recipe)
+}
+
 /// Complete only local daemon accounting after all worker obligations have
 /// already settled. The daemon may admit this operation while a worker is
 /// offline or explicitly disabled, so no worker recovery path is reachable.
@@ -6591,7 +6820,7 @@ async fn recover_owned_job(
             recipe: load_recipe(writer)?,
             writer: writer.clone(),
         };
-        if session.recipe.returned.is_none() {
+        if session.recipe.returned.is_none() && !session.recipe.outputs_given_up {
             session.apply_retrieval_config(&config.transfer)?;
         }
     }
@@ -7009,6 +7238,7 @@ async fn recover_owned_job_until_retired(
     // it advertises no successful artifact or SDK evidence to borrow.
     let retained_cargo_evidence = if session.recipe.exit_code == Some(0)
         && session.recipe.returned.is_none_or(|exit| exit == 0)
+        && !session.recipe.outputs_given_up
     {
         session.retained_cargo_artifact_evidence()?
     } else {
@@ -7162,6 +7392,12 @@ async fn recover_owned_job_until_retired(
         session.abandon_lost_results(loss)?;
         session.retire_returned_holding(Some(sources), pair).await?;
         return Ok(EXIT_ARTIFACT_TRANSFER_FAILED);
+    }
+    if session.recipe.outputs_given_up {
+        let exit = session.recipe.exit_without_outputs(exit);
+        session.returned(exit)?;
+        session.retire_returned_holding(Some(sources), pair).await?;
+        return Ok(exit);
     }
     let command_exit = exit;
     let mut rejected_go_coverage = false;
@@ -14009,6 +14245,104 @@ func TestValue(t *testing.T) {{
         assert!(retained_job_result(&refused).is_none());
     }
 
+    /// bd-lvm60: the owner of a dead job removed its `--result-dest` folder. No
+    /// outputs may go anywhere else, but the job must have a way to its end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_whose_result_folder_is_gone_can_end_without_its_outputs() {
+        // What stands at the folder's path when the job ends. The last two
+        // cannot be resolved as a folder, which kept the job open for good.
+        for in_its_place in ["nothing", "a file", "a broken link"] {
+            let (_source, _stage, output, mut session) = mapped_result_fixture();
+            // Only a stage that this job created is its own to discard.
+            session.recipe.identity.push_str("-own");
+            session.prepare_staging(0).unwrap();
+            session.starting_execution().unwrap();
+            let results = output.path().to_owned();
+            let moved = results.with_extension("moved-away");
+            std::fs::rename(&results, &moved).unwrap();
+            // While the command may still run, there is nothing to give up yet.
+            let early = format!("{:#}", session.verify_result_destination().unwrap_err());
+            assert!(
+                early.starts_with("mapped result root disappeared"),
+                "{early}"
+            );
+
+            session.completed(7).unwrap();
+            // The outputs are staged before they are published, so the caller sees
+            // the first of these two. Both say what is wrong and what helps.
+            let pipeline = TransferPipeline::new(
+                session.recipe.project_root.clone(),
+                "without-a-result-folder".into(),
+                session.recipe.identity.clone(),
+                session.recipe.transfer.clone(),
+            );
+            let wrapper = session.writer.wrapper_id();
+            for (replaced, command, problem) in [
+                (
+                    false,
+                    format!("`rch jobs recover {wrapper} --abandon-lost-results`"),
+                    "mapped result root disappeared",
+                ),
+                // Another folder in its place is no proof of a loss, so that
+                // command would refuse. The job still needs a way out.
+                (
+                    true,
+                    format!(
+                        "`rch jobs recover --without-outputs --without-result-dir reports {wrapper}`"
+                    ),
+                    "mapped result root identity",
+                ),
+            ] {
+                if replaced {
+                    std::fs::create_dir(&results).unwrap();
+                }
+                let staged = session.staging_pipeline("result:reports", &pipeline);
+                let published = session.publish("result:reports").await;
+                assert_eq!(command, format!("`{}`", session.without_outputs_command()));
+                for refused in [staged.map(drop), published] {
+                    let refused = format!("{:#}", refused.unwrap_err());
+                    assert!(refused.contains(&command), "{refused}");
+                    assert!(refused.contains(problem), "{refused}");
+                }
+            }
+
+            give_up_outputs(&session.writer, &["reports".into()])
+                .await
+                .unwrap();
+            let mut session = reload_publication(&session);
+            assert!(session.recipe.outputs_given_up);
+            // An ordinary recovery, also the daemon's own, now finishes the job. It
+            // must not stop to ask again because the folder is provably gone.
+            std::fs::rename(&results, results.with_extension("replacement")).unwrap();
+            assert_eq!(session.recipe.lost_result_destination(), None);
+            let nowhere = results.with_extension("nowhere");
+            match in_its_place {
+                "a file" => std::fs::write(&results, b"not a folder").unwrap(),
+                "a broken link" => std::os::unix::fs::symlink(&nowhere, &results).unwrap(),
+                _ => {}
+            }
+            let exit = session.recipe.exit_without_outputs(7);
+            assert_eq!(exit, EXIT_ARTIFACT_TRANSFER_FAILED);
+            session.returned(exit).unwrap();
+            // The worker's part ran in `a_job_ended_without_outputs_leaves_…`.
+            session.sources_released().unwrap();
+            session
+                .retired()
+                .unwrap_or_else(|error| panic!("{in_its_place}: {error:#}"));
+            assert!(session.recipe.staging_released, "{in_its_place}");
+            assert!(!session.stage(0).exists(), "{in_its_place}");
+            // Nothing may be changed in the old place, or appear there.
+            match in_its_place {
+                "a file" => assert_eq!(std::fs::read(&results).unwrap(), b"not a folder"),
+                "a broken link" => assert_eq!(std::fs::read_link(&results).unwrap(), nowhere),
+                _ => assert!(results.symlink_metadata().is_err()),
+            }
+            assert!(!nowhere.exists());
+            assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn mapped_results_publish_failed_job_outputs_and_reopen_without_touching_checkout() {
         let (_source, _stage, output, mut session) = mapped_result_fixture();
@@ -16847,6 +17181,55 @@ func TestValue(t *testing.T) {{
         }
     }
 
+    /// bd-d4out: Cargo's JSON reply needs a copy of its own after the delivery
+    /// is recorded. Where that copy failed, for example on a full disk, the job
+    /// stayed open for good, also after its owner had given up its outputs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delivered_build_can_end_without_its_json_reply() {
+        let _guard = test_guard!();
+        let (_directory, mut session) = caller_delivery_fixture(true, false);
+        session.publish("project").await.unwrap();
+        session.returned(0).unwrap();
+        // The first of two files can be copied, the second cannot.
+        std::fs::write(session.stage(0).join("target/lean/helper"), b"changed").unwrap();
+        // The worker's part is a unit input here.
+        session.persist_tree_retirement(Some(true)).unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        let target = session.recipe.project_root.join("target");
+        let entries = || {
+            std::fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = entries();
+        for _ in 0..2 {
+            let mut recovered = reload_publication(&session);
+            let error = format!("{:#}", recovered.retire_returned().await.unwrap_err());
+            assert!(error.contains("changed before stdout delivery"), "{error}");
+            // A partial copy would use up the room that the next attempt needs.
+            assert_eq!(entries(), before);
+        }
+
+        give_up_outputs(&session.writer, &[]).await.unwrap();
+        let mut session = reload_publication(&session);
+        assert!(session.recipe.outputs_given_up);
+        session.retire_returned().await.unwrap();
+        let journal = load_recipe(&session.writer).unwrap();
+        assert!(journal.retired && journal.staging_released);
+        // The outputs themselves had arrived, so the job ends with its own status.
+        assert_eq!(journal.returned, Some(0));
+        assert_eq!(entries(), before);
+        for name in ["app", "helper"] {
+            assert_eq!(
+                std::fs::read(target.join("lean").join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn caller_cargo_delivery_without_legacy_stage_requires_original_shared_bytes() {
@@ -18762,6 +19145,62 @@ func TestValue(t *testing.T) {{
         }
     }
 
+    /// bd-d4out: outputs are given up when they do not fit, so their owner may
+    /// remove the half-finished copy first, or the volume it was on is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_without_outputs_ends_without_its_local_copy() {
+        let _guard = test_guard!();
+        for (given_up, lost, replaced, settles) in [
+            (true, "stage", false, true),
+            (true, "base", false, true),
+            // Somebody else's folder at the old path is not a missing one.
+            (true, "stage", true, false),
+            (false, "stage", false, false),
+        ] {
+            let case = format!("given up: {given_up}, lost: {lost}, replaced: {replaced}");
+            let (directory, mut session) = retired_staging_crash_fixture().await;
+            let mut next = session.recipe.clone();
+            next.outputs_given_up = given_up;
+            session.persist_next_recipe(next).unwrap();
+            let writer = session.writer.clone();
+            let base = session.recipe.staging_ownership.as_ref().unwrap();
+            let base = base.base.clone();
+            let gone = match lost {
+                "stage" => base.join(&session.recipe.identity),
+                _ => base,
+            };
+            std::fs::rename(&gone, directory.join("moved-away")).unwrap();
+            if replaced {
+                std::fs::create_dir(&gone).unwrap();
+                std::fs::write(gone.join("unrelated"), b"not ours").unwrap();
+            }
+            let outcome = crate::hook::after_gate_release(|| {
+                Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+                    let response = serde_json::json!({
+                        "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                        "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+                    });
+                    Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+                }))
+            })
+            .await;
+            assert_eq!(gone.exists(), replaced, "{case}");
+            if replaced {
+                assert_eq!(std::fs::read(gone.join("unrelated")).unwrap(), b"not ours");
+            }
+            if settles {
+                assert_eq!(outcome.unwrap(), 0, "{case}");
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(error.is::<LocalRetirementPending>(), "{case}: {error:#}");
+            }
+            assert_eq!(writer.snapshot().terminal_acknowledged, settles, "{case}");
+            let released = load_recipe(&writer).unwrap().staging_released;
+            assert_eq!(released, settles, "{case}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn retired_staging_cleanup_preserves_an_ordinary_replacement_and_legacy_stage() {
@@ -20346,6 +20785,37 @@ esac
         acknowledged(&owned);
     }
 
+    /// Record a real process that has ended as the job's client.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn client_dies_while_its_command_runs(writer: &DurableLeaseWriter) {
+        use rch_common::process_identity::{
+            OwnerPresence, ProcessObservation, observe_process, owner_presence,
+        };
+        use std::process::Stdio;
+
+        let mut wrapper = std::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = wrapper.id();
+        let observation = observe_process(pid);
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        let ProcessObservation::Present(birth) = observation else {
+            panic!("fixture wrapper has no precise process identity: {observation:?}");
+        };
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = pid;
+            lease.process_birth = Some(birth.clone());
+            lease.phase = "execute".into();
+        }
+        writer.persist().unwrap();
+        assert_eq!(owner_presence(pid, Some(&birth)), OwnerPresence::Absent);
+    }
+
     /// A real local wrapper dies; the isolated SSH-process fixture supplies
     /// worker observations. This exercises detached recovery's production
     /// entry point, not a live SSH worker or a compiler execution.
@@ -20353,11 +20823,7 @@ esac
     #[tokio::test]
     async fn dead_execute_wrapper_waits_for_worker_settlement_without_retirement() {
         use rch_common::job_recovery::WorkerSettlementPending;
-        use rch_common::process_identity::{
-            OwnerPresence, ProcessObservation, observe_process, owner_presence,
-        };
         use std::os::unix::fs::PermissionsExt;
-        use std::process::Stdio;
 
         const CHILD: &str = "RCH_TEST_PENDING_RECOVERY_ROOT";
         const TEST: &str = concat!(
@@ -20433,27 +20899,7 @@ esac
         writer
             .set_recovery(serde_json::to_value(&recipe).unwrap())
             .unwrap();
-        let mut wrapper = std::process::Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = wrapper.id();
-        let observation = observe_process(pid);
-        wrapper.kill().unwrap();
-        wrapper.wait().unwrap();
-        let ProcessObservation::Present(birth) = observation else {
-            panic!("fixture wrapper has no precise process identity: {observation:?}");
-        };
-        {
-            let mut lease = writer.lease.lock().unwrap();
-            lease.wrapper_pid = pid;
-            lease.process_birth = Some(birth.clone());
-            lease.phase = "execute".into();
-        }
-        writer.persist().unwrap();
-        assert_eq!(owner_presence(pid, Some(&birth)), OwnerPresence::Absent);
+        client_dies_while_its_command_runs(&writer);
         let before = writer.snapshot();
         let journal = std::fs::read(&writer.path).unwrap();
         for (mode, pending, calls) in [
@@ -20502,8 +20948,8 @@ esac
         mapped.completed(17).unwrap();
         {
             let mut lease = mapped.writer.lease.lock().unwrap();
-            lease.wrapper_pid = pid;
-            lease.process_birth = Some(birth);
+            lease.wrapper_pid = before.wrapper_pid;
+            lease.process_birth = before.process_birth.clone();
         }
         mapped.writer.persist().unwrap();
         std::fs::rename(output.path(), output.path().with_extension("retained")).unwrap();
@@ -20528,6 +20974,475 @@ esac
         );
         assert_eq!(std::fs::read(root.join("calls")).unwrap(), b"completion\n");
         assert_eq!(std::fs::read(&owned.path).unwrap(), before);
+    }
+
+    fn undelivered_phase(name: &str, result_dir: Option<&str>) -> RecoveryPhase {
+        RecoveryPhase {
+            name: name.into(),
+            local: "/unused/caller".into(),
+            remote: "/data/projects/source-recovery".into(),
+            patterns: Vec::new(),
+            result_dir: result_dir.map(PathBuf::from),
+            custom_target: false,
+            output_gate: false,
+            cargo_outputs: None,
+            native_outputs: None,
+            baseline: BTreeMap::new(),
+            published: BTreeMap::new(),
+            pending: None,
+            publication_journal: None,
+            uploaded: BTreeMap::new(),
+            complete: false,
+            missing_result: None,
+        }
+    }
+
+    /// bd-d4out: leaving outputs behind is a missing delivery whenever normal
+    /// recovery would have owed them, and never changes the command's status.
+    #[test]
+    fn a_job_ended_without_outputs_reports_what_it_still_owed() {
+        let build = || undelivered_phase("project", None);
+        let reports = || undelivered_phase("result:reports", Some("reports"));
+        let done = |mut phase: RecoveryPhase| {
+            phase.complete = true;
+            phase
+        };
+        for (command, phases, expected) in [
+            (0, vec![build()], EXIT_ARTIFACT_TRANSFER_FAILED),
+            (
+                0,
+                vec![done(build()), reports()],
+                EXIT_ARTIFACT_TRANSFER_FAILED,
+            ),
+            (0, vec![done(build()), done(reports())], 0),
+            // A failed command returns no build outputs anyway.
+            (101, vec![build()], 101),
+            (101, vec![build(), done(reports())], 101),
+            (101, vec![build(), reports()], EXIT_ARTIFACT_TRANSFER_FAILED),
+        ] {
+            let (_directory, writer, _worker) = preparation_fixture();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer,
+            };
+            session.recipe.prepared = true;
+            session.recipe.execution_started = true;
+            session.recipe.phases = phases;
+            session.recipe.outputs_given_up = true;
+            session.completed(command).unwrap();
+            assert_eq!(
+                session.recipe.exit_without_outputs(command),
+                expected,
+                "command {command}"
+            );
+            session.returned(expected).unwrap();
+            let journal = load_recipe(&session.writer).unwrap();
+            assert_eq!(journal.returned, Some(expected));
+            assert_eq!(journal.exit_code, Some(command));
+            let mut report = serde_json::json!({});
+            crate::hook::report_given_up_outputs(&session.writer.snapshot(), &mut report);
+            assert_eq!(
+                report,
+                serde_json::json!({"outputs_given_up": true, "command_exit_code": command})
+            );
+        }
+
+        let (_directory, writer, _worker) = retained_preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.phases = vec![build()];
+        // A failed `go test` can still have written the coverage report that
+        // its caller asked for. The client may have died before it looked.
+        for (outcome, expected) in [
+            (serde_json::json!(null), EXIT_ARTIFACT_TRANSFER_FAILED),
+            (
+                serde_json::json!({"state": "present", "exit": 1}),
+                EXIT_ARTIFACT_TRANSFER_FAILED,
+            ),
+            (serde_json::json!({"state": "absent", "exit": 1}), 1),
+        ] {
+            recipe.go_coverage_capture = Some(
+                serde_json::from_value(
+                    serde_json::json!({"token": "a".repeat(32), "outcome": outcome}),
+                )
+                .unwrap(),
+            );
+            assert_eq!(recipe.exit_without_outputs(1), expected, "{outcome}");
+        }
+
+        // A half-finished local copy is evidence only while somebody wants it.
+        recipe.go_coverage_capture = None;
+        assert!(recipe.retain_staging_evidence());
+        recipe.outputs_given_up = true;
+        assert!(!recipe.retain_staging_evidence());
+    }
+
+    /// The command that the refusal names must carry every declared result
+    /// directory that is still missing. Nothing here may reach the worker.
+    #[tokio::test]
+    async fn declared_results_are_given_up_only_by_name() {
+        let _guard = test_guard!();
+        let (_directory, writer, _worker) = preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(0);
+        recipe.phases = vec![
+            undelivered_phase("project", None),
+            undelivered_phase("result:reports", Some("reports")),
+            undelivered_phase("result:out/my shards", Some("out/my shards")),
+        ];
+        let mut arrived = undelivered_phase("result:logs", Some("logs"));
+        arrived.complete = true;
+        recipe.phases.push(arrived);
+        writer
+            .set_recovery(recipe.storage_value().unwrap())
+            .unwrap();
+        let before = std::fs::read(&writer.path).unwrap();
+        let complete_command = format!(
+            "`rch jobs recover --without-outputs --without-result-dir reports \
+             --without-result-dir 'out/my shards' {}`",
+            writer.wrapper_id()
+        );
+        // Other messages have only the stored record. Once a delivery has begun,
+        // its progress is in a file that only the owner of the job may read.
+        let mut stored = recipe.storage_value().unwrap();
+        let begun = stored["phases"][1].as_object_mut().unwrap();
+        for field in ["baseline", "published", "pending"] {
+            begun.remove(field).unwrap();
+        }
+        let head = [0_u8; 32];
+        begun.insert(
+            "publication_journal".into(),
+            serde_json::json!({
+                "version": 1, "name": "progress", "directory_device": 1, "directory_inode": 1,
+                "device": 1, "inode": 1, "owner": 1, "binding": "a",
+                "initial": {"offset": 0, "sequence": 0, "head": head, "count": 0},
+            }),
+        );
+        assert!(decode_recipe_value(stored.clone(), None).is_err());
+        assert_eq!(
+            command_without_outputs(&stored).map(|command| format!("`{command}`")),
+            Some(complete_command.clone())
+        );
+        for (named, says) in [
+            (&[][..], complete_command.clone()),
+            // Also the one named already, or the printed command is refused too.
+            (&["./reports"][..], complete_command),
+            (
+                &["reports", "report"][..],
+                "no declared result directory 'report'; nothing was changed".into(),
+            ),
+        ] {
+            let named = named.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let error = give_up_outputs(&writer, &named).await.unwrap_err();
+            assert!(format!("{error:#}").contains(&says), "{error:#}");
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+        }
+        give_up_outputs(&writer, &["reports".into(), "out/my shards".into()])
+            .await
+            .unwrap();
+        let given_up = load_recipe(&writer).unwrap();
+        assert!(given_up.outputs_given_up);
+        assert_eq!(given_up.returned, None, "settling comes afterwards");
+
+        // A job with nothing left to copy keeps its ordinary recovery.
+        recipe
+            .phases
+            .iter_mut()
+            .for_each(|phase| phase.complete = true);
+        for prepare in [
+            (|_| {}) as fn(&mut RecoveryRecipe),
+            |recipe| recipe.returned = Some(0),
+            |recipe| (recipe.execution_started, recipe.exit_code) = (false, None),
+        ] {
+            let mut settled = recipe.clone();
+            prepare(&mut settled);
+            writer
+                .set_recovery(settled.storage_value().unwrap())
+                .unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            give_up_outputs(&writer, &[]).await.unwrap();
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+        }
+        recipe.execution_started = false;
+        recipe.outputs_given_up = true;
+        writer
+            .set_recovery(recipe.storage_value().unwrap())
+            .unwrap();
+        assert!(load_recipe(&writer).is_err(), "it never ran");
+    }
+
+    /// bd-d4out: a job whose outputs cannot come back keeps its source folder
+    /// on the worker, and every later build of that folder is refused there.
+    /// Its owner can end it without them. Only ssh is replaced here: the real
+    /// rch-wkr and lock scripts run, with their lock folder in this fixture.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_ended_without_outputs_leaves_its_folder_to_the_next_build() {
+        use super::super::super::ssh;
+        use rch_common::job_recovery::WorkerSettlementPending;
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "RCH_TEST_WITHOUT_OUTPUTS_ROOT";
+        const LOST_LOG: &str = "RCH_TEST_WITHOUT_OUTPUTS_LOST_LOG";
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_job_ended_without_outputs_leaves_its_folder_to_the_next_build"
+        );
+        if std::env::var_os(CHILD).is_none() {
+            for lost_log in ["no", "yes"] {
+                let root = tempfile::tempdir().unwrap().keep();
+                let bin = root.join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                let ssh = bin.join("ssh");
+                // sed passes the worker's lock session on line by line. It must not
+                // hold the session's stderr open after the remote command ended.
+                std::fs::write(
+                    &ssh,
+                    r#"#!/bin/sh
+set -eu
+root=$RCH_TEST_WITHOUT_OUTPUTS_ROOT
+while [ "$#" -gt 0 ]; do
+    case $1 in fixture.invalid | worker@fixture.invalid) break ;; esac
+    shift
+done
+[ "$#" -gt 1 ] || exit 99
+shift
+here="s#/var/tmp/rch-source-authority-locks#$root/locks#g
+s#/tmp/rch-source-authority-locks#$root/old-locks#g"
+command=$(printf '%s\n' "$*" | sed "$here")
+case $command in *rsync*) printf '%s\n' "$command" >> "$root/copies" ;; esac
+input=$root/input.$$
+mkfifo "$input"
+exec 3<&0
+sed -u "$here" <&3 > "$input" 2> /dev/null &
+feeder=$!
+code=0
+sh -c "$command" < "$input" 3<&- || code=$?
+kill "$feeder" 2> /dev/null || :
+exit "$code"
+"#,
+                )
+                .unwrap();
+                std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )))
+                .unwrap();
+                let output = tokio::time::timeout(
+                    Duration::from_secs(150),
+                    tokio::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
+                        .env(CHILD, &root)
+                        .env(ssh::TEST_LOCK_FOLDERS, &root)
+                        .env(LOST_LOG, lost_log)
+                        .env("RCH_STATE_HOME", root.join("state"))
+                        .env(
+                            "RCH_WKR_BIN",
+                            crate::transfer::native_control_worker_for_test(),
+                        )
+                        .env("PATH", path)
+                        .env("RCH_MOCK_SSH", "0")
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .expect("bounded recovery without outputs")
+                .unwrap();
+                assert!(output.status.success(), "lost log: {lost_log}: {output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+
+        let base = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let journals = default_job_lease_directory();
+        assert!(journals.starts_with(&base), "{}", journals.display());
+        std::fs::create_dir_all(&journals).unwrap();
+        std::fs::create_dir(base.join("remote")).unwrap();
+        let project = base.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let folder = base.join("mirror/pool");
+        let root = folder.to_str().unwrap();
+        let (first, next) = (
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        );
+        let retained = format!("{root}.retained-{first}");
+        let roots = vec![root.to_owned(), retained.clone()];
+        let worker = WorkerConfig {
+            id: WorkerId::new("source-recovery"),
+            host: "fixture.invalid".into(),
+            user: "worker".into(),
+            identity_file: "/unused/test-key".into(),
+            remote_base: Some(base.join("remote").to_str().unwrap().into()),
+            ..WorkerConfig::default()
+        };
+        let identity = JobIdentity::new_local();
+        let wrapper = identity.local_wrapper_id.clone();
+        let client = DurableLeaseWriter {
+            path: journals.join(format!("{wrapper}.json")),
+            recovery_ownership: None,
+            lease: Arc::new(Mutex::new(DurableJobLease::new(
+                identity,
+                std::process::id(),
+                None,
+                None,
+                0,
+                false,
+                false,
+                "test-command-fingerprint".into(),
+            ))),
+        };
+        client.admit(41, &worker.id).unwrap();
+
+        // The first build owns the folder. Its client dies before the outputs
+        // come back, so both of its lock sessions end without a release.
+        let limit = Duration::from_secs(60);
+        let mut pair = ssh::acquire_clean_overlay_source_pair(&worker, root, first, limit)
+            .await
+            .unwrap();
+        // The host may be a real worker. Its own lock folder is not for tests.
+        assert!(
+            std::fs::read_dir(base.join("locks"))
+                .unwrap()
+                .any(|entry| entry.unwrap().path().extension() == Some("owner".as_ref())),
+            "the claim went to the lock folder of this host"
+        );
+        let sources = ssh::acquire_remote_source_authority_lock(
+            &worker,
+            &roots,
+            Some(&mut pair),
+            first,
+            limit,
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(folder.join("target")).unwrap();
+        std::fs::write(folder.join("target/app"), b"bytes that nobody needs").unwrap();
+        RecoverySession::begin(
+            &client,
+            &worker,
+            roots,
+            Some((root.into(), first.into())),
+            Some(root.into()),
+            Some(retained.clone()),
+            TransferConfig::default(),
+            project.clone(),
+            first.into(),
+        )
+        .unwrap();
+        let command = "cargo build --bin app --message-format=json";
+        let kind = Some(CompilationKind::CargoBuild);
+        let lost_log = std::env::var(LOST_LOG).unwrap() == "yes";
+        let mut session = RecoverySession {
+            recipe: load_recipe(&client).unwrap(),
+            writer: client.clone(),
+        };
+        session.recipe.prepared = true;
+        session.recipe.phases.push(RecoveryPhase {
+            local: project.clone(),
+            remote: root.into(),
+            patterns: get_project_artifact_patterns(kind, Some(command), false),
+            output_gate: lost_log,
+            ..undelivered_phase("project", None)
+        });
+        if lost_log {
+            // Its caller asked for Cargo's JSON, so every settlement saves the
+            // compiler log first. This worker has no such log any more.
+            session.recipe.kind = kind;
+            session.recipe.cargo_output_capture = CargoOutputCapture::for_command(kind, command);
+            let pipeline = TransferPipeline::new(
+                project.clone(),
+                "caller".into(),
+                "12345678".into(),
+                TransferConfig::default(),
+            );
+            session
+                .request_caller_json(&pipeline, &folder, &project, BTreeSet::new())
+                .unwrap();
+        }
+        session.recipe.execution_started = true;
+        session.persist().unwrap();
+        let receipt = PathBuf::from(&session.recipe.completion);
+        client_dies_while_its_command_runs(&client);
+        drop((sources, pair));
+
+        // While the worker has no record that the command ended, the owner
+        // cannot give the folder away and the next build is told who holds it.
+        let load = || DurableLeaseWriter::load(&wrapper).unwrap();
+        let journal = std::fs::read(&client.path).unwrap();
+        let owned = recovery_owner::claim_journal(&load()).await.unwrap();
+        let error = give_up_outputs(&owned, &[]).await.unwrap_err();
+        assert!(error.is::<WorkerSettlementPending>(), "{error:#}");
+        drop(owned);
+        assert_eq!(std::fs::read(&client.path).unwrap(), journal);
+        let mut asked = 0;
+        let error = loop {
+            asked += 1;
+            let limit = Duration::from_secs(12);
+            let error = ssh::acquire_clean_overlay_source_pair(&worker, root, next, limit)
+                .await
+                .err()
+                .expect("the first job still owns the folder");
+            // On a loaded host the dropped sessions can outlast the first wait.
+            if crate::transfer::source_authority_busy(&error) || asked == 5 {
+                break error;
+            }
+        };
+        assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+        let says = format!(
+            "Job {wrapper} of this dispatcher holds the folder, but its client is gone; \
+             `rch jobs recover {wrapper}` settles it"
+        );
+        assert!(format!("{error:#}").contains(&says), "{error:#}");
+
+        // Now the command has ended. The decision outlives the process that
+        // took it: any later recovery settles the job without a copy.
+        std::fs::write(&receipt, format!("{first} 0\n")).unwrap();
+        crate::hook::after_gate_release(async || {
+            let owned = recovery_owner::claim_journal(&load()).await?;
+            give_up_outputs(&owned, &[]).await
+        })
+        .await
+        .unwrap();
+        let job = load();
+        let exit = crate::hook::after_gate_release(|| {
+            Box::pin(recover_job_with_daemon(&job, async |_: &str| {
+                let response = serde_json::json!({
+                    "status": "completed", "local_wrapper_id": wrapper,
+                    "record": {
+                        "id": 41, "worker_id": "source-recovery",
+                        "exit_code": EXIT_ARTIFACT_TRANSFER_FAILED
+                    }
+                });
+                Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(exit, EXIT_ARTIFACT_TRANSFER_FAILED);
+        let report = load()
+            .terminal_job_report(&wrapper, "recovered", Some(exit))
+            .unwrap();
+        assert_eq!(report["outputs_given_up"], true);
+        assert_eq!(report["command_exit_code"], 0);
+        assert!(!base.join("copies").exists(), "something was copied");
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+        // As after every job, the worker keeps the finished copy for a while.
+        assert_eq!(
+            std::fs::read(Path::new(&retained).join("target/app")).unwrap(),
+            b"bytes that nobody needs"
+        );
+
+        // The next build gets the folder at once and can give it back.
+        assert!(!folder.exists());
+        ssh::acquire_clean_overlay_source_pair(&worker, root, next, limit)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
     }
 
     #[test]
