@@ -531,6 +531,21 @@ fn retrieval_reached_terminal_decision(
     (!artifacts_failed || cargo_evidence_terminal || platform_rejected) && all_result_dirs_retrieved
 }
 
+/// Missing declared results always take precedence. For a failed compiler or
+/// test command, a pending diagnostic copy must preserve its known exit.
+fn delivery_exit(
+    payload_exit: i32,
+    collection_failed: bool,
+    diagnostics_pending: bool,
+    results_complete: bool,
+) -> i32 {
+    if collection_failed && !(diagnostics_pending && results_complete && payload_exit != 0) {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    } else {
+        payload_exit
+    }
+}
+
 /// Cargo can place a caller-owned test executable inside its build cache.
 /// Count it only when both Cargo's completed receipt and this transfer identify
 /// the file in the requested target's executable tree. Both collectors still
@@ -4856,14 +4871,16 @@ async fn execute_remote_compilation_inner(
     }
 
     let mut artifacts_result: Option<SyncResult> = None;
-    let mut artifacts_failed = false;
+    // Execution and its exact exit have already been confirmed. Failed reads
+    // and local writes here are retryable delivery failures. Returning them
+    // through failed-attempt withdrawal would quarantine the worker.
+    let mut diagnostics_pending = false;
     let mut cargo_evidence_terminal = false;
     let mut go_evidence_terminal = false;
     let go_coverage_present = if let Some(session) = recovery_session.as_mut() {
         match session.collect_go_coverage(&pipeline, &worker_config).await {
             Ok(present) => present,
             Err(error) if error.is::<recovery::GoCoverageEvidenceRejected>() => {
-                artifacts_failed = true;
                 go_evidence_terminal = true;
                 reporter.summary_critical(&format!(
                     "[RCH] Go coverage evidence was rejected: {error:#}; no report published \
@@ -4871,19 +4888,45 @@ async fn execute_remote_compilation_inner(
                 ));
                 false
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                diagnostics_pending = true;
+                reporter.summary_critical(&format!(
+                    "[RCH] Cannot collect Go coverage after exit {}: {error:#}",
+                    result.exit_code
+                ));
+                false
+            }
         }
     } else {
         false
     };
+    let mut failed_stdout = None;
     if reporter.cargo_json_stdout {
-        recovery_session
+        let session = recovery_session
             .as_mut()
-            .context("caller Cargo diagnostics have no admitted recovery session")?
-            .collect_cargo_stderr(&pipeline, &worker_config)
-            .await?;
+            .context("caller Cargo diagnostics have no admitted recovery session")?;
+        match session
+            .collect_caller_diagnostics(
+                &pipeline,
+                &worker_config,
+                &primary_remote_source_root,
+                result.exit_code,
+            )
+            .await
+        {
+            Ok(stdout) => failed_stdout = stdout,
+            Err(error) => {
+                diagnostics_pending = true;
+                reporter.summary_critical(&format!(
+                    "[RCH] Cannot collect Cargo diagnostics after exit {}: {error:#}",
+                    result.exit_code
+                ));
+            }
+        }
     }
+    let mut artifacts_failed = go_evidence_terminal || diagnostics_pending;
     if result.success()
+        && !diagnostics_pending
         && let Some(session) = recovery_session.as_mut()
         && let Err(error) = session
             .collect_build_system_outputs(&pipeline, &worker_config)
@@ -4896,6 +4939,7 @@ async fn execute_remote_compilation_inner(
         ));
     }
     if result.success()
+        && !diagnostics_pending
         && let Some(session) = recovery_session.as_mut()
         && let Some(remote_root) = session.cargo_artifact_remote_root().map(str::to_owned)
     {
@@ -4931,29 +4975,6 @@ async fn execute_remote_compilation_inner(
                 ));
             }
         }
-    }
-    if reporter.cargo_json_stdout && !result.success() {
-        let evidence = pipeline
-            .clone()
-            .with_remote_path_override(&primary_remote_source_root)
-            .read_cargo_stdout_evidence(
-                &worker_config,
-                &primary_remote_source_root,
-                result.exit_code,
-            )
-            .await?;
-        recovery_session
-            .as_mut()
-            .context("failed Cargo stdout has no admitted recovery session")?
-            .retain_cargo_stdout(
-                &evidence.stdout,
-                &evidence.remote_root,
-                evidence
-                    .remote_project_root
-                    .as_deref()
-                    .context("caller Cargo JSON has no verified source root")?,
-                result.exit_code,
-            )?;
     }
     // Per-file evidence from the phase that carries the build's `target/`
     // outputs, for the zero-build-output loud-failure gate (bd-mpbav): the
@@ -5512,7 +5533,7 @@ async fn execute_remote_compilation_inner(
             worker_config.id, result.exit_code, EXIT_ARTIFACT_TRANSFER_FAILED
         );
         Some(code)
-    } else if go_evidence_terminal {
+    } else if diagnostics_pending || go_evidence_terminal {
         Some(ErrorCode::BuildArtifactMissing)
     } else if go_coverage_present && artifacts_failed {
         reporter.summary_critical(&format!(
@@ -5657,11 +5678,12 @@ async fn execute_remote_compilation_inner(
     } else {
         None
     };
-    let exit_code = if collection_error.is_some() {
-        EXIT_ARTIFACT_TRANSFER_FAILED
-    } else {
-        result.exit_code
-    };
+    let exit_code = delivery_exit(
+        result.exit_code,
+        collection_error.is_some(),
+        diagnostics_pending,
+        result_dir_failures.is_empty(),
+    );
     let succeeded = result.success() && collection_error.is_none();
     if let Some(loop_ref) = heartbeat_loop.take() {
         let detail = if succeeded {
@@ -5709,12 +5731,10 @@ async fn execute_remote_compilation_inner(
             .context("caller Cargo JSON has no recovery session")?;
         if succeeded {
             Some(session.caller_cargo_json().await?)
-        } else if !result.success() {
-            Some(session.failed_cargo_stdout()?)
         } else {
-            // The compiler succeeded but delivery failed. Its original
-            // success record stays retained, never advertised as local output.
-            None
+            // Only verified diagnostics of a failed compilation may be
+            // returned. Never advertise undelivered artifacts as local output.
+            failed_stdout
         }
     } else {
         None
@@ -7409,6 +7429,19 @@ mod tests {
             !decide(false, false, false, false),
             "missing result dirs need recovery"
         );
+    }
+
+    #[test]
+    fn pending_diagnostics_preserve_failures_but_never_turn_missing_outputs_green() {
+        use super::delivery_exit;
+
+        assert_eq!(delivery_exit(0, true, true, true), 102);
+        for exit in [1, 17, 101, 120, 137] {
+            assert_eq!(delivery_exit(exit, true, true, true), exit);
+            assert_eq!(delivery_exit(exit, true, true, false), 102);
+            assert_eq!(delivery_exit(exit, true, false, true), 102);
+            assert_eq!(delivery_exit(exit, false, false, true), exit);
+        }
     }
 
     #[test]

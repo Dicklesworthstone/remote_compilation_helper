@@ -36,8 +36,8 @@ pub(super) struct RemoteExecutionResult {
     pub(super) deadline_triggered: bool,
     /// Effective status sent on release and returned to the caller.
     pub(super) exit_code: i32,
-    /// Present only when output delivery overrode the command's status.
-    /// The command itself can exit 102, even when delivery also fails.
+    /// Delivery failed. The command itself can exit 102, and pending
+    /// diagnostics preserve an already failing command's status.
     pub(super) collection_failure: Option<CollectionFailure>,
     /// Standard error output (used for toolchain detection).
     pub(super) stderr: String,

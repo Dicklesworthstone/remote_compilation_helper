@@ -3497,6 +3497,23 @@ impl DurableLeaseWriter {
         self.record_attempt_exit(exit_code, None)
     }
 
+    /// Only a confirmed, undelivered invocation may still need a later
+    /// collection. Its command exit is durable even if saving the wrapper
+    /// status fails on the same full filesystem as the output copy.
+    fn pending_delivery(&self, payload_exit: i32) -> bool {
+        let lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        !lease.terminal_acknowledged
+            && !selection_is_pending(&lease)
+            && lease.recovery.as_ref().is_some_and(|recipe| {
+                recipe["execution_started"] == true
+                    && recipe["exit_code"].as_i64() == Some(i64::from(payload_exit))
+                    && recipe
+                        .get("returned")
+                        .is_some_and(serde_json::Value::is_null)
+                    && recipe["retired"] == false
+            })
+    }
+
     fn record_attempt_exit(
         &self,
         exit_code: i32,
@@ -7589,7 +7606,17 @@ pub async fn run_exec(
             // Persist the observed command result even when the daemon's release
             // acknowledgement is lost. Recovery then knows the command outcome
             // without pretending its reservation/ownership was retired.
-            durable_lease.record_exit(result.exit_code)?;
+            if let Err(error) = durable_lease.record_exit(result.exit_code) {
+                if !error.is::<io::Error>()
+                    || result.collection_failure.is_none()
+                    || !durable_lease.pending_delivery(result.payload_exit_code())
+                {
+                    return Err(error);
+                }
+                reporter.summary_critical(&format!(
+                    "[RCH] Delivery remains pending for {wrapper_id}. Could not save wrapper status: {error:#}"
+                ));
+            }
         } else if let Err(error) = result.as_ref()
             && !retain_recovery_ownership
             && (error.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
@@ -7859,9 +7886,16 @@ pub async fn run_exec(
                     {
                         warn!("Failed to record build: {}", error);
                     }
-                    durable_lease.acknowledge_terminal().context(
-                        "compiler stdout remains withheld: durable terminal acknowledgment failed",
-                    )?;
+                    // Pending delivery cannot acknowledge retirement. Only
+                    // skip that transition when no stdout will be released.
+                    if result.cargo_stdout.is_some()
+                        || result.collection_failure.is_none()
+                        || !durable_lease.pending_delivery(result.payload_exit_code())
+                    {
+                        durable_lease.acknowledge_terminal().context(
+                            "compiler stdout remains withheld: durable terminal acknowledgment failed",
+                        )?;
+                    }
                     if let Some(bytes) = result.cargo_stdout.as_deref() {
                         let mut stdout = io::stdout().lock();
                         stdout
@@ -7873,7 +7907,9 @@ pub async fn run_exec(
                             result.exit_code != 0,
                             "successful Cargo delivery supplied no verified compiler stdout"
                         );
-                        reporter.summary_critical("[RCH] compiler output retained; artifact delivery failed, so caller-local success records were withheld");
+                        reporter.summary_critical(
+                            "[RCH] compiler output withheld because delivery failed",
+                        );
                     }
                     // No envelope is built here to take the result from.
                     let end = match remote_run_result(&result.stderr, result.exit_code) {

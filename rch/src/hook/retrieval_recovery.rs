@@ -3534,6 +3534,53 @@ impl RecoverySession {
         Ok(())
     }
 
+    /// Retain the completed command's diagnostics before deciding whether
+    /// delivery can retire. Success stdout requires publication of the build
+    /// outputs and is handled separately by caller_cargo_json.
+    pub(super) async fn collect_caller_diagnostics(
+        &mut self,
+        pipeline: &TransferPipeline,
+        worker: &WorkerConfig,
+        source: &str,
+        exit: i32,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        self.collect_cargo_stderr(pipeline, worker)
+            .await
+            .context("collect Cargo stderr")?;
+        if exit == 0 {
+            return Ok(None);
+        }
+        self.collect_failed_cargo_stdout(pipeline, worker, source, exit)
+            .await
+            .context("collect failed Cargo stdout")?;
+        self.failed_cargo_stdout().map(Some)
+    }
+
+    async fn collect_failed_cargo_stdout(
+        &mut self,
+        pipeline: &TransferPipeline,
+        worker: &WorkerConfig,
+        source: &str,
+        exit: i32,
+    ) -> anyhow::Result<()> {
+        // Failed Cargo need not create a target tree. Use the executed
+        // source root for physical-path proof and retain this attempt's bytes.
+        let evidence = pipeline
+            .clone()
+            .with_remote_path_override(source)
+            .read_cargo_stdout_evidence(worker, source, exit)
+            .await?;
+        self.retain_cargo_stdout(
+            &evidence.stdout,
+            &evidence.remote_root,
+            evidence
+                .remote_project_root
+                .as_deref()
+                .context("caller Cargo JSON has no verified source root")?,
+            exit,
+        )
+    }
+
     pub(crate) async fn collect_cargo_stderr(
         &mut self,
         pipeline: &TransferPipeline,
@@ -3568,10 +3615,14 @@ impl RecoverySession {
             )
             .read_cargo_stderr_evidence(worker, exit)
             .await?;
-        let path = retain_cargo_bytes(&self.recipe.wrapper_id, "cargo-stderr", &bytes)?;
+        self.retain_cargo_stderr(&bytes, exit)
+    }
+
+    fn retain_cargo_stderr(&mut self, bytes: &[u8], exit: i32) -> anyhow::Result<()> {
+        let path = retain_cargo_bytes(&self.recipe.wrapper_id, "cargo-stderr", bytes)?;
         let receipt = RetainedCargoStderr {
             path,
-            blake3: blake3::hash(&bytes).to_hex().to_string(),
+            blake3: blake3::hash(bytes).to_hex().to_string(),
             bytes: bytes.len() as u64,
             exit_code: exit,
         };
@@ -7494,27 +7545,14 @@ async fn recover_owned_job_until_retired(
         && let Some(policy) = &session.recipe.caller_json_policy
     {
         if session.recipe.cargo_stdout.is_none() {
-            // Failed Cargo need not create a target tree. Use the executed
-            // source root for physical-path proof, and preserve the complete
-            // same-attempt nonzero stdout before retiring its supervisor log.
             let source = policy
                 .root()
                 .to_str()
-                .context("persisted Cargo source root is not UTF-8")?;
-            let evidence = base
-                .clone()
-                .with_remote_path_override(source)
-                .read_cargo_stdout_evidence(&worker, source, command_exit)
+                .context("persisted Cargo source root is not UTF-8")?
+                .to_owned();
+            session
+                .collect_failed_cargo_stdout(&base, &worker, &source, command_exit)
                 .await?;
-            session.retain_cargo_stdout(
-                &evidence.stdout,
-                &evidence.remote_root,
-                evidence
-                    .remote_project_root
-                    .as_deref()
-                    .context("recovered Cargo stdout has no verified source root")?,
-                command_exit,
-            )?;
         } else {
             session.failed_cargo_stdout()?;
         }
@@ -12582,6 +12620,14 @@ func TestValue(t *testing.T) {{
             );
             assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
             assert_eq!(std::fs::read(local.join(relative)).unwrap(), old);
+            // A valid coverage receipt can reach a dispatcher whose journal
+            // cannot be updated. Retry from the original durable completion.
+            let mut blocked = reload_publication(&session);
+            blocked.writer.path = local.clone();
+            let error = blocked.accept_go_coverage(&output.stderr).unwrap_err();
+            assert!(!error.is::<GoCoverageEvidenceRejected>());
+            assert!(blocked.writer.pending_delivery(expected_exit));
+            assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
             assert_eq!(
                 session.accept_go_coverage(&output.stderr).unwrap(),
                 expected_present
@@ -17581,6 +17627,52 @@ func TestValue(t *testing.T) {{
         assert_eq!(session.recipe.phases[0].patterns, patterns);
         assert!(session.recipe.phases[0].cargo_outputs.is_none());
         assert_eq!(std::fs::read(&session.writer.path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_diagnostics_keep_the_completed_attempt_across_cargo_journal_write_failures() {
+        let (directory, mut session) = caller_delivery_fixture(false, false);
+        // Model the completed command before either stream is collected.
+        // The journal and both retained stream files use real I/O.
+        session.recipe.exit_code = Some(101);
+        session.recipe.cargo_stdout = None;
+        session.recipe.cargo_stderr = None;
+        session.recipe.phases[0].cargo_outputs = None;
+        session.persist().unwrap();
+        let journal = session.writer.path.clone();
+        let policy = session.recipe.caller_json_policy.as_ref().unwrap();
+        let root = policy.root().to_owned();
+        let stderr = b"compiler diagnostics\n";
+        let stdout = b"{\"reason\":\"build-finished\",\"success\":false}\n";
+        for stream in ["stderr", "stdout"] {
+            let before = std::fs::read(&journal).unwrap();
+            let mut blocked = reload_publication(&session);
+            // A private lease file cannot be published over a directory,
+            // including under privileged worker accounts.
+            blocked.writer.path = directory.clone();
+            let retain = |attempt: &mut RecoverySession| match stream {
+                "stderr" => attempt.retain_cargo_stderr(stderr, 101),
+                _ => attempt.retain_cargo_stdout(stdout, &root, Some(root.as_path()), 101),
+            };
+            let error = retain(&mut blocked).unwrap_err();
+            assert!(!error.is::<CargoOutputContractRejected>());
+            assert_eq!(std::fs::read(&journal).unwrap(), before);
+            assert!(blocked.writer.pending_delivery(101));
+            assert!(!blocked.writer.pending_delivery(0));
+            assert!(!blocked.writer.snapshot().terminal_acknowledged);
+            assert!(blocked.recipe.cargo_stdout.is_none());
+            assert_eq!(blocked.recipe.cargo_stderr.is_some(), stream == "stdout");
+            let mut resumed = reload_publication(&session);
+            retain(&mut resumed).unwrap();
+            session = reload_publication(&resumed);
+        }
+        assert_eq!(session.failed_cargo_stdout().unwrap(), stdout);
+        let retained = session.recipe.cargo_stderr.as_ref().unwrap();
+        assert_eq!(retained.read().unwrap(), stderr);
+        session.returned(101).unwrap();
+        assert!(!session.writer.pending_delivery(101));
+        assert!(session.writer.acknowledge_terminal().is_err());
     }
 
     #[test]

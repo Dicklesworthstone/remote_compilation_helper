@@ -159,8 +159,10 @@ Both separated and equals flag spellings are supported, including common test
 controls and multiple packages. RCH returns only the fresh report from that
 invocation, including when tests fail, while preserving Go's exit status and
 diagnostics. If Go exits before producing a report, the caller's previous file
-remains unchanged. Interrupted delivery can resume through the existing job
-recovery command without rerunning the tests.
+remains unchanged. If RCH confirms the test exit but cannot read or save
+the coverage evidence, it reports pending delivery. A passing test then
+returns 102 and a failing test keeps its own exit code. Use
+`rch jobs recover WRAPPER_ID` to resume collection without rerunning Go.
 
 Package discovery for implicit builds and compile-only tests requires Go 1.18
 or newer. Go modules and workspaces preserve the invocation directory while
@@ -2281,6 +2283,11 @@ exited, recover that same invocation without compiling again:
 ```bash
 rch jobs recover ORIGINAL_WRAPPER_ID --cargo-json
 ```
+
+If RCH confirms Cargo's exit but cannot collect its diagnostics, it withholds
+compiler stdout and prints the wrapper ID on stderr. A successful build
+returns 102 in this case. A failed build keeps Cargo's exit code. Use the
+same `--cargo-json` recovery command to finish collecting the streams.
 
 This explicit output mode requires an invocation originally admitted with
 `RCH_CARGO_JSON_STDOUT=1`; it cannot upgrade an ordinary job. It returns verified
