@@ -129,7 +129,7 @@ entry per list and a few fields per entry:
 
 | Value | jq path |
 |---|---|
-| Posture: `remote_ready`, `degraded`, `local_only` or `admission_closed` | `.data.posture` |
+| Posture (`remote_ready`, `degraded`, `local_only`, `admission_closed` or `readiness_unknown`) | `.data.posture` |
 | Healthy / configured workers | `.data.daemon.daemon.workers_healthy`, `.workers_total` |
 | Slots, all workers / free on workers taking builds now | `.data.daemon.daemon.slots_total`, `.slots_available` |
 | Slots in use | `[.data.daemon.workers[].used_slots] \| add` |
@@ -219,31 +219,27 @@ rch doctor --json | jq '.data.checks[] | select(.name == "rustc_wrapper")'
 
 ## Health Check Script
 
-Create a health check for your monitoring system:
+Use the daemon's admission and capacity snapshot for a fleet check. Counting
+unhealthy workers alone would report success for an empty pool or a healthy
+fleet with admission closed. A busy pool can report `local_only` while all
+slots are reserved. Check `rch queue` before treating that as an outage.
 
 ```bash
 #!/bin/bash
 # rch-health-check.sh
 
-set -e
-
-# Check daemon (rch daemon status exits 1 when it is not running)
-if ! rch daemon status >/dev/null 2>&1; then
-    echo "CRITICAL: RCH daemon not running"
+set -o pipefail
+if ! posture=$(rch status --workers --json |
+    jq -er 'select(.success == true) | .data.posture | strings | select(length > 0)'); then
+    echo "CRITICAL: no usable RCH status"
     exit 2
 fi
 
-# Check workers
-WORKER_STATUS=$(rch status --workers --json)
-UNHEALTHY=$(echo "$WORKER_STATUS" | jq '[.data.daemon.workers[] | select(.status != "healthy")] | length')
-
-if [ "$UNHEALTHY" -gt 0 ]; then
-    echo "WARNING: $UNHEALTHY unhealthy workers"
-    exit 1
-fi
-
-echo "OK: RCH healthy"
-exit 0
+case "$posture" in
+    remote_ready) echo "OK: remote workers ready"; exit 0 ;;
+    degraded)     echo "WARNING: partial remote capacity"; exit 1 ;;
+    *)            echo "CRITICAL: RCH posture $posture"; exit 2 ;;
+esac
 ```
 
 ## Metrics Collection
@@ -355,23 +351,29 @@ Behavior:
 
 ### Custom Metrics Script
 
-Collect metrics periodically:
+Send a sample only when the status report contains all five counts. An
+empty fleet uses zero slots. Missing worker rows leave usage unknown.
 
 ```bash
 #!/bin/bash
 # rch-metrics.sh - Run every minute via cron
 
-STATUS=$(rch status --json) || exit 1
-
-# Extract metrics
-ACTIVE_BUILDS=$(echo "$STATUS" | jq '.data.daemon.active_builds | length')
-QUEUED_BUILDS=$(echo "$STATUS" | jq '.data.daemon.queued_builds | length')
-HEALTHY_WORKERS=$(echo "$STATUS" | jq '.data.daemon.daemon.workers_healthy')
-TOTAL_SLOTS=$(echo "$STATUS" | jq '.data.daemon.daemon.slots_total')
-USED_SLOTS=$(echo "$STATUS" | jq '[.data.daemon.workers[].used_slots] | add')
+set -o pipefail
+sample=$(rch status --json | jq -er '
+  def count: type == "number" and . >= 0 and . == floor;
+  select(.success == true) | .data.daemon |
+  select((.active_builds | type == "array") and
+         (.queued_builds | type == "array") and
+         (.workers | type == "array" and all(.[]; .used_slots | count)) and
+         (.workers | length) == .daemon.workers_total and
+         (.daemon.workers_healthy | count) and (.daemon.slots_total | count)) |
+  [(.active_builds | length), (.queued_builds | length),
+   .daemon.workers_healthy, .daemon.slots_total,
+   ([.workers[].used_slots] | add // 0)] | @tsv') || exit 1
+IFS=$'\t' read -r ACTIVE_BUILDS QUEUED_BUILDS HEALTHY_WORKERS TOTAL_SLOTS USED_SLOTS <<<"$sample"
 
 # Send to your metrics system
-curl -X POST "http://metrics.example.com/api/v1/push" \
+curl --fail -X POST "https://metrics.example.com/api/v1/push" \
     -d "rch.builds.active=$ACTIVE_BUILDS" \
     -d "rch.builds.queued=$QUEUED_BUILDS" \
     -d "rch.workers.healthy=$HEALTHY_WORKERS" \
