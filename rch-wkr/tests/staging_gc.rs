@@ -593,6 +593,48 @@ fn force_resync_requires_inherited_lock_and_exact_active_claim() {
     }
 }
 
+/// A tmpfs stands for a loop image a test left mounted in the mirror
+/// (bd-lpmnt). Force-resync removes nothing from the tree until it is
+/// unmounted, then removes all of it.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root to mount a tmpfs"]
+fn force_resync_keeps_a_tree_with_a_mounted_filesystem() {
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+    let fixture = Fixture::new();
+    let point = fixture.tree.join("mnt");
+    fs::create_dir(&point).unwrap();
+    let mounted = Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=1m", "rch-resync-test"])
+        .arg(&point)
+        .status()
+        .unwrap();
+    assert!(mounted.success());
+    let guard = Mounted(point.clone());
+    fs::write(point.join("held"), b"inside the mount").unwrap();
+    let witness = force_resync_witness(&fixture);
+
+    let refused = force_resync_command(&fixture, "apply", Some(&witness))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(fs::read(point.join("held")).unwrap(), b"inside the mount");
+    fixture.assert_retained();
+
+    drop(guard);
+    let removed = force_resync_command(&fixture, "apply", Some(&witness))
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(removed.stdout, b"removed\n");
+    assert!(!fixture.tree.parent().unwrap().exists());
+}
+
 #[test]
 fn force_resync_rejects_changed_or_malformed_native_witnesses() {
     let fixture = Fixture::new();

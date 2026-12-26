@@ -12242,12 +12242,35 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // retry. find enters a directory right after its tests, so one that
         // cannot be entered needs its chmod at once; a batch would run too
         // late. The thousands of a Go cache can be entered and share a chmod.
+        //
+        // A test can leave a filesystem mounted in the tree, such as a loop
+        // image under its TMPDIR. `rm -rf` would delete what that filesystem
+        // holds and then fail on the mount point anyway, so the tree is kept
+        // whole and the mounts are named instead (bd-lpmnt). Linux lists them
+        // in /proc/self/mountinfo, which escapes space, tab and backslash as
+        // octal; the root is escaped the same way before it is compared.
+        // Where that list cannot be read, removal goes ahead as before.
+        // `find -xdev` keeps the permission repair on the tree's filesystem.
+        let mounts = format!(
+            "[ ! -L {root} ] && [ -r /proc/self/mountinfo ] \
+             && __rch_real=$(cd -P -- {root} 2>/dev/null && pwd -P) \
+             && __rch_root=$(printf '%s\\n' \"$__rch_real\" \
+             | sed -e 's/\\\\/\\\\134/g' -e 's/ /\\\\040/g' -e 's/\t/\\\\011/g') \
+             && __RCH_ROOT=$__rch_root awk 'BEGIN {{ r = ENVIRON[\"__RCH_ROOT\"]; n = length(r) }} \
+             $5 == r || substr($5, 1, n + 1) == r \"/\" {{ printf \"%s%s\", s, $5; s = \", \" }}' \
+             /proc/self/mountinfo"
+        );
         format!(
-            "if [ -e {root} ] || [ -L {root} ]; then rm -rf -- {root} 2>/dev/null || \
-             {{ [ -L {root} ] || find {root} -type d \
+            "if [ -e {root} ] || [ -L {root} ]; then \
+             if __rch_mounts=$({mounts}) && [ -n \"$__rch_mounts\" ]; then \
+             printf 'RCH_TREE_RETIREMENT_REFUSED: filesystems are mounted in %s: %s. \
+             Removing it would delete what they hold. Unmount them on this worker, \
+             then run rch jobs recover.\\n' {root} \"$__rch_mounts\" >&2; false; \
+             else rm -rf -- {root} 2>/dev/null || \
+             {{ [ -L {root} ] || find {root} -xdev -type d \
              \\( ! -perm -u=rx -exec chmod u+rwx -- {{}} ';' \
              -o ! -perm -u=w -exec chmod u+w -- {{}} + \\); \
-             rm -rf -- {root}; }}; fi"
+             rm -rf -- {root}; }}; fi; fi"
         )
     }
 
@@ -28367,6 +28390,67 @@ func main() {
             std::fs::read_to_string(retained.join("fixture")).unwrap(),
             "retained source"
         );
+    }
+
+    /// A tmpfs mounted in the tree stands for a loop image a test left
+    /// mounted under its TMPDIR (bd-lpmnt). Retirement keeps all of it and
+    /// names the mount; once it is unmounted, the same command removes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root to mount a tmpfs"]
+    fn source_pair_retirement_keeps_a_tree_with_a_mounted_filesystem() {
+        struct Mounted(std::path::PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("umount").arg(&self.0).status();
+            }
+        }
+        let retire = |root: &std::path::Path| {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap()),
+                ])
+                .output()
+                .unwrap()
+        };
+        let evidence = tempfile::tempdir().unwrap().keep();
+        let root = evidence.join("source with ' quotes");
+        let point = root.join(".rch-tmp/.tmpA/mnt");
+        std::fs::create_dir_all(&point).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=1m", "rch-retirement-test"])
+            .arg(&point)
+            .status()
+            .unwrap();
+        assert!(mounted.success());
+        let guard = Mounted(point.clone());
+        std::fs::write(point.join("held"), "inside the mount").unwrap();
+
+        let refused = retire(&root);
+        assert!(!refused.status.success(), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.starts_with("RCH_TREE_RETIREMENT_REFUSED: filesystems are mounted in ")
+                && stderr.contains(r"source\040with\040'\040quotes/.rch-tmp/.tmpA/mnt")
+                && stderr.contains("Unmount them on this worker"),
+            "{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(point.join("held")).unwrap(),
+            "inside the mount"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            "[package]"
+        );
+
+        drop(guard);
+        assert!(!point.join("held").exists());
+        let retired = retire(&root);
+        assert!(retired.status.success(), "{retired:?}");
+        assert!(!root.exists());
     }
 
     #[cfg(target_os = "linux")]

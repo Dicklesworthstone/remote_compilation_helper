@@ -597,11 +597,21 @@ fn observe_tree(
     fn walk(
         path: &Path,
         relative: &Path,
+        parent_device: Option<u64>,
         digest: &mut Sha256,
         size: &mut u64,
         newest: &mut std::time::SystemTime,
     ) -> std::io::Result<()> {
         let metadata = std::fs::symlink_metadata(path)?;
+        // Removing a tree that holds a mounted filesystem would empty that
+        // filesystem before failing on its mount point (bd-lpmnt). The worker
+        // refuses such a tree too; no witness is offered for it.
+        if parent_device.is_some_and(|device| device != metadata.dev()) {
+            return Err(std::io::Error::other(format!(
+                "a filesystem is mounted at {} in the staging tree",
+                path.display()
+            )));
+        }
         let name = relative.as_os_str().as_bytes();
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name);
@@ -615,6 +625,7 @@ fn observe_tree(
                 walk(
                     &entry.path(),
                     &relative.join(entry.file_name()),
+                    Some(metadata.dev()),
                     digest,
                     size,
                     newest,
@@ -655,6 +666,7 @@ fn observe_tree(
     walk(
         &canonical_root,
         Path::new(""),
+        None,
         &mut digest,
         &mut size,
         &mut newest,
@@ -1409,5 +1421,41 @@ mod tests {
         let json = serde_json::to_string(&plan).expect("serialize");
         assert!(json.contains("\"action\":\"prune\""));
         assert!(json.contains("prunable_bytes"));
+    }
+
+    /// A tmpfs stands for a loop image a test left mounted in its tree
+    /// (bd-lpmnt): no witness, so no removal, until it is unmounted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root to mount a tmpfs"]
+    fn staging_witness_refuses_a_tree_with_a_mounted_filesystem() {
+        struct Mounted(PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("umount").arg(&self.0).status();
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let point = base.join("project/hash/.rch-tmp/mnt");
+        std::fs::create_dir_all(&point).unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=1m", "rch-staging-test"])
+            .arg(&point)
+            .status()
+            .unwrap();
+        assert!(mounted.success());
+        let guard = Mounted(point.clone());
+        std::fs::write(point.join("held"), "inside the mount").unwrap();
+
+        let tree = base.join("project/hash");
+        let error = observe_tree(&base, &tree).unwrap_err().to_string();
+        assert!(
+            error.starts_with("a filesystem is mounted at ")
+                && error.ends_with("/.rch-tmp/mnt in the staging tree"),
+            "{error}"
+        );
+        drop(guard);
+        assert!(observe_tree(&base, &tree).is_ok());
     }
 }

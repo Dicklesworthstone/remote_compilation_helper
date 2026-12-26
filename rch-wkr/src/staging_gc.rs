@@ -292,6 +292,10 @@ mod native {
         let mut newest = mtime_ns(&before);
         for name in names(descriptor, remaining)? {
             let current = named(descriptor, &name)?;
+            // A filesystem mounted in the tree (a test's loop image, say)
+            // would be emptied before its mount point refused to go. Nothing
+            // is removed from a tree that crosses one (bd-lpmnt).
+            require(Identity::of(&current).device == Identity::of(&before).device)?;
             let mut nested = relative.to_vec();
             if !nested.is_empty() {
                 nested.push(b'/');
@@ -358,9 +362,13 @@ mod native {
             if depth > MAX_DEPTH {
                 return Err(Error::Unavailable);
             }
+            // `observe` refused mounts already; one made since then is not
+            // entered either.
+            let here = Identity::of(&rustix::fs::fstat(self.descriptor())?).device;
             for name in names(self.descriptor(), remaining)? {
                 self.unchanged()?;
                 let info = named(self.descriptor(), &name)?;
+                require(Identity::of(&info).device == here)?;
                 if directory(&info) {
                     self.push(name.clone(), Identity::of(&info))?;
                     self.remove_contents(remaining, depth + 1)?;
