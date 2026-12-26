@@ -1119,6 +1119,9 @@ pub struct WorkerState {
     pressure_assessment: RwLock<PressureAssessment>,
     /// When the critical pressure of that assessment began.
     critical_pressure_since: std::sync::Mutex<Option<Instant>>,
+    /// Toolchain components that the latest report no longer lists, and since
+    /// when. See [`Self::components_lost_within`].
+    lost_components: std::sync::Mutex<HashMap<String, Instant>>,
     /// Disk budget shared by all workers created by the same daemon pool.
     disk_slot_policy: DiskSlotPolicy,
     /// Until this instant, a worker with no disk capacity sample gets no
@@ -1457,6 +1460,7 @@ impl WorkerState {
             toolchain_preflight: RwLock::new(ToolchainPreflightCache::default()),
             pressure_assessment: RwLock::new(pressure),
             critical_pressure_since: std::sync::Mutex::new(None),
+            lost_components: std::sync::Mutex::default(),
             disk_slot_policy,
             unmeasured_capacity_hold_until: std::sync::Mutex::new(None),
             disabled_reason: RwLock::new(None),
@@ -1978,6 +1982,10 @@ impl WorkerState {
                 PressureAssessment::default()
             };
             *self.capabilities.write().await = capabilities;
+            self.lost_components
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             *self.disk_capacity_observation.write().await = None;
             self.set_pressure_assessment(pressure).await;
             self.lifecycle
@@ -3014,6 +3022,7 @@ impl WorkerState {
             // No await follows the commit. Readers cannot observe a cancelled
             // publication's new disk generation paired with old capabilities.
             *disk = observation;
+            self.note_lost_components(&cached, &capabilities);
             *cached = capabilities;
             self.note_critical_pressure(next_pressure.state);
             *pressure = next_pressure;
@@ -3027,6 +3036,46 @@ impl WorkerState {
                 .await
                 .unwrap_or(false),
             None => publication.await,
+        }
+    }
+
+    /// Call while the capabilities are locked for writing, so that both agree.
+    fn note_lost_components(&self, before: &WorkerCapabilities, after: &WorkerCapabilities) {
+        let listed: HashSet<&String> = after.rustup_components.iter().collect();
+        let now = Instant::now();
+        let mut lost = self
+            .lost_components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lost.retain(|component, _| !listed.contains(component));
+        for component in &before.rustup_components {
+            if !listed.contains(component) {
+                lost.insert(component.clone(), now);
+            }
+        }
+    }
+
+    /// Toolchain components that this worker listed until less than `grace` ago
+    /// (bd-0tzoj). It leaves out what rustup did not answer in time, and with a
+    /// slow drive that can be every component of a toolchain. Never a reason to
+    /// start a build, only to wait for the next report.
+    pub(crate) fn components_lost_within(&self, grace: Duration) -> Vec<String> {
+        self.lost_components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, since)| since.elapsed() <= grace)
+            .map(|(component, _)| component.clone())
+            .collect()
+    }
+
+    /// Make the components that this worker no longer lists look lost for `age`.
+    #[cfg(test)]
+    pub(crate) fn backdate_lost_components(&self, age: Duration) {
+        let mut lost = self.lost_components.lock().unwrap();
+        assert!(!lost.is_empty(), "no lost component to backdate");
+        for since in lost.values_mut() {
+            *since = Instant::now().checked_sub(age).unwrap();
         }
     }
 

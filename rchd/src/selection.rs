@@ -3062,12 +3062,33 @@ impl WorkerSelector {
                     required_os.as_deref(),
                 )
                 && (first_report
-                    || requirements.capabilities_satisfied(&worker.capabilities().await))
+                    || requirements.capabilities_satisfied(&worker.capabilities().await)
+                    || self
+                        .capabilities_before_loss(&worker)
+                        .await
+                        .is_some_and(|before| requirements.capabilities_satisfied(&before)))
             {
                 return true;
             }
         }
         false
+    }
+
+    /// What this worker could do before its reports left out toolchain
+    /// components that they listed until lately (bd-0tzoj). A slow drive does
+    /// that, so a request that already waits does not take it for an answer.
+    /// `None` without such a loss, and for any other request.
+    async fn capabilities_before_loss(&self, worker: &WorkerState) -> Option<WorkerCapabilities> {
+        if !self.wait.queued || !self.wait.patient {
+            return None;
+        }
+        let lost = worker.components_lost_within(WAITED_OUT_OUTAGE);
+        if lost.is_empty() {
+            return None;
+        }
+        let mut capabilities = worker.capabilities().await;
+        capabilities.rustup_components.extend(lost);
+        Some(capabilities)
     }
 
     /// Refresh stale disk capacity or missing rustup-component inventory once
@@ -3337,8 +3358,9 @@ impl WorkerSelector {
         let mut stale_disk_excluded: Vec<Arc<WorkerState>> = Vec::new();
         let mut filtered_by_convergence = 0usize;
         let mut filtered_by_pressure = 0usize;
-        // Workers that only recent critical pressure, or the gate's cooldown
-        // after it, keeps from a request that may wait for them.
+        // Workers that only recent critical pressure, the gate's cooldown after
+        // it, or a report that lately left out a component keeps from a request
+        // that may wait for them.
         let mut recovering = 0usize;
         let mut filtered_by_os_gate = 0usize;
         let mut filtered_by_slots = 0usize;
@@ -3475,6 +3497,13 @@ impl WorkerSelector {
                 metrics::inc_reliability_error("selection", "toolchain_component_missing");
                 filtered_by_hard_preflight += 1;
                 filtered_by_component += 1;
+                if self
+                    .capabilities_before_loss(&worker)
+                    .await
+                    .is_some_and(|before| requirements.capabilities_satisfied(&before))
+                {
+                    recovering += 1;
+                }
                 component_excluded.push(Arc::clone(&worker));
                 continue;
             }
@@ -4355,12 +4384,14 @@ impl WorkerSelector {
         // The same goes for a worker under critical pressure for only a few
         // minutes. Its stall ended waits that had nowhere else to go
         // (bd-bwbpl). Each poll evaluates the pressure again, and it admits
-        // nothing while it lasts.
+        // nothing while it lasts. A component that a report lately left out
+        // (bd-0tzoj) is left to the health check here: that has more time than
+        // the look below, which would keep it out if it ran at every poll.
         if recovering > 0
             && preferred_without_health.is_empty()
             && eligible_without_health.is_empty()
         {
-            debug!("Not refusing yet: {recovering} worker(s) had critical pressure only recently");
+            debug!("Not refusing yet: {recovering} worker(s) may be fit again soon");
             return Ok(Vec::new());
         }
 
@@ -13720,13 +13751,15 @@ printf 'cargo 1.99.0\n'
         assert_eq!(second.reason, SelectionReason::Success);
     }
 
+    /// Only what the probe waits for may suspend it. Tokio would also do so
+    /// when the test has used up its cooperative budget with earlier locks.
     async fn assert_toolchain_probe_pending<F: std::future::Future>(
         mut probe: std::pin::Pin<&mut F>,
     ) {
-        std::future::poll_fn(|context| {
+        tokio::task::unconstrained(std::future::poll_fn(|context| {
             assert!(std::future::Future::poll(probe.as_mut(), context).is_pending());
             std::task::Poll::Ready(())
-        })
+        }))
         .await;
     }
 
@@ -16592,6 +16625,120 @@ printf 'cargo 1.99.0\n'
                     let reason = ask(pin, queued, patient).await;
                     assert!(refusals.contains(&reason), "{context}, {pin}: {reason}");
                 }
+            }
+        }
+    }
+
+    /// bd-0tzoj: rustup on a slow drive did not answer in time, so the report
+    /// left its components out, and builds that waited for them were refused.
+    #[tokio::test]
+    async fn a_waiter_sits_out_a_report_that_lacks_its_component() {
+        const TOOLCHAIN: &str = "nightly-2026-07-05-x86_64-unknown-linux-gnu";
+        const LATELY: Duration = Duration::from_secs(60);
+        const LONG_AGO: Duration = Duration::from_secs(1_200);
+        const BOTH: &[&str] = &["clippy", "rustfmt"];
+        const RUSTFMT: &[&str] = &["rustfmt"];
+        let report = |components: &[&str]| WorkerCapabilities {
+            rustc_version: Some("rustc 1.88.0-nightly".into()),
+            rustup_toolchains: vec![TOOLCHAIN.into()],
+            rustup_components: components
+                .iter()
+                .map(|name| format!("{TOOLCHAIN}:{name}"))
+                .collect(),
+            num_cpus: Some(8),
+            disk_free_gb: Some(100.0),
+            disk_total_gb: Some(200.0),
+            build_disk_free_gb: Some(100.0),
+            build_disk_total_gb: Some(200.0),
+            projects_root_ok: Some(true),
+            ..Default::default()
+        };
+        // What the worker listed, what it lists now and since when, whether
+        // the request is in the queue and may wait there, and whether it does.
+        for (case, before, now, since, queued, patient, waits) in [
+            ("waiting", BOTH, &[][..], LATELY, true, true, true),
+            ("first request", BOTH, &[], LATELY, false, true, false),
+            ("may run locally", BOTH, &[], LATELY, true, false, false),
+            ("lost long ago", BOTH, &[], LONG_AGO, true, true, false),
+            ("never listed", RUSTFMT, &[], LATELY, true, true, false),
+            ("lacks a tool too", BOTH, &[], LATELY, true, true, false),
+            ("drained", BOTH, &[], LATELY, true, true, false),
+            ("open circuit", BOTH, &[], LATELY, true, true, false),
+            ("disk full", BOTH, &[], LATELY, true, true, false),
+            // One full worker does not end the wait for the other.
+            ("another is full", BOTH, &[], LATELY, true, true, true),
+        ] {
+            let pool = WorkerPool::new();
+            pool.add_worker_state(make_worker("only", 8, 80.0)).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+            // A look at the worker fails at once, as on a drive that stalls.
+            selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+                rch_common::SshOptions {
+                    connect_timeout: Duration::ZERO,
+                    ..Default::default()
+                },
+            ))));
+            worker.set_capabilities(report(before)).await;
+            worker.set_capabilities(report(now)).await;
+            worker.backdate_lost_components(since);
+            // The next report says the same, and that is no new loss.
+            worker.set_capabilities(report(now)).await;
+            let mut request = pinned_component_request("waiting", "cargo clippy --workspace");
+            let full = |components: &[&str]| WorkerCapabilities {
+                disk_free_gb: Some(5.0),
+                build_disk_free_gb: Some(5.0),
+                ..report(components)
+            };
+            match case {
+                "lacks a tool too" => request.required_tools = vec!["absent".into()],
+                "drained" => worker.drain().await,
+                "open circuit" => worker.open_circuit().await,
+                "disk full" => worker.set_capabilities(full(now)).await,
+                "another is full" => {
+                    let other = make_worker("other", 8, 80.0);
+                    other.set_capabilities(full(BOTH)).await;
+                    pool.add_worker_state(other).await;
+                }
+                _ => {}
+            }
+
+            let ask = async || {
+                let mut round = selector.preview_round();
+                round.wait = WaitRules {
+                    queued,
+                    patient,
+                    ..WaitRules::default()
+                };
+                let result = round
+                    .select_in_round(&pool, &request, &HashSet::new())
+                    .await;
+                let looked = round.waits.causes().contains(&"toolchain component probe");
+                (result, looked)
+            };
+            let (result, looked) = ask().await;
+            assert!(result.worker.is_none(), "{case}: not without the component");
+            if waits {
+                assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{case}");
+                assert!(!looked, "{case}: this would keep the health check out");
+                worker.set_capabilities(report(before)).await;
+                worker
+                    .record_toolchain_preflight("nightly-2026-07-05".into(), true, None)
+                    .await;
+                let (result, _) = ask().await;
+                assert!(result.worker.is_some(), "{case}: {}", result.reason);
+            } else if ["lacks a tool too", "drained", "open circuit"].contains(&case) {
+                assert_ne!(result.reason, SelectionReason::AllWorkersBusy, "{case}");
+            } else if case == "disk full" {
+                let full = SelectionReason::NoAdmissibleWorkers("disk_headroom=1".into());
+                assert_eq!(result.reason, full, "{case}");
+            } else {
+                assert_eq!(
+                    result.reason,
+                    SelectionReason::NoAdmissibleWorkers("missing_toolchain_component=1".into()),
+                    "{case}"
+                );
+                assert!(looked, "{case}: the list may be out of date");
             }
         }
     }
