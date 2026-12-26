@@ -763,6 +763,8 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             .as_str()
             .context("missing build")?
             .parse::<u64>()?;
+        let build_text = build.to_string();
+        ensure!(admission["remote_build_id"].as_str() == Some(build_text.as_str()));
         if trial < 3 {
             let events = upload_events(&stderr);
             if trial == 2 {
@@ -826,7 +828,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             };
             ensure!(
                 owner["local_wrapper_id"] == wrapper
-                    && owner["remote_build_id"] == build.to_string()
+                    && owner["remote_build_id"].as_str() == Some(build_text.as_str())
                     && owner["worker_id"] == worker,
                 "{nonce} {action} changed admission: {job}"
             );
@@ -844,7 +846,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         let shown = inspect("show", terminal, true)?;
         let job = inspect("attach", terminal, true)?;
         let expected_build = if format == "--format=toon" && build >= (1_u64 << 53) {
-            Value::String(build.to_string())
+            Value::String(build_text)
         } else {
             Value::from(build)
         };
