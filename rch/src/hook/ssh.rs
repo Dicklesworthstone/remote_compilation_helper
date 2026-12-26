@@ -8325,13 +8325,15 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         // A write larger than the pipe cannot finish until the first delay;
         // readiness follows a second delay. Each is below the one deadline,
         // but their sum exceeds it, catching a reset between write and read.
+        // The sum exceeds it by 600 ms, because a loaded worker can keep this
+        // process from running for a while, and a late look finds both done.
         let script = format!(
-            "{}\nsleep 0.15; printf 'READY\\n'; exec cat",
+            "{}\nsleep 0.8; printf 'READY\\n'; exec cat",
             "#pad\n".repeat(18 * 1024)
         );
         let (_, bootstrap) = source_authority_lock_transport(WorkerPlatform::Windows, &script);
         let child = Command::new("sh")
-            .args(["-c", "sleep 0.15; exec sh -s"])
+            .args(["-c", "sleep 0.8; exec sh -s"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -8344,7 +8346,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             WorkerId::new("windows-deadline"),
             "READY",
             bootstrap.as_deref(),
-            Duration::from_millis(250),
+            Duration::from_secs(1),
             false,
         )
         .await;
