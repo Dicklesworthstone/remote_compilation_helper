@@ -1341,6 +1341,9 @@ impl SelectionDiagnostics {
     /// project cause when the daemon supplied one. Omit ineligible workers.
     #[must_use]
     pub fn blockers(&self) -> Vec<SelectionBlocker> {
+        let pinned = self.workers.iter().any(|worker| {
+            worker.reason_codes.first().map(String::as_str) == Some("selection.not_requested")
+        });
         let mut groups = std::collections::BTreeMap::<String, Vec<WorkerId>>::new();
         for worker in &self.workers {
             let Some(code) = worker.reason_codes.first() else {
@@ -1372,6 +1375,16 @@ impl SelectionDiagnostics {
                     .find(|reason| reason.starts_with("project."))
                     .unwrap_or(code)
                     .clone(),
+                // A build that has waited takes a smaller worker too, unless
+                // the caller named the worker (bd-5d3er). So what stops it at a
+                // full one is not its size, and fewer jobs would not help.
+                None if code == "slots.request_exceeds_capacity"
+                    && !pinned
+                    && worker.total_slots > 0
+                    && worker.available_slots == 0 =>
+                {
+                    "slots.insufficient".to_owned()
+                }
                 None => code.clone(),
             };
             groups
@@ -7089,6 +7102,51 @@ retry_max = 2
                 "project.lanes_full (busy, other), active_project_exclusion (legacy), \
                  disk_headroom_reserved (disk), project.source_fenced (fenced)"
             )
+        );
+    }
+
+    /// bd-ximpf: after an hour in the queue a build with `-j 4` was told that
+    /// six workers were too small. It would have run on any of them.
+    #[test]
+    fn a_full_small_worker_is_busy_unless_the_caller_named_it() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/goldens/ft_4tp7g/selection_diagnostics_no_workers_passed_health.json"
+        ))
+        .unwrap();
+        let mut diagnostics: SelectionDiagnostics =
+            serde_json::from_value(fixture["expected_response"]["diagnostics"].clone()).unwrap();
+        let template = diagnostics.workers.pop().unwrap();
+        let small =
+            |id: &str, total_slots, available_slots, code: &str| WorkerSelectionDiagnostic {
+                worker_id: WorkerId::new(id),
+                total_slots,
+                available_slots,
+                reason_codes: vec![code.to_owned()],
+                ..template.clone()
+            };
+        let too_small = "slots.request_exceeds_capacity";
+        diagnostics.workers = vec![
+            small("large", 8, 0, "slots.insufficient"),
+            small("full", 2, 0, too_small),
+            small("idle", 2, 1, too_small),
+            small("closed", 0, 0, too_small),
+        ];
+        assert_eq!(
+            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            Some(
+                "slots.insufficient (large, full), \
+                 slots.request_exceeds_capacity (idle, closed)"
+            )
+        );
+
+        // A named worker that is too small never takes the build.
+        diagnostics.workers = vec![
+            small("large", 8, 0, "selection.not_requested"),
+            small("full", 2, 0, too_small),
+        ];
+        assert_eq!(
+            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            Some("slots.request_exceeds_capacity (full)")
         );
     }
 
