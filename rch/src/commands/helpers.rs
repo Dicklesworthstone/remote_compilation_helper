@@ -1097,7 +1097,7 @@ pub async fn send_daemon_command(command: &str) -> Result<String> {
                     } else {
                         error
                             .context(DaemonError::SocketNotFound {
-                                socket_path: socket_path_str,
+                                socket_path: socket_path_str.clone(),
                             })
                             .context(api)
                     }
