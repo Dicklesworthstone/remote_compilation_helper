@@ -1578,11 +1578,41 @@ fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes
     wrong_owner.identity.local_wrapper_id = JobIdentity::new_local().local_wrapper_id;
     write_lease(&fixture.lease_path, &wrong_owner);
     check("--json", &known, "invalid_history");
+    let mut unbound = fixture.lease.clone();
+    unbound.strict_remote = false;
+    write_lease(&fixture.lease_path, &unbound);
+    check("--json", &known, "unbound_history");
+    let mut unsupported = fixture.lease.clone();
+    unsupported.schema_version += 1;
+    write_lease(&fixture.lease_path, &unsupported);
+    check("--json", &known, "invalid_history");
     let mut corrupt = fixture.lease.clone();
     corrupt.recovery.as_mut().unwrap()["phases"][0]["remote"] = json!("/mismatch");
     write_lease(&fixture.lease_path, &corrupt);
     check("--json", &known, "invalid_history");
     write_lease(&fixture.lease_path, &fixture.lease);
+    let journal = &fixture.lease.recovery.as_ref().unwrap()["phases"][0]["publication_journal"];
+    let sidecar = fixture
+        .lease_path
+        .parent()
+        .unwrap()
+        .join(journal["name"].as_str().unwrap());
+    let held = sidecar.with_extension("held");
+    fs::rename(&sidecar, &held).unwrap();
+    check("--json", &known, "history_missing");
+    assert!(!sidecar.exists());
+    fs::rename(held, &sidecar).unwrap();
+    check("--json", &known, "matched");
+    // A valid sealed prefix cannot authenticate an extra, incomplete frame.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&sidecar)
+        .unwrap()
+        .write_all(&[0, 0])
+        .unwrap();
+    let damaged = fs::read(&sidecar).unwrap();
+    check("--json", &known, "invalid_history");
+    assert_eq!(fs::read(&sidecar).unwrap(), damaged);
     let lock = fixture.lease_path.with_extension("recovery.lock");
     fs::rename(&lock, lock.with_extension("retained")).unwrap();
     check("--json", &known, "history_missing");

@@ -258,7 +258,8 @@ If you saved the whole receipt, use it directly. After checking the admission
 and delivery as above, compare the selected hash with `b3sum reports/test.json`
 at the actual destination. A later edit can change the bytes there.
 
-If a later reader lost its copy, use the original dispatcher's retained history.
+If a later reader lost its copy, use the original dispatcher's retained
+history for the strict remote job.
 Check for `job-result-digest-lookup-v1` in `rch --format=json capabilities`.
 For example, a supervisor that saved the original receipt before forwarding
 it to a pipe can read the expected identity from that private copy.

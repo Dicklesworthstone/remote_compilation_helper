@@ -513,7 +513,8 @@ fn inspect_digests_at(
         let (_, bytes) = owner.inspection_snapshot()?;
         let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
         ensure!(
-            lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION
+            lease.strict_remote
+                && lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION
                 && lease_bytes_fully_modeled(&bytes, &lease),
             Unavailable::UnboundHistory
         );
