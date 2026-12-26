@@ -67,13 +67,16 @@ fn spawn_live_daemon(dir: &Path) -> DaemonGuard {
     let socket = dir.join("rabsd.sock");
     let state = dir.join("state");
     let err = dir.join("daemon.err");
+    let out = dir.join("daemon.out");
     let child = Command::new(env!("CARGO_BIN_EXE_rabsd"))
         .env("RABS_SOCKET_PATH", &socket)
         .env("RABS_BOOT_MARKER", dir.join("rabsd.boot"))
         .env("RABS_STATE_DIR", &state)
         .env("RABS_LIVE_DEPENDENCY", "1")
         .env("RABS_CONFIG", "/nonexistent-rabs-config")
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(
+            std::fs::File::create(&out).expect("create daemon.out"),
+        ))
         .stderr(Stdio::from(
             std::fs::File::options()
                 .create(true)
@@ -85,7 +88,15 @@ fn spawn_live_daemon(dir: &Path) -> DaemonGuard {
         .expect("spawn rabsd");
     let guard = DaemonGuard(Some(child));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !socket.exists()
+    // Right after its start the daemon audits the store and holds it until the
+    // receipt is on disk. Operation history never waits for the store, so a
+    // request in that moment has none, and on a slow disk that is the first one.
+    let audited = || {
+        std::fs::read_to_string(&out)
+            .is_ok_and(|events| events.contains(r#""kind":"janitor-gc-sweep""#))
+    };
+    while !audited()
+        || !socket.exists()
         || !Command::new(env!("CARGO_BIN_EXE_rabsd"))
             .arg("--coord-status")
             .env("RABS_SOCKET_PATH", &socket)
