@@ -1219,7 +1219,7 @@ __odd=
 for candidate do
     case "$candidate" in *"
 "*|*"$__cr"*) __odd=1; continue;; esac
-    printf "%s\n" "$candidate" || exit 1
+    printf "%s\n" "$candidate" || { printf "RCH_GC_DISCOVERY_RECORD_FAILED\n" >&2; exit 1; }
 done
 [ -z "$__odd" ] || printf "%s\n" "$0" >&2'; "#;
 
@@ -1300,13 +1300,19 @@ const DROP_MOUNTED: &str = r#"__gc_drop_mounted() {
 /// still reports a vanished starting point and every other walk failure.
 ///
 /// The option does not cover a directory removed between its stat and its
-/// opening, so a complete walk is repeated, twice at most, when a vanished
-/// entry was its only complaint (bd-lvebw). Only a walk without any error is
-/// used, and a failed one leaves no records behind.
+/// opening. A walk is used all the same when its only complaints are such
+/// directories below the starting point and all of them are gone (bd-lvebw):
+/// what no longer exists cannot be removed. Repeating the walk did not help
+/// on a busy worker, where every walk met another one (18 lost sweeps in 88
+/// cycles). It is still repeated, twice at most, when a directory reported
+/// missing is there again or its name cannot be read back from the message,
+/// because find escapes quotes, backslashes and, in the C locale, everything
+/// that is not ASCII. Every other complaint aborts, and a failed walk leaves
+/// no records behind.
 ///
 /// A FUSE mount whose process is gone cannot even be examined, by nobody and
 /// until it is unmounted. Such mounts are the one other complaint after which
-/// the rest of the walk is used (bd-igg12).
+/// the rest of the walk is used (bd-igg12), alone or beside vanished ones.
 ///
 /// On macOS the temp base also holds a `TemporaryItems` folder for the login
 /// and for many system services. Opening a protected one blocks for about ten
@@ -1321,17 +1327,42 @@ __gc_apple=
 if [ "$(uname -s)" = Darwin ]; then __gc_apple=$__tmpscan; fi
 __gc_walk_once() {
   if [ "$__gc_prune_denied" -eq 1 ]; then
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+    LC_ALL=C find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \
       -o \( ! -readable -o ! -executable \) -prune \)
   else
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+    LC_ALL=C find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \)
   fi
+}
+__gc_walk_lost_only_gone() {
+  [ "$(cd "$__gc_walk_root" 2>/dev/null && pwd -P)" = "$__gc_walk_root" ] || return 1
+  printf '%s\n' "$__gc_walk_err" | (
+    __gc_gone=0
+    while IFS= read -r __gc_line; do
+      case "$__gc_line" in
+        RCH_GC_DISCOVERY_SKIPPED_PATH) continue ;;
+        'find: '*': Transport endpoint is not connected') continue ;;
+        'find: '*': No such file or directory') ;;
+        *) exit 1 ;;
+      esac
+      __gc_line=${__gc_line#find: }
+      __gc_line=${__gc_line%: No such file or directory}
+      case "$__gc_line" in "'"*"'") __gc_line=${__gc_line#?}; __gc_line=${__gc_line%?} ;; esac
+      case "$__gc_line" in
+        *[\'\\]*) exit 1 ;;
+        "$__gc_walk_root"/?*) ;;
+        *) exit 1 ;;
+      esac
+      if [ -e "$__gc_line" ] || [ -L "$__gc_line" ]; then exit 1; fi
+      __gc_gone=1
+    done
+    [ "$__gc_gone" -eq 1 ]
+  )
 }
 __gc_walk() {
   __gc_walk_root=$1; __gc_walk_depth=$2; shift 2
@@ -1345,6 +1376,11 @@ __gc_walk() {
     if printf '%s\n' "$__gc_walk_err" | grep -q "$__gc_walk_dead" &&
        ! printf '%s\n' "$__gc_walk_err" |
          grep -qvE "$__gc_walk_dead|^RCH_GC_DISCOVERY_SKIPPED_PATH\$"; then break; fi
+    if __gc_walk_lost_only_gone; then
+      __gc_walk_err=$(printf '%s\n' "$__gc_walk_err" |
+        grep -E "$__gc_walk_dead|^RCH_GC_DISCOVERY_SKIPPED_PATH\$")
+      break
+    fi
     __gc_walk_left=$((__gc_walk_left - 1))
     if [ "$__gc_walk_left" -eq 0 ] || [ -z "$__gc_walk_err" ] ||
        printf '%s\n' "$__gc_walk_err" |
@@ -4757,9 +4793,8 @@ exit "$TEST_CYGPATH_STATUS"
     /// An entry that vanishes between readdir and stat must not abort the
     /// sweep (bd-putwo). The wrapper reproduces what find does then: every
     /// walk run without `-ignore_readdir_race` reports the entry and exits 1.
-    /// A find that rejects the option keeps the strict walk, which still
-    /// lists everything when nothing vanishes and still aborts when something
-    /// does.
+    /// A find that rejects the option lists everything too: the entry its walk
+    /// complains about is gone.
     #[cfg(unix)]
     #[test]
     fn posix_inventory_ignores_entries_that_vanish_mid_walk() {
@@ -4774,11 +4809,7 @@ exit "$TEST_CYGPATH_STATUS"
              /usr/bin/find \"$@\" || exit $?\n\
              echo \"find: '$1/recovery.done.started': No such file or directory\" >&2; exit 1\n\
              fi\n";
-        for (support, race, complete) in [
-            (SUPPORTED, RACE, true),
-            (UNSUPPORTED, "", true),
-            (UNSUPPORTED, RACE, false),
-        ] {
+        for (support, race) in [(SUPPORTED, RACE), (UNSUPPORTED, ""), (UNSUPPORTED, RACE)] {
             let fixture = posix_inventory_fixture();
             let root = fixture.path();
             let base = root.join("projects");
@@ -4796,45 +4827,56 @@ exit "$TEST_CYGPATH_STATUS"
             let output = posix_inventory_fixture_output(root, &base, &temp, Some(&wrapper));
             let stdout = String::from_utf8_lossy(&output.stdout);
             let entries = parse_target_entries(&stdout);
-            if complete {
-                assert!(output.status.success(), "{wrapper}: {output:?}");
-                assert_eq!(entries.len(), candidates.len(), "{wrapper}: {stdout}");
-                for candidate in &candidates {
-                    let physical = fs::canonicalize(candidate).unwrap();
-                    assert!(
-                        entries
-                            .iter()
-                            .any(|entry| entry.path == physical.to_str().unwrap()),
-                        "{wrapper}: {stdout}"
-                    );
-                }
-            } else {
-                assert!(!output.status.success(), "{wrapper}: {output:?}");
-                assert!(entries.is_empty(), "{wrapper}: {stdout}");
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
-                );
-            }
+            assert!(output.status.success(), "{wrapper}: {output:?}");
+            assert_eq!(entries.len(), candidates.len(), "{wrapper}: {stdout}");
             for candidate in &candidates {
+                let physical = fs::canonicalize(candidate).unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry.path == physical.to_str().unwrap()),
+                    "{wrapper}: {stdout}"
+                );
                 assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
             }
         }
     }
 
     /// `-ignore_readdir_race` does not cover a directory removed just before
-    /// find opens it (bd-lvebw). Only that complaint repeats a walk, at most
-    /// twice, and only a walk without any error counts.
+    /// find opens it (bd-lvebw). A walk whose only complaints name such
+    /// directories below its root is used at once, however many there are: a
+    /// busy worker loses one during every walk. When a name reported missing
+    /// is there again, or cannot be read back, the walk is repeated, at most
+    /// twice. Everything else aborts.
     #[cfg(unix)]
     #[test]
-    fn posix_inventory_repeats_a_walk_only_for_a_vanished_directory() {
+    fn posix_inventory_uses_a_walk_that_lost_only_vanished_directories() {
         use std::fs;
 
         const VANISHED: &str = "No such file or directory";
-        for (failures, error, complete, walks) in [
-            (1, VANISHED, true, 2),
-            (2, VANISHED, true, 3),
-            (9, VANISHED, false, 3),
-            (1, "Input/output error", false, 1),
+        const GONE: &str = "find: '$1/.tmpGone': No such file or directory";
+        let two_gone = format!("{GONE}\\nfind: $1/deep er/.tmpToo: {VANISHED}");
+        let back = format!("find: '$1/repo': {VANISHED}");
+        let gone_and_back = format!("{GONE}\\n{back}");
+        let quoted = format!("find: '$1/it\\\\\\\\'s gone': {VANISHED}");
+        let outside = format!("find: '$1-other/.tmpGone': {VANISHED}");
+        let itself = format!("find: '$1': {VANISHED}");
+        let mixed = format!("{GONE}\\nfind: '$1/bad': Input/output error");
+        // A FUSE mount without its process, which complains in every walk.
+        const DEAD: &str = "find: '$1/mnt': Transport endpoint is not connected";
+        let gone_and_dead = format!("{GONE}\\n{DEAD}");
+        for (failures, errors, complete, walks) in [
+            (9, GONE, true, 1),
+            (9, two_gone.as_str(), true, 1),
+            (9, gone_and_dead.as_str(), true, 1),
+            (1, back.as_str(), true, 2),
+            (2, gone_and_back.as_str(), true, 3),
+            (9, gone_and_back.as_str(), false, 3),
+            (9, quoted.as_str(), false, 3),
+            (9, outside.as_str(), false, 3),
+            (9, itself.as_str(), false, 3),
+            (9, mixed.as_str(), false, 1),
+            (1, "find: '$1/bad': Input/output error", false, 1),
         ] {
             let fixture = posix_inventory_fixture();
             let root = fixture.path();
@@ -4843,7 +4885,7 @@ exit "$TEST_CYGPATH_STATUS"
             let candidate = base.join("repo/.rch-target-worker-job-1");
             fs::create_dir_all(&candidate).unwrap();
             fs::create_dir_all(&temp).unwrap();
-            // Its note beside the error must not decide whether to repeat.
+            // Its note beside the error must not decide what happens next.
             fs::create_dir_all(base.join("odd\n/.rch-target-worker-job-2")).unwrap();
             let log = root.join("walks");
             // The walk of the configured root lists its candidate and then
@@ -4854,7 +4896,7 @@ exit "$TEST_CYGPATH_STATUS"
                  echo walk >> '{log}'\n\
                  /usr/bin/find \"$@\" || exit $?\n\
                  [ \"$(grep -c walk '{log}')\" -gt {failures} ] || {{\n\
-                 echo \"find: '$1/.tmpGone': {error}\" >&2; exit 1; }}\n\
+                 printf '%b\\n' \"{errors}\" >&2; exit 1; }}\n\
                  exit 0\n\
                  fi\n\
                  exec /usr/bin/find \"$@\"\n",
@@ -4866,12 +4908,12 @@ exit "$TEST_CYGPATH_STATUS"
             assert_eq!(
                 output.status.success(),
                 complete,
-                "{failures} {error}: {output:?}"
+                "{failures} {errors}: {output:?}"
             );
             assert_eq!(
                 fs::read_to_string(&log).unwrap().lines().count(),
                 walks,
-                "{failures} {error}"
+                "{failures} {errors}: {stderr}"
             );
             // Repeating a walk must not list its candidate twice.
             assert_eq!(
@@ -4879,10 +4921,17 @@ exit "$TEST_CYGPATH_STATUS"
                 usize::from(complete),
                 "{stdout}"
             );
-            if !complete {
-                assert!(stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"), "{stderr}");
-                assert!(stderr.contains(error), "{stderr}");
-            }
+            assert_eq!(
+                stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"),
+                !complete,
+                "{stderr}"
+            );
+            // An aborted sweep says why; a walk that was used names a dead
+            // mount and the folder whose name no record can hold, no more.
+            let dead = errors.ends_with(DEAD);
+            assert_eq!(stderr.contains("find: "), !complete || dead, "{stderr}");
+            assert!(!complete || !stderr.contains(VANISHED), "{stderr}");
+            assert!(stderr.contains("RCH_GC_DISCOVERY_SKIPPED_PATH"), "{stderr}");
         }
     }
 
