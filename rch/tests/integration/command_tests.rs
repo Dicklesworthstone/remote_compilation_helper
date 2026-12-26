@@ -3644,26 +3644,43 @@ fn test_exec_refuses_non_compilation_local_fallback_when_remote_required() {
         "TEST START: test_exec_refuses_non_compilation_local_fallback_when_remote_required"
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rch"))
-        .env("RCH_REQUIRE_REMOTE", "1")
-        .args(["exec", "--", "echo", "should_not_run_locally"])
-        .output()
-        .expect("Failed to run rch exec non-compilation command");
+    for (command, reason) in [
+        (
+            &["echo", "should_not_run_locally"][..],
+            "no compilation keyword",
+        ),
+        (
+            &["cargo", "cargo", "test"][..],
+            r#"cargo subcommand "cargo" not interceptable"#,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .args(["exec", "--"])
+            .args(command)
+            .output()
+            .expect("Failed to run rch exec non-compilation command");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "RCH_REQUIRE_REMOTE=1 must fail closed for non-compilation exec commands"
-    );
-    assert!(
-        stdout.trim().is_empty(),
-        "non-compilation command must not execute locally; stdout={stdout:?}"
-    );
-    assert_contains(
-        &stderr,
-        "remote required; refusing local fallback [RCH-E301] (non-compilation command)",
-    );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "RCH_REQUIRE_REMOTE=1 must fail closed for non-compilation exec commands"
+        );
+        assert!(
+            stdout.trim().is_empty(),
+            "non-compilation command must not execute locally; stdout={stdout:?}"
+        );
+        assert_contains(
+            &stderr,
+            "remote required; refusing local fallback [RCH-E301] (non-compilation command)",
+        );
+        assert_contains(
+            &stderr,
+            &format!("[RCH] {reason}; the same command will be refused every time"),
+        );
+    }
 
     crate::test_log!(
         "TEST PASS: test_exec_refuses_non_compilation_local_fallback_when_remote_required"

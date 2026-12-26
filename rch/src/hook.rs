@@ -6474,12 +6474,21 @@ pub async fn run_exec(
         // RCH_REQUIRE_REMOTE for explicit `rch exec` invocations.
         warn!("exec called with non-compilation command: {}", command);
         let reporter = HookReporter::new(OutputVisibility::Summary);
-        exit_with_local_fallback(
+        if require_remote {
+            // Scripts have repeated such a command for hours: say what was
+            // read, and that asking again changes nothing.
+            reporter.summary_critical(&format!(
+                "[RCH] {}; the same command will be refused every time",
+                classification.reason
+            ));
+        }
+        exit_with_local_fallback_recording(
             &command,
             &reporter,
             "non-compilation command",
             require_remote,
-            RefusalSource::Classification,
+            Some(&classification.reason),
+            ExecRefusal::new(RefusalSource::Classification),
         );
     }
 
