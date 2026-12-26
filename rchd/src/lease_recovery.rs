@@ -63,6 +63,7 @@ const RECOVERY_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Local parent-lifetime/exit slack stays fixed when remote latency is scaled.
 const RECOVER_EXIT_SLACK: Duration = Duration::from_secs(30);
 /// Keep diagnostics bounded even when a recovery produces gigabytes of output.
+const RECOVER_STDERR_HEAD_BYTES: usize = 4 * 1024;
 const RECOVER_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// Reap the direct child after timeout without wedging the recovery service.
 const RECOVER_REAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1429,7 +1430,7 @@ async fn eligible_recoveries(
     eligible
 }
 
-/// Run `rch jobs recover` for one lease; the error is the tail of its stderr.
+/// Run `rch jobs recover` for one lease; the error quotes both ends of its own.
 async fn recover(
     rch: &Path,
     socket: &Path,
@@ -1726,7 +1727,7 @@ async fn recover_in_with_policy(
         return confirm_recovery_before(&before, &after, window)
             .map(|()| RecoveryOutcome::Recovered);
     }
-    Err(format!("{status}: {}", diagnostic_tail(&stderr)))
+    Err(format!("{status}: {}", stderr.excerpt()))
 }
 
 fn confirm_recovery_before(
@@ -1740,23 +1741,78 @@ fn confirm_recovery_before(
     verified
 }
 
-fn diagnostic_tail(bytes: &[u8]) -> String {
-    // A byte-bounded tail may begin inside a UTF-8 codepoint. Lossy decoding
-    // keeps diagnostics printable without interpreting bytes as authority.
-    String::from_utf8_lossy(bytes)
-        .trim()
-        .chars()
-        .rev()
-        .take(400)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+/// The two ends of what a recovery client wrote to stderr.
+#[derive(Debug)]
+struct RecoveryStderr {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    /// The tail no longer holds everything.
+    cut: bool,
+}
+
+impl RecoveryStderr {
+    fn new() -> Self {
+        Self {
+            head: Vec::with_capacity(RECOVER_STDERR_HEAD_BYTES),
+            tail: Vec::with_capacity(RECOVER_STDERR_TAIL_BYTES),
+            cut: false,
+        }
+    }
+
+    fn keep(&mut self, chunk: &[u8]) {
+        let free = RECOVER_STDERR_HEAD_BYTES - self.head.len();
+        self.head.extend_from_slice(&chunk[..chunk.len().min(free)]);
+        let retained = RECOVER_STDERR_TAIL_BYTES - chunk.len();
+        if self.tail.len() > retained {
+            self.tail.drain(..self.tail.len() - retained);
+            self.cut = true;
+        }
+        self.tail.extend_from_slice(chunk);
+    }
+
+    /// The end, and before it the start of the client's error if that is
+    /// further up. A failed `rm -rf` names the file that stayed first and then
+    /// every folder above it, so the end alone hides the cause (bd-p1pes).
+    fn excerpt(&self) -> String {
+        const PART_CHARS: usize = 400;
+        // A byte-bounded part may begin or end inside a UTF-8 codepoint. Lossy
+        // decoding keeps diagnostics printable without interpreting bytes as
+        // authority.
+        let mut text = String::from_utf8_lossy(&self.tail).into_owned();
+        if self.cut {
+            text = format!("{}\n{text}", String::from_utf8_lossy(&self.head));
+        }
+        let text = text.trim();
+        let end = text
+            .char_indices()
+            .rev()
+            .nth(PART_CHARS - 1)
+            .map_or(0, |(at, _)| at);
+        // The client's own log lines come before its one final error.
+        let error = if text.starts_with("Error: ") {
+            Some(0)
+        } else {
+            text.find("\nError: ").map(|at| at + 1)
+        };
+        match error {
+            Some(error) if error < end => {
+                let start = text[error..end]
+                    .char_indices()
+                    .nth(PART_CHARS)
+                    .map(|(length, _)| &text[error..error + length]);
+                start.map_or_else(
+                    || text[error..].to_owned(),
+                    |start| format!("{start} [...] {}", &text[end..]),
+                )
+            }
+            _ => text[end..].to_owned(),
+        }
+    }
 }
 
 async fn drain_recovery_stderr(
     reader: &mut (impl AsyncRead + Unpin),
-    tail: &mut Vec<u8>,
+    stderr: &mut RecoveryStderr,
 ) -> std::io::Result<()> {
     let mut chunk = [0u8; 4096];
     loop {
@@ -1764,13 +1820,9 @@ async fn drain_recovery_stderr(
         if count == 0 {
             return Ok(());
         }
-        let retained = RECOVER_STDERR_TAIL_BYTES - count;
-        if tail.len() > retained {
-            tail.drain(..tail.len() - retained);
-        }
-        tail.extend_from_slice(&chunk[..count]);
         // Continue draining after the cap: stopping here would block the child
         // on a full pipe and turn noisy but healthy recovery into a timeout.
+        stderr.keep(&chunk[..count]);
     }
 }
 
@@ -1780,7 +1832,7 @@ async fn drain_recovery_stderr(
 async fn collect_recovery_child(
     mut child: OwnedProcessGroup,
     deadline: Instant,
-) -> Result<(ExitStatus, Vec<u8>), String> {
+) -> Result<(ExitStatus, RecoveryStderr), String> {
     let stderr = child
         .take_stderr()
         .ok_or_else(|| "recovery child has no diagnostic pipe".to_owned())?;
@@ -1791,17 +1843,17 @@ async fn collect_recovery_child_stream(
     mut child: OwnedProcessGroup,
     mut stderr: impl AsyncRead + Unpin,
     deadline: Instant,
-) -> Result<(ExitStatus, Vec<u8>), String> {
+) -> Result<(ExitStatus, RecoveryStderr), String> {
     // Child::wait closes its stdin on some platforms. Keep the parent lifetime
     // pipe independently owned until collection ends or admission is revoked.
     let _parent_lifetime = child.take_stdin();
-    let mut tail = Vec::with_capacity(RECOVER_STDERR_TAIL_BYTES);
+    let mut said = RecoveryStderr::new();
     let completed = before_recovery_deadline(deadline, async {
-        tokio::try_join!(child.wait(), drain_recovery_stderr(&mut stderr, &mut tail))
+        tokio::try_join!(child.wait(), drain_recovery_stderr(&mut stderr, &mut said))
     })
     .await;
     let failure = match completed {
-        Some(Ok((status, ()))) => return Ok((status, tail)),
+        Some(Ok((status, ()))) => return Ok((status, said)),
         Some(Err(error)) => format!("cannot collect recovery child: {error}"),
         None => "recovery timed out waiting for child exit and diagnostic EOF".to_owned(),
     };
@@ -1815,7 +1867,7 @@ async fn collect_recovery_child_stream(
         Ok(Err(error)) => format!("; child reap failed: {error}"),
         Err(_) => "; child reap remains unconfirmed".to_owned(),
     };
-    Err(format!("{failure}{cleanup}: {}", diagnostic_tail(&tail)))
+    Err(format!("{failure}{cleanup}: {}", said.excerpt()))
 }
 
 #[cfg(test)]
@@ -5161,11 +5213,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_stderr_drains_beyond_capacity_and_keeps_only_the_tail() {
+    async fn recovery_stderr_drains_beyond_capacity_and_keeps_only_both_ends() {
         use tokio::io::AsyncWriteExt as _;
 
         let (mut sender, mut receiver) = tokio::io::duplex(128);
-        let mut tail = Vec::with_capacity(RECOVER_STDERR_TAIL_BYTES);
+        let mut said = RecoveryStderr::new();
         let expected = vec![0xfe; RECOVER_STDERR_TAIL_BYTES];
         let producer = async {
             for _ in 0..512 {
@@ -5174,7 +5226,7 @@ mod tests {
             sender.write_all(&expected).await.unwrap();
             sender.shutdown().await.unwrap();
         };
-        let consumer = drain_recovery_stderr(&mut receiver, &mut tail);
+        let consumer = drain_recovery_stderr(&mut receiver, &mut said);
         // Only a hang guard: 2 MiB through a 128-byte pipe is ~16k wakeups,
         // which exceeded 10 s on a Mac at load 64.
         let ((), drained) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -5183,9 +5235,67 @@ mod tests {
         .await
         .unwrap();
         drained.unwrap();
-        assert_eq!(tail, expected);
-        assert_eq!(tail.capacity(), RECOVER_STDERR_TAIL_BYTES);
-        assert_eq!(diagnostic_tail(&tail).chars().count(), 400);
+        assert_eq!(said.tail, expected);
+        assert_eq!(said.tail.capacity(), RECOVER_STDERR_TAIL_BYTES);
+        assert_eq!(said.head, vec![b'x'; RECOVER_STDERR_HEAD_BYTES]);
+        assert_eq!(said.head.capacity(), RECOVER_STDERR_HEAD_BYTES);
+        assert_eq!(said.excerpt().chars().count(), 400);
+    }
+
+    /// bd-p1pes: a folder on the Mac mini could not be removed because of two
+    /// named pipes. The log kept only the end, which named the folders.
+    #[test]
+    fn a_failed_recovery_is_quoted_from_the_start_of_its_error() {
+        let excerpt = |text: &str| {
+            let mut said = RecoveryStderr::new();
+            for chunk in text.as_bytes().chunks(4096) {
+                said.keep(chunk);
+            }
+            said.excerpt()
+        };
+        let log = "2026-12-25T18:34:01Z  WARN rch::hook: a line of the client's log\n".repeat(9);
+        let cause = "Error: remote command failed: rm: p/startup-certificate.pipe: Not permitted";
+        let folder = "rm: p/ünused: Directory not empty\n";
+        for (what, text, starts, ends) in [
+            ("short", format!("{log}{cause}\n"), None, cause),
+            ("an error of its own", cause.to_owned(), Some(cause), cause),
+            (
+                "an error that fits",
+                format!("{log}{cause}\n{}", folder.repeat(14)),
+                Some(cause),
+                folder.trim_end(),
+            ),
+            (
+                "a long error",
+                format!("{log}{cause}\n{}", folder.repeat(40)),
+                Some(cause),
+                folder.trim_end(),
+            ),
+            (
+                "an error longer than the tail",
+                format!("{log}{cause}\n{}Error: later\n", folder.repeat(3000)),
+                Some(cause),
+                "Error: later",
+            ),
+            (
+                "no error, as after a timeout",
+                format!("{}last line\n", log.repeat(50)),
+                None,
+                "last line",
+            ),
+        ] {
+            let said = excerpt(&text);
+            assert!(said.ends_with(ends), "{what}: {said}");
+            let length = said.chars().count();
+            match starts {
+                Some(starts) => assert!(said.starts_with(starts), "{what}: {said}"),
+                None => assert_eq!(length, 400, "{what}: {said}"),
+            }
+            assert!(length <= 400 + 7 + 400, "{what}: {length}");
+            assert_eq!(said.contains(" [...] "), what.contains("long"), "{what}");
+        }
+        assert_eq!(excerpt("  \n"), "");
+        assert_eq!(excerpt("no route to host\n"), "no route to host");
     }
 
     #[cfg(unix)]
@@ -5227,13 +5337,13 @@ mod tests {
              printf 'final recovery failure\\n' >&2; exit 7",
         )
         .await;
-        let (status, tail) =
+        let (status, said) =
             collect_recovery_child(child, Instant::now() + Duration::from_secs(10))
                 .await
                 .unwrap();
         assert_eq!(status.code(), Some(7));
-        assert_eq!(tail.len(), RECOVER_STDERR_TAIL_BYTES);
-        assert!(diagnostic_tail(&tail).ends_with("final recovery failure"));
+        assert_eq!(said.tail.len(), RECOVER_STDERR_TAIL_BYTES);
+        assert!(said.excerpt().ends_with("final recovery failure"));
     }
 
     #[cfg(unix)]
