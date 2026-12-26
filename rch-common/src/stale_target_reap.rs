@@ -7146,13 +7146,13 @@ flock -n "$lock" true;
         use std::os::unix::fs::symlink;
 
         for marker_location in ["candidate", "descendant", "ancestor", "sibling"] {
-            let directory = tempfile::Builder::new()
+            // Removed afterwards: kept on a worker, the marker in it would
+            // hold the whole mirror for good (bd-q7vsu).
+            let guard = tempfile::Builder::new()
                 .prefix("source-gc-retention-")
-                .disable_cleanup(true)
                 .tempdir()
-                .unwrap()
-                .keep();
-            let directory = directory.canonicalize().unwrap();
+                .unwrap();
+            let directory = guard.path().canonicalize().unwrap();
             let candidate = directory.join("project/candidate with ' quote");
             let registry = directory.join("claims");
             std::fs::create_dir_all(&candidate).unwrap();

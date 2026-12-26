@@ -11,7 +11,8 @@
 
 use super::{Failure, Result};
 use rch_common::types::{
-    BuildCpuReservation, BuildDiskBudget, BuildDiskReservation, SeparateStagingDisk,
+    BuildCpuReservation, BuildDiskBudget, BuildDiskReservation, BuildMemoryNeed,
+    BuildMemoryReservation, SeparateStagingDisk,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
@@ -67,6 +68,7 @@ pub(super) struct Reservation {
     pub budget: u64,
     pub floor: u64,
     pub cpu: Option<CpuReservation>,
+    pub memory: Option<MemoryReservation>,
     /// The room held for this build during its upload, which becomes its own.
     pub takes_over: Option<Hold>,
     /// The target pool whose source folder this build uses (bd-ljbuy).
@@ -130,6 +132,7 @@ impl CpuReservation {
                 requested_slots: slots,
                 capacity_slots: 0,
                 reserved_slots: 0,
+                memory: None,
             });
             failure
         };
@@ -143,6 +146,29 @@ impl CpuReservation {
             required: true,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MemoryReservation {
+    pub need: BuildMemoryNeed,
+    /// Observed by the worker. `None` where that is not possible.
+    pub capacity: Option<u64>,
+}
+
+impl MemoryReservation {
+    pub(super) fn for_worker(need: BuildMemoryNeed) -> Self {
+        let capacity = memory_capacity();
+        Self { need, capacity }
+    }
+}
+
+/// RAM that builds may hold here together: all but a sixteenth, which the
+/// system needs. Swap does not count. A machine that lives on it is slow for
+/// every build, and its last pages are gone when the kernel starts to kill.
+fn memory_capacity() -> Option<u64> {
+    let ram = rch_telemetry::collect::memory::MemoryInfo::read_from_proc().ok()?;
+    let ram = ram.total_kb.checked_mul(1024)?;
+    Some(ram - ram / 16).filter(|bytes| *bytes > 0)
 }
 
 /// CPU slots that builds may hold here together: one for each CPU, or fewer if
@@ -185,23 +211,42 @@ pub(super) struct CpuRefusal {
     pub requested_slots: u32,
     pub capacity_slots: u32,
     pub reserved_slots: u64,
+    /// The memory asked for, if it is what does not fit.
+    pub memory: Option<MemoryRefusal>,
 }
 
 impl CpuRefusal {
     fn fits(self) -> bool {
-        self.reserved_slots + u64::from(self.requested_slots) <= u64::from(self.capacity_slots)
+        self.memory.is_none()
+            && self.reserved_slots + u64::from(self.requested_slots)
+                <= u64::from(self.capacity_slots)
     }
 
     fn failure(self) -> Failure {
-        let mut failure = Failure::new(
-            "capacity_busy",
-            0,
-            0,
-            "worker CPU capacity cannot cover active build reservations",
-        );
+        let detail = match self.memory {
+            Some(memory) => {
+                let gib = |bytes: u64| bytes as f64 / BuildDiskBudget::GIB as f64;
+                format!(
+                    "this command needed {:.1} GiB of RAM before, and the builds here reserve \
+                     {:.1} of {:.1} GiB",
+                    gib(memory.requested_bytes),
+                    gib(memory.reserved_bytes),
+                    gib(memory.capacity_bytes),
+                )
+            }
+            None => "worker CPU capacity cannot cover active build reservations".to_owned(),
+        };
+        let mut failure = Failure::new("capacity_busy", 0, 0, detail);
         failure.cpu = Some(self);
         failure
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct MemoryRefusal {
+    pub requested_bytes: u64,
+    pub capacity_bytes: u64,
+    pub reserved_bytes: u64,
 }
 
 pub(super) struct Admission {
@@ -277,6 +322,10 @@ struct Entry {
     cpu_slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_capacity: Option<u32>,
+    /// Absent if nothing is known about the build's command, and for builds of
+    /// older dispatchers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overlay_pool: Option<String>,
     /// From the build's own file, never from the shared ledger.
@@ -324,6 +373,7 @@ impl From<&Reservation> for Entry {
             floor: reservation.floor,
             cpu_slots: reservation.cpu.map(|cpu| cpu.slots),
             cpu_capacity: reservation.cpu.map(|cpu| cpu.capacity),
+            memory_bytes: reservation.memory.map(|memory| memory.need.bytes.get()),
             overlay_pool: reservation.overlay_pool.clone(),
             written: None,
             extra: BTreeMap::new(),
@@ -933,6 +983,8 @@ pub(crate) struct BuildReservations {
     pub disk: Vec<BuildDiskReservation>,
     /// Absent only when this worker cannot read its own CPU count.
     pub cpu: Option<BuildCpuReservation>,
+    /// Absent only when this worker cannot read its own RAM.
+    pub memory: Option<BuildMemoryReservation>,
     /// The target pools that clean-overlay builds use, each once.
     pub overlay_pools: Vec<String>,
     /// Set if the staging root has free space of its own.
@@ -972,8 +1024,8 @@ pub(crate) fn probe_build_reservations(roots: &BuildRoots) -> Result<BuildReserv
         Registry::root_path(),
         roots,
         crate::cache::on_network,
-        // The same count CPU admission uses. Without it, report disk alone.
-        build_slots().ok(),
+        // The same figures admission uses. Without them, report disk alone.
+        (build_slots().ok(), memory_capacity()),
         Instant::now() + Duration::from_millis(250),
     )
 }
@@ -982,7 +1034,7 @@ fn probe_at(
     root: PathBuf,
     roots: &BuildRoots,
     on_share: impl Fn(&Path) -> bool,
-    cpu_capacity: Option<u32>,
+    (cpu_capacity, memory_capacity): (Option<u32>, Option<u64>),
     deadline: Instant,
 ) -> Result<BuildReservations> {
     let separate = roots.separate_staging(on_share);
@@ -993,6 +1045,12 @@ fn probe_at(
                 capacity_slots,
                 reserved_slots,
             }
+        })
+    };
+    let memory = |entries: &[Entry]| {
+        memory_capacity.map(|capacity_bytes| BuildMemoryReservation {
+            capacity_bytes,
+            reserved_bytes: reserved_memory(entries),
         })
     };
     let shared: Vec<_> = (roots.projects.iter())
@@ -1008,6 +1066,7 @@ fn probe_at(
     let idle = || {
         Ok(BuildReservations {
             cpu: cpu(&[]),
+            memory: memory(&[]),
             separate_staging: separate.map(|_| SeparateStagingDisk::default()),
             cargo_cache: cargo_cache(&[])?,
             ..Default::default()
@@ -1048,6 +1107,7 @@ fn probe_at(
     heartbeat()?;
     Ok(BuildReservations {
         cpu: cpu(&entries),
+        memory: memory(&entries),
         disk,
         separate_staging,
         cargo_cache,
@@ -1192,7 +1252,31 @@ fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefu
         requested_slots: cpu.slots,
         capacity_slots,
         reserved_slots,
+        memory: memory_shortage(records, reservation),
     })
+}
+
+/// What is missing if the known needs of the live builds and of this one exceed
+/// the RAM. Beside builds without a known need, or alone, a build is never
+/// refused: it may need more than any machine has, and still get through with
+/// swap or with fewer compilers at once.
+fn memory_shortage(records: &[Entry], reservation: &Reservation) -> Option<MemoryRefusal> {
+    let memory = reservation.memory.filter(|memory| memory.need.required)?;
+    let refusal = MemoryRefusal {
+        requested_bytes: memory.need.bytes.get(),
+        capacity_bytes: memory.capacity?,
+        reserved_bytes: reserved_memory(records),
+    };
+    let together = refusal
+        .reserved_bytes
+        .saturating_add(refusal.requested_bytes);
+    (refusal.reserved_bytes > 0 && together > refusal.capacity_bytes).then_some(refusal)
+}
+
+fn reserved_memory(records: &[Entry]) -> u64 {
+    (records.iter())
+        .filter_map(|entry| entry.memory_bytes)
+        .fold(0, u64::saturating_add)
 }
 
 /// The slot capacity live entries leave binding on a worker that now observes
@@ -1399,17 +1483,18 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
     Ok(result)
 }
 
-/// The most memory that one process of a build held. The daemon keeps it, and
-/// avoids machines with less RAM for the command (bd-4uo9p). The sum over all
-/// processes would mislead it: a build uses fewer compilers at once where it
-/// gets fewer cores, but its largest crate needs the same everywhere.
+/// The most memory that a build held at one time, and the most that one of its
+/// processes did (bd-4uo9p). The first is what the ledger reserves for the next
+/// build of this command. The second tells the daemon which machines are too
+/// small: a build uses fewer compilers at once where it gets fewer cores, but
+/// its largest crate needs the same everywhere.
 ///
-/// It is measured on a thread of its own, which ends with the process: a
+/// Both are measured on a thread of its own, which ends with the process: a
 /// machine that runs out of memory may delay it, never the supervisor.
 #[derive(Clone, Default)]
-pub(super) struct LargestProcess(std::sync::Arc<AtomicU64>);
+pub(super) struct BuildMemory(std::sync::Arc<[AtomicU64; 2]>);
 
-impl LargestProcess {
+impl BuildMemory {
     /// Only Linux says how much of a process is swapped out.
     pub(super) fn watch(group: u32) -> Self {
         let peak = Self::default();
@@ -1427,14 +1512,17 @@ impl LargestProcess {
                         std::thread::sleep(rest);
                         let began = Instant::now();
                         if let Ok(processes) = process_snapshot(&mut || Ok(())) {
-                            let members = processes.values().filter(|one| one.group == group);
-                            for process in members {
-                                let status = format!("/proc/{}/status", process.pid);
-                                if let Ok(status) = std::fs::read_to_string(status)
-                                    && let Some(bytes) = private_memory(&status)
-                                {
-                                    seen.0.fetch_max(bytes, Ordering::Relaxed);
-                                }
+                            let held: Vec<_> = (processes.values())
+                                .filter(|one| one.group == group)
+                                .filter_map(|one| {
+                                    let status = format!("/proc/{}/status", one.pid);
+                                    private_memory(&std::fs::read_to_string(status).ok()?)
+                                })
+                                .collect();
+                            let largest = held.iter().copied().max().unwrap_or(0);
+                            let together = held.into_iter().fold(0, u64::saturating_add);
+                            for (peak, now) in seen.0.iter().zip([together, largest]) {
+                                peak.fetch_max(now, Ordering::Relaxed);
                             }
                         }
                         rest = (began.elapsed())
@@ -1448,9 +1536,12 @@ impl LargestProcess {
         peak
     }
 
-    /// `None` if the build ended before the first measurement.
-    pub(super) fn bytes(&self) -> Option<u64> {
-        Some(self.0.load(Ordering::Relaxed)).filter(|bytes| *bytes > 0)
+    /// All processes together, and the largest. `None` if the build ended before
+    /// the first measurement.
+    pub(super) fn peaks(&self) -> Option<(u64, u64)> {
+        let [together, largest] = &*self.0;
+        let together = together.load(Ordering::Relaxed);
+        (together > 0).then(|| (together, largest.load(Ordering::Relaxed)))
     }
 }
 
@@ -1849,6 +1940,7 @@ mod tests {
             budget,
             floor,
             cpu: None,
+            memory: None,
             takes_over: None,
             overlay_pool: None,
         }
@@ -1876,17 +1968,12 @@ mod tests {
         let fixture = Fixture::new();
         let missing = fixture.root.join("absent");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let probe = |root: PathBuf, cpu_capacity, deadline| {
-            probe_at(
-                root,
-                &BuildRoots::default(),
-                |_| false,
-                cpu_capacity,
-                deadline,
-            )
+        let worker = (Some(6), Some(30 * GIB));
+        let probe = |root: PathBuf, worker, deadline| {
+            probe_at(root, &BuildRoots::default(), |_| false, worker, deadline)
         };
         let idle = |root: PathBuf| {
-            let report = probe(root, Some(6), deadline).unwrap();
+            let report = probe(root, worker, deadline).unwrap();
             assert!(report.disk.is_empty());
             assert_eq!(report.separate_staging, None);
             assert_eq!(
@@ -1896,6 +1983,13 @@ mod tests {
                     reserved_slots: 0,
                 })
             );
+            assert_eq!(
+                report.memory,
+                Some(BuildMemoryReservation {
+                    capacity_bytes: 30 * GIB,
+                    reserved_bytes: 0,
+                })
+            );
         };
         idle(missing.clone());
         assert!(!missing.exists());
@@ -1903,20 +1997,121 @@ mod tests {
         idle(root.clone());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
         fixture.write_bytes(b"corrupt");
-        assert!(probe(root.clone(), Some(6), deadline).is_err());
+        assert!(probe(root.clone(), worker, deadline).is_err());
         assert_eq!(fixture.bytes(), b"corrupt");
         let before = fixture.write_entries(vec![Entry::from(&request(GIB, 0, &[7]))]);
-        let error = probe(root.clone(), Some(6), Instant::now()).unwrap_err();
+        let error = probe(root.clone(), worker, Instant::now()).unwrap_err();
         assert!(error.detail.contains("deadline"));
         assert_eq!(fixture.bytes(), before);
         assert!(!root.join("lock").exists());
-        // An unreadable CPU count leaves the disk report intact.
-        let report = probe(root.clone(), None, deadline).unwrap();
+        // An unreadable CPU count or RAM leaves the disk report intact.
+        let report = probe(root.clone(), (None, None), deadline).unwrap();
         assert!(report.disk.is_empty());
-        assert_eq!(report.cpu, None);
-        // A build from another boot holds no slots.
-        fixture.write_entries(vec![Entry::from(&cpu_request(3, 6, &[7]))]);
+        assert_eq!((report.cpu, report.memory), (None, None));
+        // A build from another boot holds neither slots nor RAM.
+        fixture.write_entries(vec![Entry::from(&memory_request(500, 12))]);
         idle(root.clone());
+    }
+
+    /// A build that takes one of 16 slots, and is known to need `gib` of 30 GiB
+    /// of RAM. Zero stands for a build that nothing is known about.
+    fn memory_request(group: u32, gib: u64) -> Reservation {
+        let bytes = std::num::NonZeroU64::new(gib * GIB);
+        Reservation {
+            group,
+            memory: bytes.map(|bytes| MemoryReservation {
+                need: BuildMemoryNeed {
+                    bytes,
+                    required: true,
+                },
+                capacity: Some(30 * GIB),
+            }),
+            ..cpu_request(1, 16, &[1])
+        }
+    }
+
+    #[test]
+    fn live_builds_and_a_new_one_share_the_ram() {
+        // Whether the worker can read its RAM, and whether the need is binding.
+        let (usual, waited, unreadable) = ((true, true), (true, false), (false, true));
+        for (name, live, need, (readable, required), admitted) in [
+            ("alone, needing too much", &[][..], 45, usual, true),
+            ("exactly what is left", &[12, 8], 10, usual, true),
+            ("more than is left", &[12, 8], 11, usual, false),
+            ("beside one that takes it all", &[45], 1, usual, false),
+            ("nothing known about it", &[20, 15], 0, usual, true),
+            ("nothing known about others", &[0, 0], 45, usual, true),
+            ("waited long enough", &[20, 15], 11, waited, true),
+            ("RAM of the worker unknown", &[20, 15], 11, unreadable, true),
+        ] {
+            let fixture = Fixture::new();
+            let groups: Vec<u32> = (600..).take(live.len()).collect();
+            let entries = (groups.iter().zip(live))
+                .map(|(group, gib)| Entry::from(&memory_request(*group, *gib)))
+                .collect();
+            let before = fixture.write_entries(entries);
+            let mut request = memory_request(500, need);
+            if let Some(memory) = &mut request.memory {
+                memory.need.required = required;
+                memory.capacity = memory.capacity.filter(|_| readable);
+            }
+            let admit = |alive: &[u32]| {
+                fixture.registry.admit_with(
+                    &request,
+                    &mut || Ok((BTreeMap::from([(1, 200 * GIB)]), Instant::now())),
+                    &mut || Ok(()),
+                    |_| Ok(census(alive)),
+                )
+            };
+            let reserved = live.iter().sum::<u64>() * GIB;
+            match admit(&groups) {
+                Ok(_) => {
+                    assert!(admitted, "{name}");
+                    let (entries, _) = fixture.registry.read().unwrap();
+                    assert_eq!(reserved_memory(&entries), reserved + need * GIB, "{name}");
+                    continue;
+                }
+                Err(failure) => {
+                    assert!(!admitted, "{name}: {failure}");
+                    assert_eq!(failure.reason, "capacity_busy", "{name}");
+                    assert_eq!(
+                        failure.cpu.unwrap().memory,
+                        Some(MemoryRefusal {
+                            requested_bytes: need * GIB,
+                            capacity_bytes: 30 * GIB,
+                            reserved_bytes: reserved,
+                        }),
+                        "{name}"
+                    );
+                    assert_eq!(fixture.bytes(), before, "{name}");
+                }
+            }
+            // The others have ended without taking themselves out.
+            admit(&[]).unwrap();
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(reserved_memory(&entries), need * GIB, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_build_does_not_count_the_ram_held_for_its_upload_twice() {
+        let fixture = Fixture::new();
+        let held = memory_request(600, 20);
+        fixture.write_entries(vec![Entry::from(&held)]);
+        let mut build = memory_request(500, 20);
+        let admit = |build: &Reservation| {
+            fixture.registry.admit_with(
+                build,
+                &mut || Ok((BTreeMap::from([(1, 200 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[600])),
+            )
+        };
+        assert_eq!(admit(&build).err().unwrap().reason, "capacity_busy");
+        build.takes_over = Some(Hold::from(&held));
+        admit(&build).unwrap();
+        let (entries, _) = fixture.registry.read().unwrap();
+        assert_eq!(reserved_memory(&entries), 20 * GIB);
     }
 
     /// A build reports its room on one disk. The daemon can hold it to that
@@ -1941,7 +2136,7 @@ mod tests {
                 fixture.registry.root.clone(),
                 roots,
                 on_share,
-                Some(6),
+                (Some(6), None),
                 deadline,
             )
             .unwrap()
@@ -2017,7 +2212,7 @@ mod tests {
                     cargo_cache: Some(cache.to_owned()),
                 },
                 |path| on_share && path == elsewhere,
-                Some(6),
+                (Some(6), None),
                 Instant::now() + Duration::from_secs(60),
             )
             .unwrap()

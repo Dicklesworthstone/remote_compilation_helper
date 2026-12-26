@@ -1987,12 +1987,13 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::symlink;
 
-        let directory = tempfile::Builder::new()
+        // Removed afterwards: kept on a worker, the markers in it would hold
+        // the whole mirror for good (bd-q7vsu).
+        let fixture = tempfile::Builder::new()
             .prefix("retained-source-gc-")
-            .disable_cleanup(true)
             .tempdir()
             .unwrap();
-        let directory = directory.keep();
+        let directory = fixture.path().to_owned();
         let ancestor = directory.join("parent with ' quoted name");
         let retained = ancestor.join("retained source");
         let malformed = directory.join("malformed-marker");
@@ -2058,16 +2059,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn source_transaction_fixture(body: &str) -> (std::process::Output, std::path::PathBuf) {
+    fn source_transaction_fixture(
+        body: &str,
+    ) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
         use std::io::Write;
 
-        let directory = tempfile::Builder::new()
+        let fixture = tempfile::Builder::new()
             .prefix("cleanup-source-transaction-")
-            .disable_cleanup(true)
             .tempdir()
-            .unwrap()
-            .keep();
-        let directory = directory.canonicalize().unwrap();
+            .unwrap();
+        let directory = fixture.path().canonicalize().unwrap();
         let candidate = directory.join("parent with ' quote/candidate");
         std::fs::create_dir_all(&candidate).unwrap();
         let mut original = std::fs::OpenOptions::new()
@@ -2100,14 +2101,14 @@ mod tests {
             std::fs::read(candidate.join("original-input")).unwrap(),
             b"preserved cleanup input"
         );
-        (output, directory)
+        (output, directory, fixture)
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn cleanup_source_transaction_checks_activity_under_its_claim_without_the_registry_lock() {
         let _guard = test_guard!();
-        let (output, directory) = source_transaction_fixture(
+        let (output, directory, _fixture) = source_transaction_fixture(
             r#"
 checked=0;
 rch_cleanup_source_activity() {
@@ -2142,7 +2143,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     #[test]
     fn cleanup_source_transaction_late_marker_prevents_a_gc_claim() {
         let _guard = test_guard!();
-        let (output, directory) = source_transaction_fixture(
+        let (output, directory, _fixture) = source_transaction_fixture(
             r#"
 if rch_retained_source_gc_hold "$candidate"; then exit 10; else [ "$?" -eq 1 ]; fi;
 ln -s 'retention-metadata-not-a-path' "$candidate/.rch-retention-v1";
@@ -2172,7 +2173,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     #[test]
     fn cleanup_source_transaction_preserves_active_ancestor_claim() {
         let _guard = test_guard!();
-        let (output, directory) = source_transaction_fixture(
+        let (output, directory, _fixture) = source_transaction_fixture(
             r#"
 mkdir "$__gc_source_registry";
 root=$(cd "$candidate/.." && pwd -P);
@@ -2210,7 +2211,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     #[test]
     fn cleanup_source_transaction_rechecks_writes_during_metadata_admission() {
         let _guard = test_guard!();
-        let (output, directory) = source_transaction_fixture(
+        let (output, directory, _fixture) = source_transaction_fixture(
             r#"
 early=$(find "$candidate" -type f -mmin -5 -print -quit);
 [ -z "$early" ];
@@ -2607,7 +2608,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     #[test]
     fn cleanup_source_transaction_failed_retirement_keeps_durable_claim() {
         let _guard = test_guard!();
-        let (output, directory) = source_transaction_fixture(
+        let (output, directory, _fixture) = source_transaction_fixture(
             r#"
 mkdir "$__gc_source_registry";
 ln -s "$2" "$__gc_source_registry/released";

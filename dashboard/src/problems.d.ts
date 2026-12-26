@@ -1,6 +1,6 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildTiming, BuildTuple, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RecentBuild, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildTuple, BuildWindow, CommandCounts, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RecentBuild, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
 
 export function queueBlockers(value: unknown): SelectionBlocker[];
 export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
@@ -34,6 +34,21 @@ export function retainedCoverage(devs: readonly Dispatcher[]): {
   remote: number;
   local: number;
   unknown: number;
+};
+
+export function commandShare(c?: CommandCounts | null): { owed: number; pct: number | null };
+export function commandSummary(c?: CommandCounts | null): { share: string; others: string | null };
+export function commandCoverage(devs: readonly Dispatcher[]): {
+  reporting: number;
+  /** Every machine reports, over windows of the same length. */
+  complete: boolean;
+  owed: number;
+  answered: number;
+  ran_here: number;
+  refused: number;
+  no_result: number;
+  client_lost: number;
+  pct: number | null;
 };
 
 export function compilerSurvey(d: Dispatcher, now?: number): CompilerSurvey;

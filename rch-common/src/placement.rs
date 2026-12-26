@@ -476,6 +476,8 @@ pub struct RequestedWorkerFacts {
     pub total_slots: u32,
     /// Admission is waiting only for CPU or disk capacity to recover.
     pub capacity_wait: bool,
+    /// The request already waited in the queue until its limit.
+    pub queue_wait_ended: bool,
     /// Stable incident class for a remaining selector denial, if any.
     pub admission_denial_code: Option<IncidentReasonCode>,
     /// Human-readable selector reason for a remaining admission denial.
@@ -504,6 +506,7 @@ impl RequestedWorkerFacts {
             estimated_cores: 0,
             total_slots: 0,
             capacity_wait: false,
+            queue_wait_ended: false,
             admission_denial_code: None,
             admission_denial_reason: None,
             admission_denial_retryable: false,
@@ -589,6 +592,7 @@ impl RequestedWorkerFacts {
             estimated_cores: worker.estimated_cores,
             total_slots: worker.configured_total_slots.unwrap_or(worker.total_slots),
             capacity_wait,
+            queue_wait_ended: false,
             admission_denial_code,
             admission_denial_reason: denied.then(|| worker.final_reason.clone()),
             // Retry known transient gates, including ambiguous toolchain probe
@@ -908,12 +912,18 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
         );
     }
     if !facts.has_free_slots || facts.capacity_wait {
+        // A request that waited its full time must not hear that it should wait.
+        let queue = if facts.queue_wait_ended {
+            ""
+        } else {
+            "queue with RCH_QUEUE_WHEN_BUSY=1 or "
+        };
         return RequestedWorkerOutcome::refused(
             RequestedWorkerStatus::NoFreeSlots,
             IncidentReasonCode::InsufficientSlots,
             true,
             format!(
-                "'{id}' has insufficient usable capacity right now{denial_detail}; queue with RCH_QUEUE_WHEN_BUSY=1 or {DROP_WORKER_REQUEST}"
+                "'{id}' has insufficient usable capacity right now{denial_detail}; {queue}{DROP_WORKER_REQUEST}"
             ),
         );
     }

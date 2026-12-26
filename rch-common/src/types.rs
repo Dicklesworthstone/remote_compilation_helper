@@ -6,6 +6,7 @@ use rand::RngExt;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -1183,6 +1184,10 @@ pub struct SelectedWorker {
     /// The allowance committed with this build's durable admission record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_budget: Option<BuildDiskBudget>,
+    /// What the worker's ledger shall reserve for this build. Absent if the
+    /// daemon has not seen its command yet, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<BuildMemoryNeed>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1336,6 +1341,9 @@ impl SelectionDiagnostics {
     /// project cause when the daemon supplied one. Omit ineligible workers.
     #[must_use]
     pub fn blockers(&self) -> Vec<SelectionBlocker> {
+        let pinned = self.workers.iter().any(|worker| {
+            worker.reason_codes.first().map(String::as_str) == Some("selection.not_requested")
+        });
         let mut groups = std::collections::BTreeMap::<String, Vec<WorkerId>>::new();
         for worker in &self.workers {
             let Some(code) = worker.reason_codes.first() else {
@@ -1367,6 +1375,16 @@ impl SelectionDiagnostics {
                     .find(|reason| reason.starts_with("project."))
                     .unwrap_or(code)
                     .clone(),
+                // A build that has waited takes a smaller worker too, unless
+                // the caller named the worker (bd-5d3er). So what stops it at a
+                // full one is not its size, and fewer jobs would not help.
+                None if code == "slots.request_exceeds_capacity"
+                    && !pinned
+                    && worker.total_slots > 0
+                    && worker.available_slots == 0 =>
+                {
+                    "slots.insufficient".to_owned()
+                }
                 None => code.clone(),
             };
             groups
@@ -1469,6 +1487,9 @@ pub struct ReleaseRequest {
     /// out. `None` if the worker did not measure it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub largest_process_bytes: Option<u64>,
+    /// The most that all its processes held at one time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_memory_bytes: Option<u64>,
     /// Optional per-phase timing breakdown for the build pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<CommandTimingBreakdown>,
@@ -1794,6 +1815,29 @@ pub struct BuildCpuReservation {
     pub reserved_slots: u64,
 }
 
+/// RAM in the same worker ledger snapshot as [`BuildCpuReservation`]. Live
+/// builds count if their dispatcher knew what they need (bd-4uo9p).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildMemoryReservation {
+    /// RAM the worker admits builds against.
+    pub capacity_bytes: u64,
+    /// Can exceed the capacity: a build alone is never refused.
+    pub reserved_bytes: u64,
+}
+
+/// The memory that all processes of a build held at one time in earlier runs of
+/// its command (bd-4uo9p). The daemon learns it, the client passes it on, and
+/// the worker's ledger reserves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildMemoryNeed {
+    pub bytes: NonZeroU64,
+    /// Refuse the build when it does not fit beside the others, instead of only
+    /// recording what it needs.
+    pub required: bool,
+}
+
 /// Mount reported by the same filesystem probe as a capacity reading.
 /// Diagnostic only. Neither location nor filesystem type authorizes placement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2007,6 +2051,10 @@ pub struct WorkerCapabilities {
     /// Older workers and unavailable snapshots omit this advisory constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cpu_reservation_v1: Option<BuildCpuReservation>,
+    /// RAM the worker's build ledger has given out, for all dispatchers. Older
+    /// workers and those that cannot read their RAM omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_memory_reservation_v1: Option<BuildMemoryReservation>,
     /// Target pools that live clean-overlay builds use, for all dispatchers, as
     /// [`crate::pooled_target_key::overlay_pool_digits`]. The worker has one
     /// source folder per pool, so another build of it can only wait there.
@@ -4416,6 +4464,14 @@ pub struct TransferConfig {
     /// uncompressed output bytes. The preflight never deletes retained data.
     #[serde(default)]
     pub retrieval_min_free_bytes: u64,
+    /// Folder for the source archive that an isolated build (`--clean-overlay`)
+    /// uploads. Unset uses TMPDIR. Must be absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_staging_dir: Option<PathBuf>,
+    /// Free bytes that such an archive must leave in its folder. A build whose
+    /// archive does not fit is refused before anything is sent.
+    #[serde(default)]
+    pub upload_min_free_bytes: u64,
     /// zstd compression level (1-19).
     #[serde(default = "default_compression")]
     pub compression_level: u32,
@@ -4575,6 +4631,8 @@ impl Default for TransferConfig {
         Self {
             retrieval_staging_dir: None,
             retrieval_min_free_bytes: 0,
+            upload_staging_dir: None,
+            upload_min_free_bytes: 0,
             compression_level: 3,
             exclude_patterns: default_excludes(),
             cargo_retrieval_exclude_dirs: Vec::new(),
@@ -6325,6 +6383,19 @@ retry_max = 2
                 reserved_slots: 12,
             })
         );
+        assert_eq!(current.build_memory_reservation_v1, None);
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        wire["build_memory_reservation_v1"] = serde_json::json!({
+            "capacity_bytes": 32212254720u64, "reserved_bytes": 48318382080u64,
+        });
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            current.build_memory_reservation_v1,
+            Some(BuildMemoryReservation {
+                capacity_bytes: 30 * BuildDiskBudget::GIB,
+                reserved_bytes: 45 * BuildDiskBudget::GIB,
+            })
+        );
         assert!(current.build_overlay_pools_v1.is_empty());
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
         wire["build_overlay_pools_v1"] = serde_json::json!(["0123abcd"]);
@@ -6916,6 +6987,7 @@ retry_max = 2
                 declared_os: None,
                 remote_base: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -7043,6 +7115,51 @@ retry_max = 2
         );
     }
 
+    /// bd-ximpf: after an hour in the queue a build with `-j 4` was told that
+    /// six workers were too small. It would have run on any of them.
+    #[test]
+    fn a_full_small_worker_is_busy_unless_the_caller_named_it() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/goldens/ft_4tp7g/selection_diagnostics_no_workers_passed_health.json"
+        ))
+        .unwrap();
+        let mut diagnostics: SelectionDiagnostics =
+            serde_json::from_value(fixture["expected_response"]["diagnostics"].clone()).unwrap();
+        let template = diagnostics.workers.pop().unwrap();
+        let small =
+            |id: &str, total_slots, available_slots, code: &str| WorkerSelectionDiagnostic {
+                worker_id: WorkerId::new(id),
+                total_slots,
+                available_slots,
+                reason_codes: vec![code.to_owned()],
+                ..template.clone()
+            };
+        let too_small = "slots.request_exceeds_capacity";
+        diagnostics.workers = vec![
+            small("large", 8, 0, "slots.insufficient"),
+            small("full", 2, 0, too_small),
+            small("idle", 2, 1, too_small),
+            small("closed", 0, 0, too_small),
+        ];
+        assert_eq!(
+            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            Some(
+                "slots.insufficient (large, full), \
+                 slots.request_exceeds_capacity (idle, closed)"
+            )
+        );
+
+        // A named worker that is too small never takes the build.
+        diagnostics.workers = vec![
+            small("large", 8, 0, "selection.not_requested"),
+            small("full", 2, 0, too_small),
+        ];
+        assert_eq!(
+            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            Some("slots.request_exceeds_capacity (full)")
+        );
+    }
+
     #[test]
     fn selection_diagnostics_configured_capacity_preserves_legacy_and_zero() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -7089,6 +7206,7 @@ retry_max = 2
                 declared_os: None,
                 remote_base: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: BuildDiskBudget::cold_for_command("cargo test --workspace"),
             }),
             reason: SelectionReason::Success,

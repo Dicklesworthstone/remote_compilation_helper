@@ -125,7 +125,13 @@ pub fn rustup_toolchain_from_command(
 ) -> Result<Option<String>, UnresolvedCommandToolchain> {
     command_toolchain(command)
         .map(|pin| pin.name)
-        .ok_or(UnresolvedCommandToolchain)
+        .map_err(|_| UnresolvedCommandToolchain)
+}
+
+/// The word at which [`rustup_toolchain_from_command`] stops, for the message
+/// that refuses such a command. Of a NAME=value setting only the name.
+pub fn unread_toolchain_word(command: &str) -> Option<String> {
+    command_toolchain(command).err()
 }
 
 /// An opaque command cannot be safely assigned an ambient Rust toolchain.
@@ -145,15 +151,20 @@ struct CommandToolchain {
     selector: Option<Range<usize>>,
 }
 
-fn command_toolchain(command: &str) -> Option<CommandToolchain> {
-    let (executable, mut name, cleared) = literal_command_prefix(command, "RUSTUP_TOOLCHAIN")?;
-    let (_, executable_end) = next_shell_token_span(command, executable)?;
-    let program = literal_shell_word(command.get(executable..executable_end)?)?;
+/// `Err` holds the word at which reading stopped.
+fn command_toolchain(command: &str) -> Result<CommandToolchain, String> {
+    let literal_word =
+        |(start, end): (usize, usize)| Some((literal_shell_word(command.get(start..end)?)?, end));
+    let unread = |stop| unread_word(command, stop);
+    let (executable, mut name, cleared) =
+        literal_launch(command, "RUSTUP_TOOLCHAIN").map_err(unread)?;
+    let (program, executable_end) = next_shell_token_span(command, executable)
+        .and_then(literal_word)
+        .ok_or_else(|| unread(executable))?;
     if matches!(
         program.rsplit('/').next(),
         Some(
             "sudo"
-                | "env"
                 | "time"
                 | "timeout"
                 | "nice"
@@ -172,7 +183,7 @@ fn command_toolchain(command: &str) -> Option<CommandToolchain> {
                 | "exec"
         )
     ) {
-        return None;
+        return Err(unread(executable));
     }
     let mut selector = None;
     if matches!(
@@ -180,24 +191,42 @@ fn command_toolchain(command: &str) -> Option<CommandToolchain> {
         Some("cargo" | "rustc" | "cargo-zigbuild")
     ) && next_shell_token_span(command, executable_end).is_some()
     {
-        let (start, end) = next_command_prefix_token(command, executable_end)?;
-        let argument = literal_shell_word(command.get(start..end)?)?;
+        let (argument, end) = next_command_prefix_token(command, executable_end)
+            .and_then(literal_word)
+            .ok_or_else(|| unread(executable_end))?;
         if let Some(selected) = argument.strip_prefix('+') {
-            if selected.is_empty() {
-                return None;
-            }
             name = Some(selected.to_owned());
             selector = Some(executable_end..end);
         }
     }
-    if (name.is_none() && cleared)
-        || name
-            .as_deref()
-            .is_some_and(|name| !valid_toolchain_argument(name))
+    if name
+        .as_deref()
+        .map_or(cleared, |name| !valid_toolchain_argument(name))
     {
-        return None;
+        return Err(selector.map_or_else(
+            || "RUSTUP_TOOLCHAIN".to_owned(),
+            |selector| unread(selector.start),
+        ));
     }
-    Some(CommandToolchain { name, selector })
+    Ok(CommandToolchain { name, selector })
+}
+
+/// The first word from `offset` on that is not a readable NAME=value setting.
+/// Of a setting that cannot be read, only the name: the value may be a secret.
+fn unread_word(command: &str, offset: usize) -> String {
+    let mut cursor = offset;
+    while let Some((start, end)) = next_shell_token_span(command, cursor) {
+        let word = &command[start..end];
+        let (key, value) = word.split_once('=').unwrap_or_default();
+        if !is_valid_env_key(key) {
+            return word.to_owned();
+        }
+        if literal_shell_word(value).is_none() {
+            return key.to_owned();
+        }
+        cursor = end;
+    }
+    String::new()
 }
 
 fn valid_toolchain_argument(name: &str) -> bool {
@@ -207,27 +236,136 @@ fn valid_toolchain_argument(name: &str) -> bool {
 }
 
 /// Return the invoked program and an explicit nonempty environment setting.
-/// Inspect only the literal assignment and env prefixes, leaving argv opaque.
+/// Inspect only the literal prefixes that [`literal_launch`] reads, leaving
+/// argv opaque.
 pub fn explicit_command_env<'a>(
-    mut command: &'a str,
+    command: &'a str,
     variable: &str,
 ) -> Option<(Cow<'a, str>, String)> {
     if !command.contains(variable) {
         return None;
     }
-    let mut selected = None;
+    let (start, setting, _) = literal_launch(command, variable).ok()?;
+    let (_, end) = next_shell_token_span(command, start)?;
+    Some((literal_shell_word(command.get(start..end)?)?, setting?))
+}
+
+/// Find the program that a command starts in the end, and what it finds in
+/// `variable`: a setting, or that the prefix has cleared it. Besides `env`,
+/// also nested, this reads through the launchers of
+/// [`launcher_operand_count`], which leave the environment as it is. A launcher
+/// is itself the program if it is not clear what it starts. `Err` holds the
+/// offset of a prefix that cannot be read and does not follow a launcher.
+fn literal_launch(command: &str, variable: &str) -> Result<(usize, Option<String>, bool), usize> {
+    let mut offset = 0;
+    let mut setting = None;
+    let mut cleared = false;
+    let mut last_launcher = None;
     loop {
-        let (start, value, cleared) = literal_command_prefix(command, variable)?;
-        if cleared || value.is_some() {
-            selected = value;
+        let prefix = command.get(offset..).and_then(|rest| {
+            let (start, value, unset) = literal_command_prefix(rest, variable)?;
+            let (start, end) = next_shell_token_span(command, offset + start)?;
+            let program = literal_shell_word(command.get(start..end)?)?;
+            Some((start, end, program, value, unset))
+        });
+        let Some((start, end, program, value, unset)) = prefix else {
+            return last_launcher.ok_or(offset);
+        };
+        if unset || value.is_some() {
+            setting = value;
+            cleared = unset;
         }
-        let (_, end) = next_shell_token_span(command, start)?;
-        let program = literal_shell_word(command.get(start..end)?)?;
-        if program.rsplit('/').next() != Some("env") {
-            return Some((program, selected?));
+        let launcher = program.rsplit('/').next().unwrap_or_default();
+        if launcher == "env" {
+            offset = start;
+            continue;
         }
-        // An inner env can replace or unset a setting from the outer prefix.
-        command = command.get(start..)?;
+        if !matches!(launcher, "nice" | "time" | "timeout") {
+            return Ok((start, setting, cleared));
+        }
+        let mut words = Vec::new();
+        let mut cursor = end;
+        while let Some((start, end)) = next_command_prefix_token(command, cursor)
+            && let Some(word) = command.get(start..end).and_then(literal_shell_word)
+        {
+            words.push((word, end));
+            cursor = end;
+        }
+        // Only a shell or env reads NAME=value; a launcher would run it.
+        let operands = launcher_operand_count(launcher, words.iter().map(|(word, _)| &**word))
+            .filter(|&program| {
+                let (key, _) = words[program].0.split_once('=').unwrap_or_default();
+                !is_valid_env_key(key)
+            });
+        let this = (start, setting.clone(), cleared);
+        let Some(operands) = operands else {
+            return Ok(this);
+        };
+        last_launcher = Some(this);
+        offset = operands.checked_sub(1).map_or(end, |last| words[last].1);
+    }
+}
+
+/// How many of `words` are options and operands of `launcher` itself. The word
+/// after them is the program that it starts. `None` if there is no such word,
+/// or for a launcher or an option that is not listed here: a wrong guess would
+/// take an option's value for the program.
+pub fn launcher_operand_count<'a>(
+    launcher: &str,
+    words: impl IntoIterator<Item = &'a str>,
+) -> Option<usize> {
+    let (with_value, alone): (&[&str], &[&str]) = match launcher {
+        "nice" => (&["-n", "--adjustment"], &[]),
+        "time" => (
+            &["-f", "--format", "-o", "--output"],
+            &[
+                "-p",
+                "--portability",
+                "-v",
+                "--verbose",
+                "-a",
+                "--append",
+                "-q",
+                "--quiet",
+            ],
+        ),
+        "timeout" => (
+            &["-s", "--signal", "-k", "--kill-after"],
+            &["--foreground", "--preserve-status", "-v", "--verbose"],
+        ),
+        _ => return None,
+    };
+    // `--signal=TERM`, `-sTERM`
+    let joined = |word: &str| {
+        with_value.iter().any(|option| {
+            word.strip_prefix(option)
+                .is_some_and(|value| !option.starts_with("--") || value.starts_with('='))
+        })
+    };
+    let mut words = words.into_iter();
+    let mut count = 0;
+    let mut options = true;
+    loop {
+        let word = words.next()?;
+        if options && word.starts_with('-') {
+            count += 1;
+            if word == "--" {
+                options = false;
+            } else if with_value.contains(&word) {
+                words.next()?;
+                count += 1;
+            } else if !(alone.contains(&word)
+                || joined(word)
+                || launcher == "nice" && word[1..].parse::<u8>().is_ok())
+            {
+                return None;
+            }
+        } else if launcher == "timeout" {
+            let duration = word.starts_with(|ch: char| ch.is_ascii_digit());
+            return (duration && words.next().is_some()).then_some(count + 1);
+        } else {
+            return Some(count);
+        }
     }
 }
 
@@ -405,7 +543,7 @@ fn wrap_command_with_toolchain_policy(
     toolchain: Option<&ToolchainInfo>,
     worker_cache: bool,
 ) -> String {
-    let explicit = toolchain.and_then(|_| command_toolchain(command));
+    let explicit = toolchain.and_then(|_| command_toolchain(command).ok());
     if toolchain.is_some() && explicit.is_none() && !command.is_empty() {
         // Admission must reject unresolved Rust pins. Do not reinterpret an
         // opaque command if another caller reaches this lower-level renderer.
@@ -496,8 +634,10 @@ pub fn launch_with_toolchain(
     let Some(toolchain) = toolchain.filter(|tc| tc.is_valid_rustup_argument()) else {
         return wrapped;
     };
-    if command_toolchain(&wrapped).is_some()
-        || command_toolchain(command).is_none_or(|pin| pin.name.is_some())
+    if command_toolchain(&wrapped).is_ok()
+        || command_toolchain(command)
+            .ok()
+            .is_none_or(|pin| pin.name.is_some())
     {
         return wrapped;
     }
@@ -631,7 +771,7 @@ fn insert_toolchain_runner(command: &str, runner: &str) -> String {
 }
 
 fn toolchain_runner_insert_index(command: &str) -> usize {
-    if let Some((executable, _, _)) = literal_command_prefix(command, "RUSTUP_TOOLCHAIN") {
+    if let Ok((executable, _, _)) = literal_launch(command, "RUSTUP_TOOLCHAIN") {
         return executable;
     }
     let Some((start, end)) = next_shell_token_span(command, 0) else {
@@ -990,11 +1130,26 @@ mod tests {
             "env -u RUSTUP_TOOLCHAIN rustc main.rs",
             "rustc\n+nightly main.rs",
             "sh -c 'cargo +nested build'",
-            "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
-            "RUSTUP_TOOLCHAIN=stable env env cargo +beta build",
-            "timeout 10 cargo +nightly build",
+            "timeout 10 sh -c 'cargo +nested build'",
+            "sudo cargo +nightly build",
+            "ionice -c 3 cargo +nightly build",
+            // An option that is not known here may take the next word.
+            "timeout --unknown 10 cargo +nightly build",
+            "nice -x 5 cargo +nightly build",
+            "time --unknown cargo +nightly build",
+            "timeout $LIMIT cargo +nightly build",
+            "timeout cargo +nightly build",
+            "timeout 10",
+            "nice -n",
+            // `nice` would look for a program with this name.
+            "nice RUSTUP_TOOLCHAIN=beta cargo build",
+            "timeout 10 RUSTUP_TOOLCHAIN=beta cargo build",
+            "RUSTUP_TOOLCHAIN=stable timeout 10 env -u RUSTUP_TOOLCHAIN cargo build",
+            "env -u RUSTUP_TOOLCHAIN timeout 10 cargo build",
             "env -u RUSTUP_TOOLCHAIN cargo build",
             "env -i cargo build",
+            "env A=1 env -i cargo test",
+            "env RUSTUP_TOOLCHAIN=stable env -u RUSTUP_TOOLCHAIN cargo build",
             "RUSTUP_TOOLCHAIN= cargo build",
             "env RUSTUP_TOOLCHAIN=stable RUSTUP_TOOLCHAIN= cargo build",
             "cargo\u{a0}+nightly build",
@@ -1026,6 +1181,138 @@ mod tests {
                     "opaque command must retain its original interpretation"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_launcher_keeps_its_place_before_the_toolchain_runner() {
+        let tc = ToolchainInfo::new("nightly", None, "");
+        for (command, pin, expected) in [
+            (
+                "timeout 300 cargo test -- --nocapture",
+                None,
+                "timeout 300 rustup run nightly cargo test -- --nocapture",
+            ),
+            (
+                "nice cargo check",
+                None,
+                "nice rustup run nightly cargo check",
+            ),
+            (
+                "/usr/bin/time -v cargo build",
+                None,
+                "/usr/bin/time -v rustup run nightly cargo build",
+            ),
+            (
+                "timeout -s KILL --kill-after=5s -v -- 1.5m cargo +beta test",
+                Some("beta"),
+                "timeout -s KILL --kill-after=5s -v -- 1.5m rustup run beta cargo test",
+            ),
+            (
+                "timeout -k5 --signal INT --foreground 90s cargo test timeout 3",
+                None,
+                "timeout -k5 --signal INT --foreground 90s rustup run nightly cargo test timeout 3",
+            ),
+            (
+                "nice -n 5 nice --adjustment=+5 nice -n-3 nice -7 cargo build",
+                None,
+                "nice -n 5 nice --adjustment=+5 nice -n-3 nice -7 rustup run nightly cargo build",
+            ),
+            // The values of options are not programs, whatever they say.
+            (
+                "time -f 'cargo +decoy' -o nice -a cargo +beta build",
+                Some("beta"),
+                "time -f 'cargo +decoy' -o nice -a rustup run beta cargo build",
+            ),
+            (
+                "RUSTUP_TOOLCHAIN=stable timeout 10 nice env A=b cargo build",
+                Some("stable"),
+                "RUSTUP_TOOLCHAIN=stable timeout 10 nice env A=b rustup run stable cargo build",
+            ),
+            // The inner setting wins, as it does when the command runs.
+            (
+                "RUSTUP_TOOLCHAIN=stable timeout 10 env RUSTUP_TOOLCHAIN=beta cargo build",
+                Some("beta"),
+                "RUSTUP_TOOLCHAIN=stable timeout 10 env RUSTUP_TOOLCHAIN=beta rustup run beta cargo build",
+            ),
+            (
+                "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
+                Some("beta"),
+                "env env RUSTUP_TOOLCHAIN=nightly rustup run beta cargo build",
+            ),
+            (
+                "env A=1 env B=1 cargo test",
+                None,
+                "env A=1 env B=1 rustup run nightly cargo test",
+            ),
+            (
+                "env A=1 env RUSTUP_TOOLCHAIN=beta cargo test",
+                Some("beta"),
+                "env A=1 env RUSTUP_TOOLCHAIN=beta rustup run beta cargo test",
+            ),
+        ] {
+            assert_eq!(
+                rustup_toolchain_from_command(command),
+                Ok(pin.map(str::to_owned)),
+                "{command}"
+            );
+            assert_eq!(unread_toolchain_word(command), None, "{command}");
+            assert_eq!(
+                wrap_command_with_toolchain_policy(command, Some(&tc), false),
+                expected,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_word_at_which_reading_stopped() {
+        for (command, word) in [
+            ("sudo cargo build", "sudo"),
+            ("A=1 timeout 10 ionice -c 3 cargo build", "ionice"),
+            ("timeout --unknown 10 cargo build", "timeout"),
+            ("timeout 10 env -S 'cargo build'", "timeout"),
+            ("env -S 'cargo build'", "env"),
+            ("cargo +$CHANNEL build", "+$CHANNEL"),
+            ("nice cargo +--help build", "+--help"),
+            ("env -u RUSTUP_TOOLCHAIN cargo build", "RUSTUP_TOOLCHAIN"),
+            ("RUSTUP_TOOLCHAIN=--help cargo build", "RUSTUP_TOOLCHAIN"),
+            // The value can be a secret.
+            ("A=1 TOKEN=abc$DEF cargo build", "TOKEN"),
+        ] {
+            assert_eq!(
+                unread_toolchain_word(command).as_deref(),
+                Some(word),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_before_a_launcher_applies_to_the_program_after_it() {
+        for (command, expected) in [
+            ("KEY=1 timeout 10 cargo test", Some(("cargo", "1"))),
+            ("KEY=1 time env KEY=2 cargo test", Some(("cargo", "2"))),
+            ("KEY=1 timeout 10 env -u KEY cargo test", None),
+            // What it starts is unknown. The setting still applies to it.
+            (
+                "KEY=1 timeout --unknown 5 cargo test",
+                Some(("timeout", "1")),
+            ),
+            (
+                "KEY=1 timeout 5 env -S 'cargo test'",
+                Some(("timeout", "1")),
+            ),
+            ("timeout 10 KEY=1 cargo test", None),
+        ] {
+            let found = explicit_command_env(command, "KEY");
+            assert_eq!(
+                found
+                    .as_ref()
+                    .map(|(program, value)| (program.as_ref(), value.as_str())),
+                expected,
+                "{command}"
+            );
         }
     }
 

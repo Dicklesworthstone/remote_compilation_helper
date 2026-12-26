@@ -688,19 +688,8 @@ fn command_prefix_environment(
                 }
                 index += 1; // the toolchain is an opaque option value
             }
-            Some("nice") => {
-                index += 1;
-                while index < executable_index && tokens[index].starts_with('-') {
-                    let token = &tokens[index];
-                    index += if matches!(token.as_str(), "-n" | "--adjustment") {
-                        2
-                    } else {
-                        1
-                    };
-                    if token == "--" {
-                        break;
-                    }
-                }
+            Some(launcher @ ("nice" | "timeout")) => {
+                index += 1 + launcher_operands(launcher, &tokens[index + 1..])?;
             }
             Some("sudo") => {
                 index += 1;
@@ -729,6 +718,11 @@ fn command_prefix_environment(
     }
     anyhow::ensure!(index == executable_index, "invalid command prefix operands");
     Ok(environment)
+}
+
+fn launcher_operands(launcher: &str, words: &[String]) -> anyhow::Result<usize> {
+    rch_common::toolchain::launcher_operand_count(launcher, words.iter().map(String::as_str))
+        .ok_or_else(|| anyhow::anyhow!("unsupported {launcher} option in Cargo prefix"))
 }
 
 /// Tokenize without evaluating shell syntax and skip supported executable
@@ -854,6 +848,9 @@ fn command_tokens_with_wrappers(
                     "missing rustup toolchain"
                 );
                 index += 1;
+            }
+            Some(launcher @ ("nice" | "timeout")) if mode == CommandPrefixMode::Cargo => {
+                index += 1 + launcher_operands(launcher, &tokens[index + 1..])?;
             }
             _ if allow_classified_wrappers => {
                 let cargo_index = classified_cargo_suffix(&tokens, wrapper_start)?;
@@ -1555,6 +1552,8 @@ mod managed_build_dir_tests {
             "time -p cargo test -- --nocapture",
             "time -f CARGO_HOME=/format cargo check",
             "time -f '-i' cargo check",
+            "timeout -s CARGO_HOME=/signal 300 cargo test",
+            "nice -n 5 env -- cargo check",
             "env -C CARGO_HOME=/cwd cargo check",
             "rustup run CARGO_HOME=/toolchain cargo check",
         ] {
@@ -2354,6 +2353,7 @@ mod managed_build_dir_tests {
             r#"cargo --config "build.target = 'aarch64-apple-darwin'" build"#,
             r#"cargo build --target 'aarch64-apple-darwin'"#,
             r#"cargo build '--target=aarch64-apple-darwin'"#,
+            r#"timeout 300 cargo build --target aarch64-apple-darwin"#,
             r#"env -- CARGO_TARGET_DIR='/custom target' /opt/bin/cargo +nightly build --config 'build.target="aarch64-apple-darwin"'"#,
             r#"/usr/bin/time -f cargo env -u cargo -- rustup run nightly cargo build --config 'build.target="aarch64-apple-darwin"'"#,
         ] {
@@ -3816,7 +3816,10 @@ fn stamp() {
             "",
             "cargo",
             "cargo-zigbuild check --release",
-            "nice -n 5 cargo build",
+            "nice -x 5 cargo build",
+            "timeout cargo build",
+            "timeout 5 CARGO_HOME=/decoy cargo build",
+            "ionice -c 3 cargo build",
             "env --debug cargo build",
             "cargo --config",
             "cargo test 'unterminated",
@@ -3839,6 +3842,18 @@ fn stamp() {
         }
         assert!(managed_clean_overlay_cargo_build_dir("cargo test", "").is_err());
         assert!(managed_clean_overlay_cargo_build_dir("cargo test", "/bad\npath").is_err());
+        let launched = managed_clean_overlay_cargo_build_dir(
+            "timeout -k 5 300 nice cargo test -- --nocapture",
+            "/managed",
+        )
+        .unwrap();
+        let launched = shell_words::split(&launched).unwrap();
+        assert_eq!(
+            launched[..7],
+            ["timeout", "-k", "5", "300", "nice", "cargo", "test"]
+        );
+        assert_eq!(launched[7], "--config");
+        assert_eq!(launched[9..], ["--", "--nocapture"]);
         // This is a test-binary argument, not an override of Cargo's cache.
         let passthrough =
             managed_clean_overlay_cargo_build_dir("cargo test -- --build-dir=/literal", "/managed")
@@ -3910,6 +3925,7 @@ fn stamp() {
             "rustup run nightly cargo build",
             "time -p cargo build",
             "nice -n 5 cargo build",
+            "timeout -s KILL 300 cargo test",
         ] {
             assert_eq!(
                 super::bind_remote_cargo_target_environment(command, "/managed").unwrap(),
@@ -4082,6 +4098,14 @@ fn stamp() {
             ),
             (
                 "nice -n 10 env CARGO_TARGET_DIR=actual cargo build",
+                "/project/actual",
+            ),
+            (
+                "CARGO_TARGET_DIR=actual timeout -s CARGO_TARGET_DIR=decoy 300 cargo test",
+                "/project/actual",
+            ),
+            (
+                "timeout -k 5 300 env CARGO_TARGET_DIR=actual cargo test",
                 "/project/actual",
             ),
             (

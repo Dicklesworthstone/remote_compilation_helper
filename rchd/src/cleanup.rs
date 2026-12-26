@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 mod remediation;
 
-const HEARTBEAT_STALE_SECS: u64 = 20;
+pub(crate) const HEARTBEAT_STALE_SECS: u64 = 20;
 /// Silence from a LIVE hook that corroborates a progress stall. The hook beats every 5 s, but on
 /// a loaded host the hook, this daemon, or both can be descheduled for tens of seconds, and a
 /// compile of one large crate emits no progress for many minutes. On 2026-09-28 a healthy

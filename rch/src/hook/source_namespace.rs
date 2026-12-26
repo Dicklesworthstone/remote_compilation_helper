@@ -8,8 +8,9 @@
 
 use super::super::ssh::{
     RemoteSourceAuthorityLock, acquire_remote_source_authority_lock,
-    canonical_source_authority_root, lost_before_upload, run_offload_preflight_script,
-    source_namespace_control_script, validate_source_authority_intent,
+    canonical_source_authority_root, lost_before_upload, refusal_before_timeout,
+    run_offload_preflight_script, source_namespace_control_script,
+    validate_source_authority_intent,
 };
 use super::{PathTopologyPolicy, SyncClosurePlanEntry, WorkerConfig};
 use anyhow::Context as _;
@@ -134,17 +135,19 @@ pub(super) async fn acquire_source_authority_with_retry(
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     let deadline = tokio::time::Instant::now()
         + wait_timeout.min(rch_common::timing::scale_duration(SOURCE_ADMISSION_WAIT));
+    let mut last_refusal = None;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
-                format!(
+            return Err(match last_refusal {
+                Some(refusal) => overlapping_owner_outlived_wait(refusal, worker),
+                None => anyhow::Error::new(crate::transfer::SourceAuthorityBusy(format!(
                     "timed out waiting for overlapping source ownership on {}",
                     worker.id
-                ),
-            )));
+                ))),
+            });
         }
-        match acquire_remote_source_authority_lock(
+        let refusal = match acquire_remote_source_authority_lock(
             worker,
             roots,
             source_pair.as_deref_mut(),
@@ -154,21 +157,13 @@ pub(super) async fn acquire_source_authority_with_retry(
         .await
         {
             Ok(guard) => return Ok(guard),
-            Err(error)
-                if retryable_source_admission_error(&error)
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(overlapping_owner_outlived_wait(error, worker));
-                }
-                tokio::time::sleep(Duration::from_secs(1).min(remaining)).await;
-            }
-            Err(error) if retryable_source_admission_error(&error) => {
-                return Err(overlapping_owner_outlived_wait(error, worker));
-            }
-            Err(error) => return Err(lost_before_upload(error, &worker.id)),
-        }
+            Err(error) if retryable_source_admission_error(&error) => error,
+            Err(error) => refusal_before_timeout(error, last_refusal.take())
+                .map_err(|error| lost_before_upload(error, &worker.id))?,
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(Duration::from_secs(1).min(remaining)).await;
+        last_refusal = Some(refusal);
     }
 }
 
@@ -412,7 +407,9 @@ fn namespace_refusal(
         && status == Some(76)
         && detail.contains("RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY")
     {
-        error.context(crate::transfer::SourceAuthorityBusy(format!(
+        // One lock for the whole worker: it says nothing about who owns this
+        // project's source there (bd-9o5uk).
+        error.context(crate::transfer::SourceSetupTimedOut(format!(
             "worker registry metadata lock on {} remained busy; no source grant was admitted",
             worker.id
         )))
@@ -1065,8 +1062,11 @@ mod tests {
             remote_base: None,
         };
         let busy = b"RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY elapsed_ms=5003 lock=/registry/metadata.lock\n";
+        let too_slow = |error: &anyhow::Error| error.is::<crate::transfer::SourceSetupTimedOut>();
         let error = namespace_refusal(&worker, &test_policy(), Some(76), busy);
-        assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+        assert!(too_slow(&error), "{error:#}");
+        // Nobody owns the source there, so the project may come back at once.
+        assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
         let detail = format!("{error:#}");
         assert!(detail.contains("metadata-worker"));
         assert!(detail.contains("elapsed_ms=5003"));
@@ -1077,6 +1077,7 @@ mod tests {
         for status in [None, Some(73), Some(137)] {
             let error = namespace_refusal(&worker, &test_policy(), status, busy);
             assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(!too_slow(&error), "{error:#}");
             assert!(format!("{error:#}").contains("elapsed_ms=5003"));
         }
         for refusal in [
@@ -1089,6 +1090,7 @@ mod tests {
             for status in [Some(73), Some(76)] {
                 let error = namespace_refusal(&worker, &test_policy(), status, refusal.as_bytes());
                 assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+                assert!(!too_slow(&error), "{error:#}");
                 assert!(format!("{error:#}").contains(refusal));
             }
         }
@@ -1208,6 +1210,36 @@ mod tests {
             assert!(!error.is::<SshNeverLoggedIn>(), "{error:#}");
             assert_eq!(calls(&recovered), 2);
 
+            // The wait for an overlapping owner ends between two probes or in
+            // the middle of one. It names that owner both times.
+            const OVERLAP: &str = "RCH_SOURCE_OVERLAP_OWNER identity=a1 root=/dp\n\
+                 RCH: durable source ownership: unfinished overlapping source owner\n";
+            let answers = worker("overlap-answers", 99, OVERLAP);
+            let hangs = worker("overlap-hangs", 1, OVERLAP);
+            std::fs::write(dir.join("overlap-hangs/hang"), "").unwrap();
+            // Two probes and the pause between them, also on a loaded worker.
+            let short = Duration::from_secs(12);
+            let errors = tokio::join!(
+                acquire_source_authority_with_retry(&answers, &roots, None, "abc", short),
+                acquire_source_authority_with_retry(&hangs, &roots, None, "abc", short),
+            );
+            for (worker, result) in [(&answers, errors.0), (&hangs, errors.1)] {
+                let error = result.err().expect("the owner never retires");
+                assert!(calls(worker) >= 2, "{error:#}");
+                assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+                let text = format!("{error:#}");
+                let id = &worker.id;
+                assert!(
+                    text.contains(&format!("owner on {id} did not retire")),
+                    "{text}"
+                );
+                assert!(text.contains("identity=a1 root=/dp"), "{text}");
+                assert!(
+                    worker.id != hangs.id || text.contains("timed out"),
+                    "{text}"
+                );
+            }
+
             for (host, message, tries) in [
                 ("dropped", RESET, 3),
                 (
@@ -1324,6 +1356,7 @@ if [ "$(wc -l < calls)" -le "$(cat drops)" ]; then
     cat message >&2
     exit 255
 fi
+[ ! -e hang ] || exec sleep 30
 echo "refused after login" >&2
 exit 73
 "#,
@@ -1337,7 +1370,7 @@ exit 73
             "::a_step_before_the_upload_survives_a_dropped_login"
         );
         let output = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_secs(90),
             tokio::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
                 .env(DIR_ENV, dir.path())

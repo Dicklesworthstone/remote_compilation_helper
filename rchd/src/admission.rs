@@ -1384,8 +1384,13 @@ mod tests {
             ("cargo +--help clippy", None),
             ("env RUSTUP_TOOLCHAIN=--help cargo clippy", None),
             ("env -u RUSTUP_TOOLCHAIN cargo clippy", None),
-            ("env env RUSTUP_TOOLCHAIN=nightly cargo clippy", None),
-            ("timeout 10 cargo +nightly clippy", None),
+            (
+                "env env RUSTUP_TOOLCHAIN=nightly cargo clippy",
+                Some("nightly"),
+            ),
+            ("timeout 10 cargo +nightly clippy", Some("nightly")),
+            ("timeout 10 cargo clippy", Some("project-pin")),
+            ("sudo cargo +nightly clippy", None),
         ] {
             let request: SelectionRequest = serde_json::from_value(serde_json::json!({
                 "project": "command-pin-test",

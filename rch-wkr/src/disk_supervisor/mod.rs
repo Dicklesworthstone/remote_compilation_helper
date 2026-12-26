@@ -148,6 +148,9 @@ mod unix {
         growth_limit: Option<u64>,
         floor: u64,
         cpu_slots: Option<u32>,
+        /// What the build is known to need. Clients send it only if they
+        /// understand the refusal that names it.
+        memory: Option<rch_common::types::BuildMemoryNeed>,
         /// The command only receives a build's source, and is no build itself.
         source_upload: bool,
         marker: String,
@@ -369,6 +372,13 @@ mod unix {
                         .ok_or_else(|| Failure::unavailable("invalid CPU slot request"))
                 })
                 .transpose()?;
+            let memory = plan
+                .get("memory")
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| Failure::unavailable("invalid memory request"))
+                })
+                .transpose()?;
             let budget = unsigned(budget, true)?;
             let growth_limit = plan
                 .get("growth_limit_bytes")
@@ -391,6 +401,7 @@ mod unix {
                 growth_limit,
                 floor: unsigned(floor, false)?,
                 cpu_slots,
+                memory,
                 source_upload: flag(&plan, "source_upload")?,
                 marker: marker.to_owned(),
                 target: absolute(&Value::String(text(target)?.to_owned()))?,
@@ -547,6 +558,7 @@ mod unix {
                 .cpu_slots
                 .map(ledger::CpuReservation::for_worker)
                 .transpose()?,
+            memory: invocation.memory.map(ledger::MemoryReservation::for_worker),
             takes_over: None,
             overlay_pool: invocation.overlay_pool.clone(),
         };
@@ -1489,15 +1501,21 @@ mod unix {
             && matches!(failure.reason, "capacity_busy" | "monitor_unavailable")
             && let Some(cpu) = failure.cpu
         {
+            let mut refusal = json!({
+                "reason": failure.reason, "started": false,
+                "requested_slots": cpu.requested_slots,
+                "capacity_slots": cpu.capacity_slots,
+                "reserved_slots": cpu.reserved_slots,
+                "detail": failure.detail.chars().take(240).collect::<String>(),
+            });
+            // Older clients reject a field they do not know, but they never ask
+            // for memory either.
+            if let Some(memory) = cpu.memory {
+                refusal["memory"] = json!(memory);
+            }
             return vec![(
                 format!("{}_CPU_BUDGET:", invocation.prefix()),
-                Some(json!({
-                    "reason": failure.reason, "started": false,
-                    "requested_slots": cpu.requested_slots,
-                    "capacity_slots": cpu.capacity_slots,
-                    "reserved_slots": cpu.reserved_slots,
-                    "detail": failure.detail.chars().take(240).collect::<String>(),
-                })),
+                Some(refusal),
             )];
         }
         let mut receipts = if failure.reason == "deadline" {
@@ -1619,10 +1637,12 @@ mod unix {
                 budget: invocation.budget,
                 floor: invocation.floor,
                 cpu: None,
+                memory: None,
                 takes_over: invocation.hold.clone(),
                 overlay_pool: invocation.overlay_pool.clone(),
             };
             let (cpu_slots, source_upload) = (invocation.cpu_slots, invocation.source_upload);
+            let memory = invocation.memory;
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
             let (admission, written, admitted) = asker
@@ -1639,6 +1659,7 @@ mod unix {
                             }
                             None => None,
                         };
+                        reservation.memory = memory.map(ledger::MemoryReservation::for_worker);
                         let admission = ledger::Registry::open(timing.reservation_lock)?.admit(
                             &reservation,
                             || admitted_scanner.sample(),
@@ -1654,7 +1675,7 @@ mod unix {
             let written = written.and_then(|written| Some((written, written_publisher(timing)?)));
             if !invocation.source_upload {
                 accounting.elsewhere = scan::Elsewhere::watch(&scanner, owner.group, began);
-                accounting.largest_process = ledger::LargestProcess::watch(owner.group);
+                accounting.memory = ledger::BuildMemory::watch(owner.group);
             }
             let mut command = Command::new(&invocation.command[0]);
             command
@@ -2196,6 +2217,12 @@ mod unix {
                 ("cpu_slots", json!("1")),
                 ("cpu_slots", json!(true)),
                 ("cpu_slots", json!(u64::from(u32::MAX) + 1)),
+                ("memory", Value::Null),
+                ("memory", json!(1)),
+                ("memory", json!({"bytes": 0, "required": true})),
+                ("memory", json!({"bytes": 1.5, "required": true})),
+                ("memory", json!({"bytes": 1})),
+                ("memory", json!({"required": true})),
                 ("growth_limit_bytes", Value::Null),
                 ("growth_limit_bytes", json!(1.5)),
                 ("growth_limit_bytes", json!("2097152")),
@@ -2233,7 +2260,19 @@ mod unix {
                 requested_slots: 2,
                 capacity_slots: 4,
                 reserved_slots: 3,
+                memory: Some(ledger::MemoryRefusal {
+                    requested_bytes: 9,
+                    capacity_bytes: 30,
+                    reserved_bytes: 22,
+                }),
             });
+            let receipts = failure_receipts(&invocation, &failure, false, None, None);
+            assert_eq!(receipts[0].0, "RCH_TEST_CPU_BUDGET:");
+            assert_eq!(
+                receipts[0].1.as_ref().unwrap()["memory"],
+                json!({"requested_bytes": 9, "capacity_bytes": 30, "reserved_bytes": 22})
+            );
+            failure.cpu.as_mut().unwrap().memory = None;
             let receipts = failure_receipts(&invocation, &failure, false, None, Some(10));
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].0, "RCH_TEST_CPU_BUDGET:");
@@ -2243,6 +2282,8 @@ mod unix {
             assert_eq!(value["requested_slots"], 2);
             assert_eq!(value["capacity_slots"], 4);
             assert_eq!(value["reserved_slots"], 3);
+            // A client older than the field would not understand the refusal.
+            assert_eq!(value.get("memory"), None);
             let directory = tempfile::tempdir().unwrap().keep();
             let path = directory.join("receipt");
             persist_receipt(&path, &receipts).unwrap();
@@ -2254,6 +2295,7 @@ mod unix {
                 requested_slots: 2,
                 capacity_slots: 0,
                 reserved_slots: 0,
+                memory: None,
             });
             let receipts = failure_receipts(&invocation, &failure, false, None, None);
             assert_eq!(receipts.len(), 1);

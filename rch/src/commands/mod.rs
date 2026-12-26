@@ -716,6 +716,8 @@ mod tests {
                 ssh_server_alive_interval_secs: None,
                 retrieval_staging_dir: None,
                 retrieval_min_free_bytes: 0,
+                upload_staging_dir: None,
+                upload_min_free_bytes: 0,
                 compression_level: 3,
                 exclude_patterns: vec!["target/".to_string()],
                 cargo_retrieval_exclude_dirs: Vec::new(),
@@ -1306,6 +1308,7 @@ mod tests {
             declared_os: None,
             remote_base: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         };
         let worker_selection = DiagnoseWorkerSelection {

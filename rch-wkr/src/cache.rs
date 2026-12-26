@@ -1662,7 +1662,6 @@ mod inventory {
         fn fixture() -> tempfile::TempDir {
             tempfile::Builder::new()
                 .prefix("rch-native-cache-inventory-")
-                .disable_cleanup(true)
                 .tempdir()
                 .unwrap()
         }

@@ -212,8 +212,8 @@ fn remote_cancellation_required(record: &CancellationRecord) -> bool {
 /// admission finds no process whose identity it could record. That is no proof
 /// of death by itself: a client in a PID namespace of its own looks the same.
 /// But such a client acknowledges its admission within moments, so a journal
-/// that has not done so by the time a silent build is examined belongs to a
-/// client that never got the reply.
+/// that has not done so after the silence that the stuck detector asks for
+/// belongs to a client that never got the reply.
 fn provably_unlaunched_before_source(
     build: &crate::history::ActiveBuildState,
     lease_dir: &std::path::Path,
@@ -245,6 +245,11 @@ fn provably_unlaunched_before_source(
     let recorded = build.hook_process_identity.as_deref();
     let identity = recorded.and_then(ProcessIdentity::from_record);
     if recorded.is_some() && identity.is_none() {
+        return false;
+    }
+    // `rch cancel` can name a build that was admitted this very moment.
+    let silent = Duration::from_secs(crate::cleanup::HEARTBEAT_STALE_SECS);
+    if recorded.is_none() && build.heartbeat_age() < silent {
         return false;
     }
     // Before the journal is read: a client that is gone no longer changes it.
@@ -2959,6 +2964,12 @@ wait
         // The daemon saw the request only after the client's death.
         let mut unseen = build.clone();
         unseen.hook_process_identity = None;
+        assert!(
+            !eligible(&unseen),
+            "a client in a PID namespace of its own may be about to acknowledge"
+        );
+        unseen.recovered_heartbeat_age_floor =
+            Duration::from_secs(crate::cleanup::HEARTBEAT_STALE_SECS);
         assert!(
             eligible(&unseen),
             "a client that is gone and never acknowledged its admission launched nothing"

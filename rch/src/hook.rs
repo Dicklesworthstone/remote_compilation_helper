@@ -51,11 +51,10 @@ use rch_common::{
     IncidentSource, OutputVisibility, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
     RepoUpdaterAdapterCommand, RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest,
     RepoUpdaterOutputFormat, RequestedWorkerFacts, RequestedWorkerOutcome, RequestedWorkerStatus,
-    RequiredRuntime, SelectedMode, SelectedWorker, SelectionBlocker, SelectionDiagnostics,
-    SelectionReason, SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig,
-    WorkerConfig, WorkerId, build_dependency_closure_plan_with_policy, build_invocation,
-    classify_command, default_socket_path, evaluate_requested_worker, mock,
-    normalize_project_path_with_policy,
+    RequiredRuntime, SelectedMode, SelectedWorker, SelectionBlocker, SelectionReason,
+    SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig, WorkerConfig, WorkerId,
+    build_dependency_closure_plan_with_policy, build_invocation, classify_command,
+    default_socket_path, evaluate_requested_worker, mock, normalize_project_path_with_policy,
     path_topology::PathTopologyPolicy,
     redaction::{redact_path, redact_secrets},
     ui::{
@@ -626,6 +625,19 @@ pub(crate) fn recorded_daemon_exit(lease: &DurableJobLease) -> Option<i64> {
     lease.recovery.as_ref()?.get("daemon_exit_code")?.as_i64()
 }
 
+/// Name what `rch jobs recover --without-outputs` left out, next to the
+/// command's own exit status: such a job ends with 102 although its command
+/// may have succeeded.
+pub(crate) fn report_given_up_outputs(lease: &DurableJobLease, report: &mut serde_json::Value) {
+    let Some(recipe) = lease.recovery.as_ref() else {
+        return;
+    };
+    if recipe["outputs_given_up"] == true {
+        report["outputs_given_up"] = true.into();
+        report["command_exit_code"] = recipe["exit_code"].clone();
+    }
+}
+
 /// The worker's supervisor ends a cancelled build with 120, the code that
 /// otherwise means a resource refusal; rchd records 130 for it (bd-f2wt5).
 /// A refusal reported by the worker, or a retained job result, rules it out.
@@ -936,6 +948,7 @@ fn remote_release_faults<'a>(
             disk_growth_stopped: false,
             disk_observation: result.disk_observation,
             largest_process_bytes: result.largest_process_bytes,
+            build_memory_bytes: result.build_memory_bytes,
         },
         Err(error) if !requires_recovery_before_release(error) => {
             let live_checkout_refused = crate::transfer::sync_refused_by_live_checkout(error);
@@ -996,6 +1009,7 @@ fn remote_release_faults<'a>(
                     disk_growth_stopped: false,
                     disk_observation: None,
                     largest_process_bytes: None,
+                    build_memory_bytes: None,
                 },
                 None => daemon_ipc::ReleaseFaults {
                     live_checkout_refused,
@@ -1418,9 +1432,9 @@ async fn await_restart_admission(
 
 fn requested_worker_outcome(
     requested: &WorkerId,
-    diagnostics: Option<&SelectionDiagnostics>,
+    response: &SelectionResponse,
 ) -> RequestedWorkerOutcome {
-    let Some(diagnostics) = diagnostics else {
+    let Some(diagnostics) = response.diagnostics.as_ref() else {
         return RequestedWorkerOutcome::requested();
     };
     let Some(worker) = diagnostics
@@ -1435,10 +1449,11 @@ fn requested_worker_outcome(
         });
     };
 
-    evaluate_requested_worker(&RequestedWorkerFacts::from_diagnostic(
-        requested.to_string(),
-        worker,
-    ))
+    evaluate_requested_worker(&RequestedWorkerFacts {
+        queue_wait_ended: matches!(&response.reason,
+            SelectionReason::SelectionError(tag) if tag == "queue_timeout"),
+        ..RequestedWorkerFacts::from_diagnostic(requested.to_string(), worker)
+    })
 }
 
 /// A structured requested-worker refusal: the human summary line plus the stable
@@ -1454,13 +1469,19 @@ fn requested_worker_refusal(
     requested_workers: &[WorkerId],
     response: &SelectionResponse,
 ) -> Option<RequestedWorkerRefusal> {
-    if requested_workers.is_empty() || response.worker.is_some() {
+    // A command without a known toolchain was refused before anybody asked these
+    // workers. Without the request it would be refused in the same way.
+    if requested_workers.is_empty()
+        || response.worker.is_some()
+        || matches!(&response.reason, SelectionReason::SelectionError(reason)
+            if crate::toolchain::is_unresolved_toolchain_reason(reason))
+    {
         return None;
     }
 
     let outcomes = requested_workers
         .iter()
-        .map(|worker| requested_worker_outcome(worker, response.diagnostics.as_ref()))
+        .map(|worker| requested_worker_outcome(worker, response))
         .collect::<Vec<_>>();
     let preferred_status = match response.reason {
         SelectionReason::AllWorkersBusy => Some(RequestedWorkerStatus::NoFreeSlots),
@@ -1694,6 +1715,21 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         ""
     };
     SelectionBlocker::describe(&blockers).map(|causes| format!("{lead}: {causes}{advice}"))
+}
+
+/// Why a build got no worker: `reason`, then what stopped each worker, then how
+/// to wait longer if the queue wait ran out.
+fn no_worker_reason(
+    reason: String,
+    response: &SelectionResponse,
+    pinned: bool,
+    job_mode: bool,
+) -> String {
+    let advice = daemon_ipc::longer_wait_advice(&response.reason, job_mode).map(str::to_owned);
+    [selection_blockers(response, pinned), advice]
+        .into_iter()
+        .flatten()
+        .fold(reason, |reason, more| format!("{reason}; {more}"))
 }
 
 fn exit_with_local_fallback(
@@ -2248,7 +2284,8 @@ struct PlacementRefusal {
     /// retry attempt, and then one of the spare placements.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
-    /// The worker measured its CPU slots and had too few free.
+    /// The worker measured that it had too few CPU slots free, or too little RAM
+    /// beside its builds.
     cpu_busy: bool,
 }
 
@@ -2318,7 +2355,7 @@ impl RetryableRemoteFault {
         }
     }
 
-    /// The worker refused CPU admission before the build started.
+    /// The worker had no slots or RAM left before the build started.
     fn cpu_refusal(
         error: &anyhow::Error,
         reason: &str,
@@ -2330,7 +2367,7 @@ impl RetryableRemoteFault {
         Self {
             placement_refusal: PlacementRefusal::from_error(error, allow_queue_on_busy),
             ..Self::new(
-                format!("worker CPU admission refused: {reason}"),
+                format!("worker admission refused: {reason}"),
                 failed_worker,
                 RemoteFaultExhaustAction::ExitWithCode {
                     code: exit_code,
@@ -2422,7 +2459,8 @@ impl RetryableRemoteFault {
 /// A worker that had no room for the build.
 struct FullWorker {
     id: WorkerId,
-    /// It had too few free CPU slots, and not too little disk.
+    /// It had too few free CPU slots or too little RAM, and not too little disk.
+    /// Its reports count both the way it refuses by.
     lacked_cpu: bool,
 }
 
@@ -2645,6 +2683,7 @@ async fn try_retry_on_bigger_worker(
                     Some(&wrapper_id),
                     daemon_ipc::WorkerWait {
                         waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                        asks_again: !wait_for_worker && fault.allows_queued_retry_on_busy(),
                         ..wait_for_worker.into()
                     },
                     preferred,
@@ -2837,19 +2876,25 @@ async fn try_retry_on_bigger_worker(
             fault.failed_worker,
             workers.join(", ")
         ));
-        if let Some(response) = ask(&queue_for, queue_cores, true).await?
-            && (response.worker.is_some() || selection_cancelled_before_start(&response))
-        {
-            let worker_id = response
-                .worker
-                .as_ref()
-                .map(|w| w.id.clone())
-                .unwrap_or_else(|| queue_for[0].clone());
-            budget.attempt = next_attempt;
-            return Ok(RetryWorkerSelection::Selected {
-                response: Box::new(response),
-                worker_id,
-            });
+        if let Some(response) = ask(&queue_for, queue_cores, true).await? {
+            if response.worker.is_some() || selection_cancelled_before_start(&response) {
+                let worker_id = response
+                    .worker
+                    .as_ref()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| queue_for[0].clone());
+                budget.attempt = next_attempt;
+                return Ok(RetryWorkerSelection::Selected {
+                    response: Box::new(response),
+                    worker_id,
+                });
+            }
+            // The build now ends with the refusal before this wait, which says
+            // nothing about the wait or how to make it longer (bd-3v3k1).
+            reporter.summary_critical(&format!(
+                "[RCH] this build got no worker from the queue: {}",
+                no_worker_reason(response.reason.to_string(), &response, false, job_mode)
+            ));
         }
     }
     Ok(if busy_workers.is_empty() {
@@ -3411,6 +3456,7 @@ impl DurableLeaseWriter {
         if let Some(daemon_exit) = recorded_daemon_exit(&lease) {
             report["daemon_exit_code"] = daemon_exit.into();
         }
+        report_given_up_outputs(&lease, &mut report);
         if cancelled_build(&lease) {
             report["status"] = "cancelled".into();
         }
@@ -6449,12 +6495,21 @@ pub async fn run_exec(
         // RCH_REQUIRE_REMOTE for explicit `rch exec` invocations.
         warn!("exec called with non-compilation command: {}", command);
         let reporter = HookReporter::new(OutputVisibility::Summary);
-        exit_with_local_fallback(
+        if require_remote {
+            // Scripts have repeated such a command for hours: say what was
+            // read, and that asking again changes nothing.
+            reporter.summary_critical(&format!(
+                "[RCH] {}; the same command will be refused every time",
+                classification.reason
+            ));
+        }
+        exit_with_local_fallback_recording(
             &command,
             &reporter,
             "non-compilation command",
             require_remote,
-            RefusalSource::Classification,
+            Some(&classification.reason),
+            ExecRefusal::new(RefusalSource::Classification),
         );
     }
 
@@ -6791,6 +6846,7 @@ pub async fn run_exec(
         wait: wait_for_worker,
         remote_only,
         waited: Duration::ZERO,
+        asks_again: false,
     };
     // A CLI pin is a singleton admission constraint, never the environment /
     // project preference union. Every retry keeps this same allowed set.
@@ -7146,16 +7202,11 @@ pub async fn run_exec(
             }
             let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
                 .with_history(&wrapper_id, &attempts);
-            let blockers = selection_blockers(&response, requested_refusal.is_some());
-            let mut reason = requested_refusal
+            let pinned = requested_refusal.is_some();
+            let reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
-            if let Some(blockers) = blockers {
-                reason = format!("{reason}; {blockers}");
-            }
-            if let Some(advice) = daemon_ipc::longer_wait_advice(&response.reason, job) {
-                reason = format!("{reason}; {advice}");
-            }
+            let mut reason = no_worker_reason(reason, &response, pinned, job);
             // Issue #63(c): an explicit --job admission with no admissible
             // worker refuses instead of silently compiling locally on the
             // orchestrator. Preserve the admission retry class through this prefix.
@@ -7684,6 +7735,7 @@ pub async fn run_exec(
                                 remote_only,
                                 // The build has not started (bd-4irrn).
                                 waited: retry_budget.waiting_since.elapsed(),
+                                asks_again: false,
                             },
                             workers,
                             classification.kind == Some(CompilationKind::Job),
@@ -8377,9 +8429,10 @@ pub async fn run_exec(
                     // and source ownership. The shared retry path below also
                     // requires acknowledged daemon release, excludes this
                     // worker, and consumes the ordinary bounded retry budget.
+                    let reason = failure.memory.map_or(&failure.reason, |_| &failure.detail);
                     RetryableRemoteFault::cpu_refusal(
                         &e,
-                        &failure.reason,
+                        reason,
                         worker.id.clone(),
                         release_exit_code,
                         wait_for_worker,
@@ -8884,8 +8937,9 @@ use transfer_orchestration::recovery::UploadedFile;
 #[cfg(unix)]
 pub(crate) use transfer_orchestration::recovery::inspect_result;
 pub(crate) use transfer_orchestration::recovery::{
-    abandoned_result_destination, daemon_absence_is_conclusive, recover_job,
-    recover_job_cargo_json, recover_job_locally, retained_job_result, unix_ms_now,
+    abandoned_result_destination, command_without_outputs, daemon_absence_is_conclusive,
+    recover_job, recover_job_cargo_json, recover_job_locally, recover_job_without_outputs,
+    retained_job_result, unix_ms_now,
 };
 
 // Exact source-byte manifest construction and worker-side re-verification for
@@ -10360,7 +10414,9 @@ pub(crate) async fn guarded_go_build_for_test(
 #[cfg(test)]
 mod requested_worker_retry_tests {
     use super::*;
-    use rch_common::{WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision};
+    use rch_common::{
+        SelectionDiagnostics, WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision,
+    };
 
     fn diagnostic(
         id: &str,
@@ -10528,6 +10584,40 @@ mod requested_worker_retry_tests {
             SelectionReason::AllWorkersUnreachable.to_string()
         );
         assert!(!details.contains_key("blockers"));
+    }
+
+    /// On hetzner2, 9 of 10 pinned builds refused as busy had waited their full
+    /// time and were told to queue (bd-3v3k1).
+    #[test]
+    fn a_pinned_build_that_waited_is_not_told_to_queue() {
+        let summary = |reason| {
+            let busy = vec![diagnostic("busy", Some(4), 4, 0, "slots.insufficient")];
+            requested_worker_refusal(&[WorkerId::new("busy")], &response(reason, busy))
+                .unwrap()
+                .summary
+        };
+        let waited = summary(SelectionReason::SelectionError("queue_timeout".to_owned()));
+        let at_once = summary(SelectionReason::AllWorkersBusy);
+        for refusal in [&waited, &at_once] {
+            assert!(refusal.contains("no_free_slots"), "{refusal}");
+            assert!(refusal.contains("drop the worker request"), "{refusal}");
+        }
+        assert!(!waited.contains("RCH_QUEUE_WHEN_BUSY"), "{waited}");
+        assert!(at_once.contains("RCH_QUEUE_WHEN_BUSY=1"), "{at_once}");
+    }
+
+    #[test]
+    fn a_wait_in_vain_names_the_workers_that_blocked_it() {
+        let reply = response(
+            SelectionReason::SelectionError("queue_timeout".to_owned()),
+            vec![diagnostic("busy", Some(4), 4, 0, "slots.insufficient")],
+        );
+        for pinned in [true, false] {
+            assert_eq!(
+                no_worker_reason("why".to_owned(), &reply, pinned, true),
+                "why; blocked when the queue wait ended: slots.insufficient (busy)"
+            );
+        }
     }
 
     /// Fifteen workers lacked one Rust target, and the refusal only counted

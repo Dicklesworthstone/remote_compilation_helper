@@ -127,6 +127,15 @@ these queries locally even when remote execution is required.
 - `sudo cargo check` → `cargo check`
 - `env RUSTFLAGS="-C target-cpu=native" cargo build` → `cargo build`
 
+This only decides what kind of command it is. The worker runs the command with `env`, `nice`,
+`time` or `timeout` in front of it, as you typed it. A Rust build behind another wrapper (`sudo`,
+`ionice`, `strace`, a shell), or behind an option of these four that RCH does not know, goes to no
+worker: RCH cannot tell which toolchain such a wrapper starts, and a worker's default toolchain
+could be a different one. The build runs here, or is refused if you forbid local runs. The message
+starts with `client_toolchain_unresolved` and names the word. `rch admit` and `rch diagnose` give
+the same reason. Such a refusal ends with exit 1 and `"disposition": "permanent"`: the same command
+is refused every time, so change it instead of trying again.
+
 **Classification kinds:**
 
 | Kind | Pattern | Confidence |

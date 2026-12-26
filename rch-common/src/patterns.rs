@@ -4343,7 +4343,15 @@ fn classify_cargo_args<'a>(
                 _ => Classification::not_compilation("cargo nextest subcommand not interceptable"),
             }
         }
-        _ => Classification::not_compilation("cargo subcommand not interceptable"),
+        other => {
+            // Named, so that a caller sees which word was read here: `cargo`
+            // in `cargo cargo test`, or a whole command in one quoted word.
+            let word: String = other.chars().take(40).collect();
+            let more = if word.len() < other.len() { "…" } else { "" };
+            Classification::not_compilation(format!(
+                "cargo subcommand {word:?}{more} not interceptable"
+            ))
+        }
     }
 }
 
@@ -9009,6 +9017,29 @@ mod regression_classification {
                 expect_compilation: false,
                 expected_kind: None,
                 reason_contains: "not interceptable",
+                min_confidence: 0.0,
+            },
+            // Slips that scripts repeated for hours: the reason names the word
+            // that stands where the subcommand belongs.
+            Case {
+                cmd: "cargo cargo test -p demo",
+                expect_compilation: false,
+                expected_kind: None,
+                reason_contains: r#"cargo subcommand "cargo" not interceptable"#,
+                min_confidence: 0.0,
+            },
+            Case {
+                cmd: "cargo -j 2 -p demo --test smoke",
+                expect_compilation: false,
+                expected_kind: None,
+                reason_contains: r#"cargo subcommand "2" not interceptable"#,
+                min_confidence: 0.0,
+            },
+            Case {
+                cmd: "cargo 'test --no-fail-fast --workspace --all-targets -j 2'",
+                expect_compilation: false,
+                expected_kind: None,
+                reason_contains: r#"cargo subcommand "test --no-fail-fast --workspace --all-ta"… not interceptable"#,
                 min_confidence: 0.0,
             },
         ];

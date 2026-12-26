@@ -3686,6 +3686,14 @@ fn explicit_remote_requirement_uses_only_the_effective_command_environment() {
         ("sh -c 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
         ("env -S 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
         ("RCH_REQUIRE_REMOTE=$POLICY cargo build", false),
+        ("RCH_REQUIRE_REMOTE=1 timeout 300 cargo test", true),
+        (
+            "RCH_REQUIRE_REMOTE=1 timeout 300 env -u RCH_REQUIRE_REMOTE cargo test",
+            false,
+        ),
+        // A launcher that cannot be read does not lift the requirement.
+        ("RCH_REQUIRE_REMOTE=1 timeout --unknown 5 cargo test", true),
+        ("RCH_REQUIRE_REMOTE=1 timeout 5 env -S 'cargo test'", true),
     ] {
         assert_eq!(
             inline_remote_program(command).is_some(),
@@ -5310,6 +5318,7 @@ fn test_selected_worker_to_config() {
         speed_score: 75.5,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -6129,6 +6138,7 @@ fn retry_admission(build: u64) -> SelectionResponse {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         build_id: Some(build),
@@ -8018,6 +8028,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
                         speed_score: 90.0,
                         declared_os: None,
                         project_lane: 0,
+                        memory: None,
                         disk_budget: None,
                     }),
                     build_id: Some(42 + u64::try_from(index).unwrap()),
@@ -8359,6 +8370,7 @@ async fn test_daemon_query_protocol() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8454,6 +8466,7 @@ async fn test_daemon_query_sends_preferred_workers() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8547,6 +8560,7 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
                     speed_score: 90.0,
                     declared_os: None,
                     project_lane: 0,
+                    memory: None,
                     disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
@@ -8657,6 +8671,7 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
                     speed_score: 90.0,
                     declared_os: None,
                     project_lane: 0,
+                    memory: None,
                     disk_budget: None,
                 }),
                 reason: SelectionReason::Success,
@@ -8780,6 +8795,7 @@ async fn test_daemon_query_wait_parameters() {
                 speed_score: 95.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -8868,6 +8884,7 @@ async fn test_daemon_query_url_encoding() {
                 speed_score: 1.0,
                 declared_os: None,
                 project_lane: 0,
+                memory: None,
                 disk_budget: None,
             }),
             reason: SelectionReason::Success,
@@ -9000,6 +9017,7 @@ async fn test_process_hook_remote_success_mocked() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9085,6 +9103,7 @@ async fn test_force_local_allows_even_when_remote_available() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9158,6 +9177,7 @@ async fn test_force_remote_bypasses_confidence_threshold() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9350,6 +9370,7 @@ async fn test_process_hook_remote_nonzero_exit_uses_transparent_interception() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -9406,6 +9427,7 @@ fn test_worker_config_from_selected_worker() {
         speed_score: 88.8,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -9939,6 +9961,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         };
@@ -10340,6 +10363,7 @@ async fn namespace_preflight_failure_retries_only_after_confirmed_release() {
                         speed_score: 90.0,
                         declared_os: None,
                         project_lane: 0,
+                        memory: None,
                         disk_budget: None,
                     }),
                     build_id: Some(42),
@@ -10580,7 +10604,7 @@ fn namespace_preflight_marker_preserves_source_busy_and_unconfirmed_precedence()
         Some(&wrapper),
         SourceNamespacePreflightStage::NamespaceInitialization,
         anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
-            "registry metadata lock remained busy".into(),
+            "overlapping source owner did not retire within the admission wait".into(),
         ))
         .context("namespace transport failed"),
     );
@@ -10588,6 +10612,27 @@ fn namespace_preflight_marker_preserves_source_busy_and_unconfirmed_precedence()
     assert!(crate::transfer::source_authority_busy(&error));
     let result = Err(error);
     assert!(remote_release_faults(&result, &worker).source_busy);
+    // A worker that was only too slow moves the build on in the same way, but
+    // the release must not say that somebody owns the source (bd-9o5uk).
+    let slow = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::Error::new(crate::transfer::SourceSetupTimedOut(
+            "registry metadata lock remained busy".into(),
+        ))
+        .context("namespace transport failed"),
+    );
+    assert!(PlacementRefusal::from_error(&slow, true).is_some());
+    for error in [&slow, result.as_ref().unwrap_err()] {
+        assert_eq!(
+            remote_result::RefusalSource::pipeline(error, &worker, None),
+            remote_result::RefusalSource::SourceBusy,
+            "{error:#}"
+        );
+    }
+    assert!(!remote_release_faults(&Err(slow), &worker).source_busy);
     let result = result.map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
     assert!(!remote_release_faults(&result, &worker).source_busy);
     assert_eq!(
@@ -11274,6 +11319,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: None,
         });
@@ -11464,6 +11510,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
         disk_raised_growth_bytes: None,
         disk_observation: None,
         largest_process_bytes: None,
+        build_memory_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -11562,6 +11609,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         disk_raised_growth_bytes: None,
         disk_observation: None,
         largest_process_bytes: None,
+        build_memory_bytes: None,
         cargo_stdout: None,
         source_sync: None,
     });
@@ -12021,6 +12069,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: Some(1002),
@@ -12075,6 +12124,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: Some(1003),
@@ -12270,7 +12320,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         full: &'static [&'static str],
         /// Id, used and total slots.
         others: &'static [(&'static str, u32, u32)],
-        /// Request, then answer: "busy", "refused" or the placed worker.
+        /// Request, then answer: "busy", "refused", "timeout" (of the queue
+        /// wait) or the placed worker.
         exchanges: &'static [(&'static str, &'static str)],
         /// Worker and attempt number, or `None` when the retry gives up.
         placed: Option<(&'static str, u32)>,
@@ -12322,6 +12373,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             requested_slots: 4,
             capacity_slots: 10,
             reserved_slots: 8,
+            memory: None,
             detail: "worker CPU capacity cannot cover active build reservations".into(),
             worker_id: "refused-a".into(),
         })
@@ -12421,7 +12473,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             )
         },
         Case {
-            exchanges: &[("refused-a cores=4 wait", "refused")],
+            exchanges: &[("refused-a cores=4 wait", "timeout")],
             ..only_worker("only worker stays full", no_room())
         },
         Case {
@@ -12901,13 +12953,23 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                         !wait.is_empty() && case.killed_with.is_none(),
                         "{name}: {request}"
                     );
+                    // bd-4uo9p: only if a wait follows may rchd call a worker
+                    // busy that lacks nothing but RAM. A killed build cannot
+                    // count on one.
+                    let asks_again = values("asks_again=") == "1";
+                    let (last_ask, last_answer) = case.exchanges.last().unwrap();
+                    if !wait.is_empty() || case.killed_with.is_some() || *last_answer == "busy" {
+                        assert!(!asks_again, "{name}: {request}");
+                    } else if last_ask.ends_with(" wait") {
+                        assert!(asks_again, "{name}: {request}");
+                    }
                     format!("{} cores={}{wait}", values("worker="), values("cores="))
                 };
                 assert_eq!(asked, *expected, "{name}: {request}");
                 let body = if asked == "status" {
                     status.to_string()
                 } else {
-                    let placed = !matches!(*answer, "busy" | "refused");
+                    let placed = !matches!(*answer, "busy" | "refused" | "timeout");
                     serde_json::to_string(&SelectionResponse {
                         worker: placed.then(|| rch_common::SelectedWorker {
                             id: WorkerId::new(*answer),
@@ -12921,6 +12983,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             speed_score: 50.0,
                             declared_os: None,
                             project_lane: 0,
+                            memory: None,
                             disk_budget: None,
                         }),
                         build_id: placed.then_some(1003),
@@ -12929,6 +12992,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             "refused" => SelectionReason::NoAdmissibleWorkers(
                                 "insufficient_total_slots=1".into(),
                             ),
+                            "timeout" => SelectionReason::SelectionError("queue_timeout".into()),
                             _ => SelectionReason::Success,
                         },
                         diagnostics: None,
@@ -13063,10 +13127,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             (RetryWorkerSelection::Exhausted, None) => {
-                assert!(
-                    case.exchanges.last().is_none_or(|last| last.1 == "refused"),
-                    "{name}"
-                );
+                let last = case.exchanges.last().map_or("refused", |last| last.1);
+                assert!(matches!(last, "refused" | "timeout"), "{name}: {last}");
                 assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             _ => panic!("{name}: unexpected retry outcome"),
@@ -13079,7 +13141,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
 const SAY_RETRIES: &str = "RCH_TEST_SAY_RETRIES";
 
 /// bd-6xt5v: before each wait after a refusal, the client says which worker
-/// refused the build and which ones it waits for.
+/// refused the build and which ones it waits for. If nobody takes the build,
+/// it says how that wait ended and how to wait longer (bd-3v3k1).
 #[cfg(unix)]
 #[test]
 fn a_build_that_waits_after_a_refusal_says_so() {
@@ -13090,6 +13153,8 @@ fn a_build_that_waits_after_a_refusal_says_so() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
         .env(SAY_RETRIES, "1")
+        .env_remove("RCH_DAEMON_RESPONSE_TIMEOUT_SECS")
+        .env_remove("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS")
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
@@ -13106,6 +13171,17 @@ fn a_build_that_waits_after_a_refusal_says_so() {
             "{message}\n{queued}"
         );
     }
+    // One of the cases waits in vain.
+    let ended: Vec<_> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix("[RCH] this build got no worker from the queue: "))
+        .collect();
+    assert_eq!(ended.len(), 1, "{said}");
+    assert!(
+        ended[0].starts_with("selection error: queue_timeout; ")
+            && ended[0].contains("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600"),
+        "{ended:?}"
+    );
 }
 
 #[test]
@@ -13157,6 +13233,7 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             requested_slots: 4,
             capacity_slots: if reason == "capacity_busy" { 8 } else { 0 },
             reserved_slots: if reason == "capacity_busy" { 6 } else { 0 },
+            memory: None,
             detail: "worker admission refused before execution".into(),
             worker_id: worker.as_str().into(),
         };
@@ -13250,6 +13327,7 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         speed_score: 50.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 3 * gib,
             uncapped_growth_bytes: None,
@@ -13366,6 +13444,7 @@ async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
             speed_score: 50.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         build_id: placed.then_some(1003),
@@ -17202,6 +17281,7 @@ async fn native_budget_refusal_precedes_transfer_and_does_not_blame_the_worker()
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17323,6 +17403,7 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         speed_score: 1.0,
         declared_os: Some("windows".to_string()),
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17499,6 +17580,7 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
 
@@ -17617,6 +17699,7 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let transfer_config = TransferConfig {
@@ -17822,6 +17905,10 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: Some(rch_common::types::BuildMemoryNeed {
+            bytes: 21_000_000_000.try_into().unwrap(),
+            required: true,
+        }),
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -17888,6 +17975,11 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         unquoted.contains("RUST_TEST_THREADS=4; export RUST_TEST_THREADS;"),
         "the admitted grant must reach the executed command: {execute_command}"
     );
+    // So must the RAM that the worker shall reserve (bd-4uo9p).
+    assert!(
+        unquoted.contains(r#""memory":{"bytes":21000000000,"required":true}"#),
+        "{execute_command}"
+    );
     // The selected toolchain used to stop at the managed cache's shell, and
     // the worker built with its own default (bd-wr7tc).
     let handover = unquoted.find("rch_tc=nightly-2026-08-31;");
@@ -17951,6 +18043,7 @@ async fn test_pooling_disabled_in_config_uses_unique_per_job_target_dir() {
             speed_score: 90.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         };
         let reporter = HookReporter::new(OutputVisibility::None);
@@ -18061,6 +18154,7 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         speed_score: 90.0,
         declared_os: None,
         project_lane: 0,
+        memory: None,
         disk_budget: None,
     };
     let reporter = HookReporter::new(OutputVisibility::None);
@@ -18536,6 +18630,7 @@ async fn test_cargo_test_remote_build_failure() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18603,6 +18698,7 @@ async fn test_cargo_test_with_filter() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18670,6 +18766,7 @@ async fn test_cargo_test_with_test_threads() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18742,6 +18839,7 @@ async fn test_cargo_test_signal_killed() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18814,6 +18912,7 @@ async fn test_cargo_test_signal_killed_with_toolchain_path_does_not_fallback_loc
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -18880,6 +18979,7 @@ async fn test_cargo_test_toolchain_fallback() {
             speed_score: 85.0,
             declared_os: None,
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }),
         reason: SelectionReason::Success,
@@ -20415,34 +20515,44 @@ fn test_daemon_response_timeout_defaults_and_overrides() {
 }
 
 /// A build refused after the default wait asked again from the back of the
-/// queue, up to six times in a row (bd-3v3k1).
+/// queue, up to six times in a row, and jobs that waited for an hour did so
+/// eight times in a queue that took longer than that (bd-3v3k1).
 #[test]
-fn only_a_build_that_waited_for_the_default_time_is_told_how_to_wait_longer() {
+fn a_build_whose_wait_was_too_short_is_told_how_to_wait_longer() {
     let _guard = test_guard!();
     let timeout = SelectionReason::SelectionError("queue_timeout".to_owned());
     let advice = |job, global, wait| longer_wait_advice_for(&timeout, job, global, wait);
 
-    let told = advice(false, None, None).expect("a default wait gets the advice");
-    // The advice must work: a request made that way joins the long queue.
-    let setting = told
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="))
-        .expect("the advice names the variable with a value");
-    let mut query = String::new();
-    daemon_response_timeout_for(true, false, None, Some(setting)).append_queue_parameters(
-        &mut query,
-        "cargo test",
-        false,
-    );
-    assert_eq!(
-        query,
-        "&wait=1&wait_timeout_secs=3599&queue_wait_class=batch"
-    );
+    // The advice must work: a request made that way joins the long queue, and
+    // whoever has followed it once is not told the same again.
+    for (wait, seconds) in [(None, 3599), (Some("900"), 21599), (Some("3600"), 21599)] {
+        let told = advice(false, None, wait).expect("a wait below six hours gets the advice");
+        let setting = told
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="))
+            .expect("the advice names the variable with a value");
+        let mut query = String::new();
+        daemon_response_timeout_for(true, false, None, Some(setting)).append_queue_parameters(
+            &mut query,
+            "cargo test",
+            false,
+        );
+        assert_eq!(
+            query,
+            format!("&wait=1&wait_timeout_secs={seconds}&queue_wait_class=batch")
+        );
+        assert_ne!(advice(false, None, Some(setting)), Some(told));
+    }
+    assert_eq!(advice(false, None, Some("21600")), None);
 
     // An invalid value counts as none, here as for the wait itself.
-    assert_eq!(advice(false, Some("soon"), Some("0")), Some(told));
-    assert_eq!(advice(false, None, Some("900")), None);
+    assert_eq!(
+        advice(false, Some("soon"), Some("0")),
+        advice(false, None, None)
+    );
+    // This one overrides the variable, so the advice would be wrong.
     assert_eq!(advice(false, Some("900"), None), None);
+    assert_eq!(advice(false, Some("900"), Some("900")), None);
     assert_eq!(advice(true, None, None), None);
     for other in [
         SelectionReason::AllWorkersBusy,
@@ -23187,6 +23297,11 @@ fn rustup_toolchain_from_command_tokens_parses_env_prefix_and_selector() {
             "env RUSTUP_TOOLCHAIN=stable cargo '+nightly' clippy",
             Some("nightly"),
         ),
+        (
+            "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
+            Some("beta"),
+        ),
+        ("timeout 10 cargo +nightly build", Some("nightly")),
         ("cargo build --features +weird", None),
         ("cargo test -- RUSTUP_TOOLCHAIN=payload", None),
         ("go build ./...", None),
@@ -23210,8 +23325,6 @@ fn rustup_toolchain_from_command_tokens_parses_env_prefix_and_selector() {
         "RUSTUP_TOOLCHAIN= cargo clippy",
         "env -u RUSTUP_TOOLCHAIN cargo build",
         "env -S 'cargo +nightly' build",
-        "env env RUSTUP_TOOLCHAIN=nightly cargo +beta build",
-        "timeout 10 cargo +nightly build",
     ] {
         assert!(
             rustup_toolchain_from_command_tokens(&tokens(command)).is_err(),

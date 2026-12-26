@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use rch_common::{ExactRelease, ToolchainInfo};
+use rch_common::{ExactRelease, RequiredRuntime, ToolchainInfo};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -350,6 +350,64 @@ pub fn parse_channel_string(channel: &str) -> Result<ToolchainInfo, ToolchainErr
 
     // Unknown format, treat as channel name
     Ok(ToolchainInfo::new(channel, None, channel))
+}
+
+/// The refusals that this client produces itself, before it asks a daemon.
+/// Compare the whole text: a daemon's answer never equals one of them.
+pub(crate) const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
+     resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
+     project pin (`rustup show`) before retrying; a worker default is not a substitute.";
+/// `rustup show` in the project can look healthy here, because it also reads a
+/// toolchain file that is not committed.
+pub(crate) const COMMIT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: the selected commit has no rust-toolchain file, and this \
+     host's Rustup named no toolchain for a clean checkout of it in time; no worker was \
+     requested. Commit a rust-toolchain.toml, set a Rustup default, or name the toolchain in \
+     the command (`cargo +<toolchain> ...`); a worker default is not a substitute.";
+/// Rustup is not the cause here and cannot help. The word follows.
+const COMMAND_TOOLCHAIN_UNREAD: &str = "client_toolchain_unresolved: rch cannot tell which Rust toolchain this command uses, because of ";
+
+/// Why no worker may be asked to run `command`: it needs a Rust toolchain and
+/// this client could not name one. `rch exec`, `diagnose` and `admit` ask here,
+/// so that they give the same answer.
+pub(crate) fn unresolved_toolchain_reason(
+    command: &str,
+    toolchain: Option<&ToolchainInfo>,
+    required_runtime: RequiredRuntime,
+    no_toolchain_file: bool,
+) -> Option<String> {
+    if !required_runtime.needs_rust_toolchain()
+        || toolchain.is_some_and(ToolchainInfo::is_valid_rustup_argument)
+    {
+        return None;
+    }
+    if let Some(word) = rch_common::toolchain::unread_toolchain_word(command) {
+        return Some(format!(
+            "{COMMAND_TOOLCHAIN_UNREAD}`{word}`; no worker was requested. Start Cargo directly or \
+             after NAME=value settings, `env`, `nice`, `time` or `timeout` with plain options, \
+             and write any toolchain name out."
+        ));
+    }
+    Some(
+        if no_toolchain_file {
+            COMMIT_TOOLCHAIN_UNRESOLVED
+        } else {
+            CLIENT_TOOLCHAIN_UNRESOLVED
+        }
+        .to_owned(),
+    )
+}
+
+/// Whether [`unresolved_toolchain_reason`] wrote this.
+pub(crate) fn is_unresolved_toolchain_reason(reason: &str) -> bool {
+    reason == CLIENT_TOOLCHAIN_UNRESOLVED
+        || reason == COMMIT_TOOLCHAIN_UNRESOLVED
+        || is_unread_toolchain_reason(reason)
+}
+
+/// The case of [`is_unresolved_toolchain_reason`] that comes from the command
+/// itself. The same command is refused every time; Rustup can recover.
+pub(crate) fn is_unread_toolchain_reason(reason: &str) -> bool {
+    reason.starts_with(COMMAND_TOOLCHAIN_UNREAD)
 }
 
 /// Attach the release a floating channel names on this dispatcher (bd-g4ho1).

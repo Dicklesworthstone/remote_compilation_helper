@@ -428,6 +428,8 @@ pub struct ConfigTransferSection {
     pub ssh_server_alive_interval_secs: Option<u64>,
     pub retrieval_staging_dir: Option<std::path::PathBuf>,
     pub retrieval_min_free_bytes: u64,
+    pub upload_staging_dir: Option<std::path::PathBuf>,
+    pub upload_min_free_bytes: u64,
     pub compression_level: u32,
     pub exclude_patterns: Vec<String>,
     pub cargo_retrieval_exclude_dirs: Vec<String>,

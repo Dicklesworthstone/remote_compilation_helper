@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, orphanNotice, recentWorkerBuilds, recordLocation } from "../problems";
+import { commandSummary, compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, orphanNotice, recentWorkerBuilds, recordLocation } from "../problems";
 import type { ActiveBuild, BuildCancellation, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -206,6 +206,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
   if (!d) return null;
   const pinned = d.workers_pinned_only;
   const survey = compilerSurvey(d, now);
+  const commands = commandSummary(d.commands);
   const last = survey.last_success;
   const poolTime = d.readiness?.observed_unix_ms;
   const observed = poolTime == null ? null : new Date(poolTime).toJSON();
@@ -280,7 +281,14 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
           <Row k="Records by location" v={d.records.scope
             ? `${d.records.remote} remote · ${d.records.local} local · ${d.records.unknown} unknown`
             : "Unavailable"} />
-          <Row k="Command offload rate" v="Unavailable. Retries can produce multiple records." />
+          <Row k="Commands (24 h)" v={commands.share} />
+          {commands.others && <Row k="Other commands" v={commands.others} />}
+          {d.commands?.first_started_unix_ms != null && (
+            <Row k="First counted command" v={new Date(d.commands.first_started_unix_ms).toISOString()} />
+          )}
+          {d.commands?.as_of_unix_ms != null && (
+            <Row k="Commands counted at" v={new Date(d.commands.as_of_unix_ms).toISOString()} />
+          )}
           <Row k="Avg build (retained)" v={fmtDuration(s?.avg_duration_ms ?? null)} />
           <Row k="Failures (retained)" v={s ? s.failure : "—"} />
         </dl>

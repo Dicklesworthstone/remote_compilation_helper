@@ -10,9 +10,10 @@
  *   node tests/snapshot.mjs
  */
 import { webcrypto as crypto } from "node:crypto";
-import { lstat, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import {
   compressPlaintext,
@@ -1598,6 +1599,91 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
       [http, ssh].every((d) => d.shim.local_builds_running === null &&
         d.compiler_survey.reason === reason && !JSON.stringify(d.compiler_survey).includes("private")));
   }
+
+  // The client counts its commands, the daemon does not know them. So over the
+  // API they arrive with the ssh self-checks, and a full ssh probe has them in
+  // `rch status`.
+  const counts = {
+    answered: 41, ran_here: 2, refused: 7, no_result: 3, client_lost: 1,
+    left_waiting: 9, cancelled: 4, running: 5,
+  };
+  const windowed = { window_hours: 24, first_started_unix_ms: 1_787_800_000_123, ...counts };
+  const rchStatus = (data) => ({
+    text: JSON.stringify({ success: true, timestamp: 1_787_886_400, data: { daemon: FULL, ...data } }),
+    rc: 0,
+  });
+  const bothWays = async (section, cache = {}) => {
+    const checks = await selfChecksFor("dev", { cache },
+      async () => new Map([["h", shimSection(0)], ["n", section]]));
+    return [collect(checks), dispatcherFromProbe("dev", { sections: new Map([["s", section]]) })];
+  };
+  const cache = {};
+  const counted = await bothWays(rchStatus({ schema_version: "1.4.0", commands: windowed }), cache);
+  const wanted = { ...windowed, as_of_unix_ms: 1_787_886_400_000 };
+  chk("HTTP and SSH carry the same command counts and their time",
+    counted.every((d) => isDeepStrictEqual(d.commands, wanted)), JSON.stringify(counted.map((d) => d.commands)));
+  chk("the published snapshot keeps the command counts",
+    counted.every((d) => isDeepStrictEqual(projectDispatchers([d], mergeWorkers([d]))[0].commands, wanted)));
+  const reused = collect(await selfChecksFor("dev", { cache }, () => {
+    throw new Error("fresh entry should be reused");
+  }));
+  chk("cached command counts keep the time they were taken",
+    isDeepStrictEqual(reused.commands, wanted), JSON.stringify(reused.commands));
+  chk("the self-check cache holds the command counts and nothing else of rch status",
+    Object.keys(JSON.parse(cache.dev.sections.n.text).data).join() === "schema_version,commands");
+  const idle = await bothWays(rchStatus({ schema_version: "1.4.0" }));
+  const zero = Object.fromEntries(Object.keys(counts).map((key) => [key, 0]));
+  chk("a machine that counts commands and started none reports zero",
+    idle.every((d) => isDeepStrictEqual(d.commands,
+      { window_hours: null, first_started_unix_ms: null, as_of_unix_ms: 1_787_886_400_000, ...zero })),
+    JSON.stringify(idle.map((d) => d.commands)));
+  const { running, ...short } = windowed;
+  for (const [name, section] of [
+    ["an rch that does not count commands", rchStatus({ schema_version: "1.3.0" })],
+    ["a status without a schema version", rchStatus({})],
+    ["a negative count", rchStatus({ schema_version: "1.4.0", commands: { ...windowed, answered: -1 } })],
+    ["a count that is text", rchStatus({ schema_version: "1.4.0", commands: { ...windowed, refused: "7" } })],
+    ["a missing count", rchStatus({ schema_version: "1.4.0", commands: short })],
+    ["a start time that no date can hold",
+      rchStatus({ schema_version: "1.4.0", commands: { ...windowed, first_started_unix_ms: 9e15 } })],
+    ["a failed status", { text: JSON.stringify({ success: false, error: { code: "RCH-E500" } }), rc: 1 }],
+    ["no output", { text: "", rc: 124 }],
+  ]) {
+    const seen = await bothWays(section);
+    chk(`${name} leaves the commands unknown, not zero`,
+      seen.every((d) => d.commands === null) && seen[0].reachable, JSON.stringify(seen.map((d) => d.commands)));
+  }
+  chk("without self-checks the API path does not know the commands", viaApi.commands === null);
+
+  // Only `rch status` failed. Say so, and do not wait for the entry to expire.
+  const failing = {};
+  const [silent] = await bothWays({ text: "", rc: 124 }, failing);
+  chk("a failed command count is listed as a collection error",
+    silent.collection_errors.includes("command counts: exited 124"), JSON.stringify(silent.collection_errors));
+  const [again] = await bothWays(rchStatus({ schema_version: "1.4.0", commands: windowed }), failing);
+  chk("the next run asks for a failed command count again",
+    isDeepStrictEqual(again.commands, wanted) && !again.collection_errors.join().includes("command counts"),
+    JSON.stringify([again.commands, again.collection_errors]));
+
+  // Everything above hands in the answers. This runs the script that a dev
+  // machine really gets, with a stand-in `rch` in its home folder.
+  const home = await mkdtemp(join(tmpdir(), "rch-snap-home-"));
+  const bin = join(home, ".local", "bin");
+  await mkdir(bin, { recursive: true });
+  const script = (body) => ({ text: `#!/bin/sh\n${body}\n`, mode: 0o755 });
+  for (const [name, { text, mode }] of [
+    ["timeout", script('shift; exec "$@"')],
+    ["rch", script(`case "$*" in
+"status --json") echo '${rchStatus({ schema_version: "1.4.0", commands: windowed }).text}' ;;
+"shim status --json") echo '${shimSection(0).text}' ;;
+esac`)],
+  ]) await writeFile(join(bin, name), text, { mode });
+  const realHome = process.env.HOME;
+  process.env.HOME = home;
+  const asked = await selfChecksFor("local", { cache: {} });
+  process.env.HOME = realHome;
+  chk("the script sent to a dev machine asks rch for the command counts",
+    isDeepStrictEqual(collect(asked).commands, wanted), JSON.stringify(asked.sections.n));
   chk(
     "the API path yields a reachable dispatcher with posture, workers, tags, metrics and self-checks",
     viaApi.reachable &&

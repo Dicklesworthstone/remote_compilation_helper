@@ -304,6 +304,7 @@ async fn observe(
                     speed_score,
                     declared_os: rch_common::declared_os(&config.tags),
                     project_lane,
+                    memory: None,
                     disk_budget: ctx
                         .worker_selector
                         .build_disk_budget_for_endpoint(request, &endpoint),

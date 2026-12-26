@@ -18,7 +18,7 @@
 
 import { encode as toonEncode } from "@toon-format/toon";
 import {
-  activeCounts, buildCompletionFields, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
+  activeCounts, buildCompletionFields, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, commandCoverage, commandShare, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
   growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
   orphanStatus, pressureReason, PROBLEM_KINDS, queueBlockers, recentWorkerBuilds, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
@@ -383,7 +383,9 @@ export function helpView() {
     schema: SCHEMA,
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
     build_history:
-      "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record, so offload_pct stays null without command identities.",
+      "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record.",
+    offload:
+      "offload_pct is the share of rch exec commands from the 24 hours before commands_as_of_ms that got their result from a worker: commands_answered / commands_owed, rounded down. Each command counts once, retries included. commands_ran_here fell back to the dev machine. Refused, failed and lost commands are owed too; cancelled ones, ones stopped while they waited, and running ones are not. Dev detail has every count in `commands`. offload_coverage says what is behind the number: rch_exec_commands = counted; some_dispatchers = not every dev machine reports, so the fleet has counts but no percentage; attempts_only or unavailable = no command counts (rch older than 2.1.51, or its status did not answer). Compiles that never reach rch exec, and commands that rch exec runs on the dev machine because of its configuration (for example force_local), are in none of these numbers, so commands_owed 0 does not mean that nothing was compiled: check hook, shim and local_now.",
     recent_builds:
       "In dev and worker detail, id is an exact decimal string scoped to the reporting dispatcher. cancellation.reason_code explains the daemon decision independently of exit. A forgotten record does not confirm the remote process stopped.",
     test_commands:
@@ -490,6 +492,7 @@ export function buildLlmView(snap, opts = {}) {
   const holds = holdsByWorker(snap.dispatchers);
   const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs, holds.get(w.id)) }));
   const retained = retainedCoverage(snap.dispatchers);
+  const commands = commandCoverage(snap.dispatchers);
   const devs = snap.dispatchers.map((d) => ({
     ...d,
     compiler_survey: compilerSurvey(d, now),
@@ -564,8 +567,14 @@ export function buildLlmView(snap, opts = {}) {
     history_dispatchers: retained.reporting,
     history_dispatchers_complete: retained.complete,
     basis: "retained_per_dispatcher",
-    offload_pct: null,
-    offload_coverage: retained.reporting ? "attempts_only" : "unavailable",
+    offload_pct: commands.pct,
+    offload_coverage: commands.complete ? "rch_exec_commands"
+      : commands.reporting ? "some_dispatchers"
+        : retained.reporting ? "attempts_only" : "unavailable",
+    commands_answered: commands.reporting ? commands.answered : null,
+    commands_owed: commands.reporting ? commands.owed : null,
+    commands_ran_here: commands.reporting ? commands.ran_here : null,
+    commands_dispatchers: commands.reporting,
     active_builds: t.active_builds ?? devs.reduce((n, d) => n + (d.active_builds ?? 0), 0),
     daemon_version: derived.fleet_version.version ?? "",
     version_skew: derived.fleet_version.off_version.length,
@@ -587,8 +596,14 @@ export function buildLlmView(snap, opts = {}) {
     pool_reason: d.readiness?.reason ?? null,
     pool_observed_ms: d.readiness?.observed_unix_ms ?? null,
     maintenance_generation: d.readiness?.maintenance_generation ?? null,
-    offload_pct: null,
-    offload_coverage: d.records.scope ? "attempts_only" : "unavailable",
+    offload_pct: commandShare(d.commands).pct,
+    offload_coverage: d.commands ? "rch_exec_commands"
+      : d.records.scope ? "attempts_only" : "unavailable",
+    commands_answered: d.commands?.answered ?? null,
+    commands_owed: d.commands ? commandShare(d.commands).owed : null,
+    commands_ran_here: d.commands?.ran_here ?? null,
+    commands_first_ms: d.commands?.first_started_unix_ms ?? null,
+    commands_as_of_ms: d.commands?.as_of_unix_ms ?? null,
     basis: d.records.scope ? `${d.records.scope}:${d.records.total}` : "",
     remote_builds: d.records.scope ? d.records.remote : null,
     local_builds: d.records.scope ? d.records.local : null,
@@ -768,6 +783,7 @@ export function buildLlmView(snap, opts = {}) {
         }
       : null,
     tests: d.tests ?? null,
+    commands: d.commands ?? null,
     // The browser drawer renders every build the collector sends; this view
     // is context-budgeted and shows only the newest 10. Note that `classifyDev`
     // above still counts ALL of them — the offload verdict must be measured

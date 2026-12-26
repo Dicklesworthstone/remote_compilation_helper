@@ -142,6 +142,15 @@ impl Default for PressureAssessment {
 }
 
 impl PressureAssessment {
+    /// Whether this critical pressure ends when the builds behind it do. A full
+    /// disk or `/tmp` stays full until somebody makes room.
+    pub(crate) fn passes_by_itself(&self) -> bool {
+        matches!(
+            self.reason_code.as_str(),
+            "memory_pressure_critical" | "io_stall_critical"
+        )
+    }
+
     /// For human diagnostics only. The protocol reason code remains stable.
     pub(crate) fn reason_with_mount(&self) -> std::borrow::Cow<'_, str> {
         match &self.pressure_mounts_v1.trigger {
@@ -274,6 +283,8 @@ pub struct DiskCapacityObservation {
     cargo_cache: Option<rch_common::types::BuildDiskReservation>,
     /// CPU slots from the same report, for every dispatcher's live builds.
     cpu: Option<rch_common::types::BuildCpuReservation>,
+    /// RAM from the same report, for the live builds whose need is known.
+    memory: Option<rch_common::types::BuildMemoryReservation>,
     /// Slots of this daemon's builds that ran there when the probe started.
     /// The report does not say whose builds it counts; the rest are others'.
     own_slots: u32,
@@ -334,6 +345,7 @@ impl DiskCapacityObservation {
             cpu: capabilities
                 .build_cpu_reservation_v1
                 .filter(|cpu| cpu.capacity_slots > 0),
+            memory: capabilities.build_memory_reservation_v1,
             own_slots: 0,
             pools_elsewhere: capabilities.build_overlay_pools_v1.clone(),
         })
@@ -383,6 +395,15 @@ impl DiskCapacityObservation {
             .reserved_slots
             .saturating_sub(self.own_slots.into());
         Some(u32::try_from(others).unwrap_or(u32::MAX))
+    }
+
+    /// The RAM that the worker's live builds leave, if its ledger would refuse
+    /// a build that needs `bytes` beside them (bd-4uo9p). This daemon's own
+    /// builds count too, so one that has just ended does until the next report.
+    pub(crate) fn ram_left_if_short(&self, worker_id: &str, bytes: u64) -> Option<u64> {
+        let ram = self.memory.filter(|_| self.is_current(worker_id))?;
+        let left = ram.capacity_bytes.saturating_sub(ram.reserved_bytes);
+        (ram.reserved_bytes > 0 && bytes > left).then_some(left)
     }
 
     /// This sample for a build that writes to `disk`. It stays whole if that is

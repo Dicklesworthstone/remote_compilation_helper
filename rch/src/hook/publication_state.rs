@@ -255,11 +255,9 @@ enum DecodeMode {
     Override,
 }
 
-fn decode(
-    mut value: Value,
-    ownership: Option<&recovery_owner::RecoveryOwnership>,
-    mode: DecodeMode,
-) -> anyhow::Result<RecoveryRecipe> {
+/// The recipe as it is stored, without the publication progress that a journal
+/// of its own records. Enough for a message, never for writing outputs.
+pub(super) fn decode_without_progress(mut value: Value) -> anyhow::Result<RecoveryRecipe> {
     if let Some(phases) = value.get_mut("phases").and_then(Value::as_array_mut) {
         for phase in phases {
             if phase
@@ -281,7 +279,15 @@ fn decode(
             }
         }
     }
-    let mut recipe: RecoveryRecipe = serde_json::from_value(value)?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn decode(
+    value: Value,
+    ownership: Option<&recovery_owner::RecoveryOwnership>,
+    mode: DecodeMode,
+) -> anyhow::Result<RecoveryRecipe> {
+    let mut recipe = decode_without_progress(value)?;
     let mut remaining = 16 * 1024 * 1024;
     if mode == DecodeMode::Inspect {
         anyhow::ensure!(

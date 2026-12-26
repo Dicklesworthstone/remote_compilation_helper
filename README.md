@@ -2601,6 +2601,7 @@ rch jobs pending                              # find wrappers still awaiting set
 rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
+rch jobs recover --without-outputs <wrapper-id> # end a finished job, copy nothing
 rch jobs forget <wrapper-id>                   # retire an eligible phantom build
 ```
 
@@ -2611,6 +2612,30 @@ recorded endpoint is unavailable, the job remains unresolved; another daemon's
 missing history cannot settle it. `rch jobs --json` exposes the address as
 `data.jobs[].lease.daemon_socket_path`. Each daemon's background recovery and history
 maintenance leave other daemons' leases alone.
+
+#### Ending a finished job without its outputs
+
+A job keeps its source folder on the worker until its outputs are back. If they
+cannot come back, for example because the disk here is too small for them, every
+later build that needs the folder is refused there. The refusal names the job
+that holds it, if that job was started from this machine.
+`rch jobs recover --without-outputs <wrapper-id>` ends the job without copying
+anything, and the folder is free for the next build.
+
+If the `--result-dest` directory itself is gone, use `--abandon-lost-results`
+instead (see above). It checks the loss and keeps staged evidence, while
+`--without-outputs` discards what was staged. When RCH cannot prove the loss, for
+example because the parent directory is gone too, `--without-outputs` still ends
+the job.
+
+It changes nothing while the command or its `rch` process still runs. Result
+directories declared with `--result-dir` stay protected: name each one with
+`--without-result-dir DIR` to give it up too. The job then ends with exit code
+102, because something did not come back. `--json` reports the command's own
+status as `command_exit_code`, next to `"outputs_given_up": true`. A later
+recovery, also the daemon's own, copies nothing either. If a build's outputs were
+delivered and only the copy for its caller's Cargo JSON failed, the job ends with
+the build's own status.
 
 #### Inspecting one job without waiting
 
@@ -3435,6 +3460,13 @@ remote_base = "/data/tmp/rch"
 # retrieval_staging_dir = "/mnt/controller-storage/rch-retrieval"
 # Free-space reserve in addition to the selected uncompressed outputs.
 # retrieval_min_free_bytes = 67108864
+# Folder for the source archive of an isolated build (`--clean-overlay`), which is as large as the
+# checked-out commit. Absolute; unset uses TMPDIR (after v2.1.52). Don't share it between machines
+# unless a file lock taken on one holds on the others: one could remove another's archive.
+# upload_staging_dir = "/mnt/controller-storage/rch-upload"
+# Free bytes this archive must leave there. If it does not fit, the build is refused with exit
+# code 103 and its command does not start (after v2.1.52).
+# upload_min_free_bytes = 10737418240
 # Optional per-attempt source-sync cap. When unset, the default is payload-aware:
 # 30 seconds plus four seconds per MiB, capped at one hour.
 # sync_timeout_ms = 120000
@@ -3998,7 +4030,7 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
 | Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE`; per call `rch exec --require-remote` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
 | Force remote (fail-open) | `RCH_FORCE_REMOTE` | Always attempt offload (bypass local-time/speedup gating) but still fail open to local. Distinct from `RCH_REQUIRE_REMOTE`. |
-| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. |
+| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. It also keeps its place while that worker is out of memory or its disk stalls, unless that has already lasted longer than ten minutes and longer than the build may wait. It does not wait like this for a worker without the free disk space it needs, and for a full `/tmp` only in the first ten minutes. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
@@ -4180,8 +4212,16 @@ than a busy one, even when both store the same number of builds.
 
 One command can leave a failed attempt on one worker and a successful
 retry on another. A refusal before execution can leave no completion at
-all. The agent API keeps `offload_pct` null for this history. A fallback
-warning alone cannot establish that the local command actually ran.
+all. So these records cannot say what share of your commands is offloaded. A
+machine can hold 100 remote records and no local one while a third of its
+commands got no result.
+
+For that share, read **Commands (24 h)** in the dispatcher's drawer or
+`offload_pct` in the agent API. Both come from the `Commands` line of
+`rch status`, which counts a command once, however many workers it tried. A
+compile that never reaches `rch exec`, for example without a hook, is not in it,
+and neither is a command that runs locally because of the configuration. A
+dispatcher with an `rch` older than 2.1.51 has no share.
 
 #### Reading fleet health across dispatchers
 
@@ -4475,6 +4515,9 @@ they are more than three days old. A sibling stays, at any age, while a source
 claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
+A marker that is part of the project counts too, so every sibling of that project
+stays for good. If neither the build nor the worker needs the marker, list
+`.sbh-protect` in the project's `.rchignore`; it is then no longer uploaded.
 
 The same pass saves space in the siblings that stay. In one that became final
 less than six hours ago, a file with the same path, content, mode and owner as in

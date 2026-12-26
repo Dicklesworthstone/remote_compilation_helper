@@ -436,10 +436,21 @@ fn early_input_and_replaced_path_refuse_before_admission() {
     early.send(b"unexpected-before-ready\n");
     early.finish(73);
     assert!(early.out.is_empty());
+    // A lock file that does not exist yet: once it is there, the holder has
+    // opened it. After a fixed wait a slow holder would open the replacement.
+    let prefix = owner.path().join("replaced.lock");
+    let plan = format!("x {}\nx {}\n", prefix.display(), dependency.display());
     let mut replaced = acquire(owner.path(), "replaced", plan.as_bytes(), "2");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !prefix.exists() {
+        assert!(Instant::now() < deadline, "holder did not open its lock");
+        thread::sleep(Duration::from_millis(5));
+    }
     replaced.assert_silent_for(Duration::from_millis(100));
-    std::fs::rename(&prefix, owner.path().join("retained-original.lock")).unwrap();
-    std::fs::write(&prefix, b"replacement").unwrap();
+    // In one step: a check in between would find no file, and say that instead.
+    let replacement = owner.path().join("replacement.lock");
+    std::fs::write(&replacement, b"replacement").unwrap();
+    std::fs::rename(&replacement, &prefix).unwrap();
     replaced.finish(73);
     assert!(replaced.out.is_empty());
     assert!(String::from_utf8_lossy(&replaced.err).contains("path changed"));

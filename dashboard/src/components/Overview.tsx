@@ -1,5 +1,5 @@
 import { fmtGiB } from "../derive";
-import { compilerTotals, diskUsagePct, historyDiskFree, retainedCoverage } from "../problems";
+import { commandCoverage, compilerTotals, diskUsagePct, historyDiskFree, retainedCoverage } from "../problems";
 import type { HealthLevel, Snapshot } from "../types";
 import { Sparkline } from "./Sparkline";
 
@@ -21,6 +21,7 @@ export function Overview({ snap, counts, hardProblems, now }: Props) {
   const survey = compilerTotals(snap.dispatchers, now);
   const attention = (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.offline ?? 0);
   const { reporting, complete, remote, local, unknown } = retainedCoverage(snap.dispatchers);
+  const commands = commandCoverage(snap.dispatchers);
   const diskUsedPct = diskUsagePct(t);
   const last = snap.history.length > 0 ? snap.history[snap.history.length - 1] : null;
   const times = snap.history.map((h) => h.t);
@@ -74,6 +75,16 @@ export function Overview({ snap, counts, hardProblems, now }: Props) {
                 · {t.dispatchers_hook_missing} hook missing
               </span>
             )}
+          </div>
+        </div>
+        <div className="kpi" style={{ ["--kpi-accent" as string]: "var(--accent)" }}>
+          <div className="kpi-label">Offloaded commands</div>
+          <div className="kpi-value">{commands.pct == null ? "—" : `${commands.pct}%`}</div>
+          <div className="kpi-sub">
+            {commands.reporting > 0 && (
+              <>{commands.answered} of {commands.owed} in 24 h · {commands.ran_here} ran locally · </>
+            )}
+            {commands.reporting}/{snap.dispatchers.length} dispatchers reporting
           </div>
         </div>
         <div

@@ -1133,6 +1133,8 @@ struct PartialCompilationConfig {
 struct PartialTransferConfig {
     retrieval_staging_dir: Option<PathBuf>,
     retrieval_min_free_bytes: Option<u64>,
+    upload_staging_dir: Option<PathBuf>,
+    upload_min_free_bytes: Option<u64>,
     compression_level: Option<u32>,
     exclude_patterns: Option<Vec<String>>,
     cargo_retrieval_exclude_dirs: Option<Vec<String>>,
@@ -1515,13 +1517,16 @@ pub fn validate_rch_config_file(path: &Path) -> FileValidation {
     if let Err(e) = validate_remote_base(&config.transfer.remote_base) {
         validation.error(format!("transfer.remote_base invalid: {}", e));
     }
-    if config
-        .transfer
-        .retrieval_staging_dir
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute())
-    {
-        validation.error("transfer.retrieval_staging_dir must be absolute".to_string());
+    for (name, dir) in [
+        (
+            "retrieval_staging_dir",
+            &config.transfer.retrieval_staging_dir,
+        ),
+        ("upload_staging_dir", &config.transfer.upload_staging_dir),
+    ] {
+        if dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+            validation.error(format!("transfer.{name} must be absolute"));
+        }
     }
     if let Some(sync_timeout_ms) = config.transfer.sync_timeout_ms
         && !TransferConfig::valid_sync_timeout_ms(sync_timeout_ms)
@@ -1913,6 +1918,8 @@ fn default_sources_map() -> ConfigSourceMap {
         "transfer.ssh_server_alive_interval_secs",
         "transfer.retrieval_staging_dir",
         "transfer.retrieval_min_free_bytes",
+        "transfer.upload_staging_dir",
+        "transfer.upload_min_free_bytes",
         "transfer.max_transfer_time_ms",
         VERIFY_ARTIFACTS_KEY,
         "transfer.verify_max_size_bytes",
@@ -2201,6 +2208,14 @@ fn apply_layer(
     if let Some(bytes) = layer.transfer.retrieval_min_free_bytes {
         config.transfer.retrieval_min_free_bytes = bytes;
         set_source(sources, "transfer.retrieval_min_free_bytes", source.clone());
+    }
+    if let Some(path) = &layer.transfer.upload_staging_dir {
+        config.transfer.upload_staging_dir = Some(path.clone());
+        set_source(sources, "transfer.upload_staging_dir", source.clone());
+    }
+    if let Some(bytes) = layer.transfer.upload_min_free_bytes {
+        config.transfer.upload_min_free_bytes = bytes;
+        set_source(sources, "transfer.upload_min_free_bytes", source.clone());
     }
     // Transfer optimization (bd-3hho)
     if let Some(max_mb) = layer.transfer.max_transfer_mb {
@@ -2662,6 +2677,13 @@ fn merge_transfer(
     }
     if overlay.retrieval_min_free_bytes != default.retrieval_min_free_bytes {
         base.retrieval_min_free_bytes = overlay.retrieval_min_free_bytes;
+    }
+    if overlay.upload_staging_dir != default.upload_staging_dir {
+        base.upload_staging_dir
+            .clone_from(&overlay.upload_staging_dir);
+    }
+    if overlay.upload_min_free_bytes != default.upload_min_free_bytes {
+        base.upload_min_free_bytes = overlay.upload_min_free_bytes;
     }
     if overlay.bwlimit_kbps != default.bwlimit_kbps {
         base.bwlimit_kbps = overlay.bwlimit_kbps;
@@ -5881,12 +5903,31 @@ max_concurrent_workers = 3
         let old: TransferConfig = toml::from_str("").unwrap();
         assert!(old.retrieval_staging_dir.is_none());
         assert_eq!(old.retrieval_min_free_bytes, 0);
+        assert!(old.upload_staging_dir.is_none());
+        assert_eq!(old.upload_min_free_bytes, 0);
+
+        // A project layer overrides one of the two upload settings.
+        let project = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             path.path(),
-            "[transfer]\nretrieval_staging_dir = 'relative'\n",
+            "[transfer]\nupload_staging_dir = '/mnt/upload'\nupload_min_free_bytes = 4096\n",
         )
         .unwrap();
-        assert!(!validate_rch_config_file(path.path()).errors.is_empty());
+        std::fs::write(project.path(), "[transfer]\nupload_min_free_bytes = 0\n").unwrap();
+        for (layer, reserve) in [(None, 4096), (Some(project.path()), 0)] {
+            let config = load_config_uncached_from_paths(Some(path.path()), layer).unwrap();
+            assert_eq!(
+                config.transfer.upload_staging_dir,
+                Some(PathBuf::from("/mnt/upload"))
+            );
+            assert_eq!(config.transfer.upload_min_free_bytes, reserve);
+        }
+
+        for key in ["retrieval_staging_dir", "upload_staging_dir"] {
+            std::fs::write(path.path(), format!("[transfer]\n{key} = 'relative'\n")).unwrap();
+            let errors = validate_rch_config_file(path.path()).errors;
+            assert_eq!(errors, [format!("transfer.{key} must be absolute")]);
+        }
     }
 
     #[test]

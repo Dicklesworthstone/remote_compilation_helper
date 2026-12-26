@@ -1869,6 +1869,7 @@ async fn probe_capabilities(
                 capabilities.separate_staging_disk_v1 = held.separate_staging;
                 capabilities.cargo_cache_disk_v1 = held.cargo_cache;
                 capabilities.build_cpu_reservation_v1 = held.cpu;
+                capabilities.build_memory_reservation_v1 = held.memory;
                 capabilities.build_overlay_pools_v1 = held.overlay_pools;
             }
             Err(error) => capabilities

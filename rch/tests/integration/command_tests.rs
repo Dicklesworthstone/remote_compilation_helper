@@ -133,6 +133,12 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         ("transfer.max_transfer_time_ms", "900000", "(none)"),
         ("transfer.ssh_control_persist_secs", "60", "(none)"),
         ("transfer.ssh_server_alive_interval_secs", "0", "(none)"),
+        (
+            "transfer.upload_staging_dir",
+            stage.to_str().unwrap(),
+            "(none)",
+        ),
+        ("transfer.upload_min_free_bytes", "4096", "0"),
     ];
     for (key, value, _) in settings {
         run(&["set", key, value], true);
@@ -144,6 +150,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
     assert_eq!(show["transfer"]["max_transfer_time_ms"], 900_000);
     assert_eq!(show["transfer"]["ssh_control_persist_secs"], 60);
     assert_eq!(show["transfer"]["ssh_server_alive_interval_secs"], 0);
+    assert_eq!(show["transfer"]["upload_staging_dir"], settings[0].1);
+    assert_eq!(show["transfer"]["upload_min_free_bytes"], 4096);
     assert_eq!(show["transfer"]["compression_level"], 7);
     for (key, value, default) in settings {
         let get = run(&["get", "--sources", key], true);
@@ -184,6 +192,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         (settings[2].0, "900s"),
         ("transfer.ssh_control_persist_secs", "forever"),
         ("transfer.ssh_server_alive_interval_secs", "1.5"),
+        ("transfer.upload_staging_dir", "relative"),
+        ("transfer.upload_min_free_bytes", "4 GB"),
     ] {
         run(&["set", key, invalid], false);
         assert_eq!(std::fs::read(&path).unwrap(), saved);
@@ -785,8 +795,11 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
         })),
     };
 
-    let cases: &[(&[&str], &str, Option<u32>)] = &[
-        (&["cargo", "+1.80.0", "check"], "1.80.0", None),
+    // The toolchain that every request names, or the word that all of them
+    // refuse without a request (bd-tmo7w).
+    type Expected = Result<&'static str, &'static str>;
+    let cases: &[(&[&str], Expected, Option<u32>)] = &[
+        (&["cargo", "+1.80.0", "check"], Ok("1.80.0"), None),
         (
             &[
                 "env",
@@ -795,7 +808,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 "+nightly-2026-08-25",
                 "clippy",
             ],
-            "nightly-2026-08-25",
+            Ok("nightly-2026-08-25"),
             None,
         ),
         (
@@ -806,16 +819,18 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 "cargo",
                 "check",
             ],
-            "1.81.0",
+            Ok("1.81.0"),
             None,
         ),
-        (&["cargo", "check"], "1.85.0", None),
-        (&["cargo", "check", "-j", "3"], "1.85.0", Some(3)),
+        (&["cargo", "check"], Ok("1.85.0"), None),
+        (&["cargo", "check", "-j", "3"], Ok("1.85.0"), Some(3)),
         (
             &["env", "CARGO_BUILD_JOBS=2", "cargo", "check"],
-            "1.85.0",
+            Ok("1.85.0"),
             Some(2),
         ),
+        (&["timeout", "300", "cargo", "check"], Ok("1.85.0"), None),
+        (&["sudo", "cargo", "check"], Err("sudo"), None),
     ];
     for (case, (arguments, expected, explicit_jobs)) in cases.iter().enumerate() {
         for (mode, subcommand) in [
@@ -868,12 +883,21 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 thread::sleep(Duration::from_millis(5));
             }
             let observed = requests.lock().unwrap();
-            assert!(
-                !observed.is_empty(),
-                "no admission request for {subcommand:?} {arguments:?}: stdout={} stderr={}",
-                std::fs::read_to_string(&stdout).unwrap(),
-                std::fs::read_to_string(&stderr).unwrap(),
-            );
+            let stdout = std::fs::read_to_string(&stdout).unwrap();
+            let stderr = std::fs::read_to_string(&stderr).unwrap();
+            let context = format!("{subcommand:?} {arguments:?}: stdout={stdout} stderr={stderr}");
+            assert_eq!(observed.is_empty(), expected.is_err(), "{context}");
+            if let Err(word) = expected {
+                let refusal = format!("because of `{word}`;");
+                assert!(
+                    stdout.contains(&refusal) || stderr.contains(&refusal),
+                    "{context}"
+                );
+                if subcommand[0] == "admit" {
+                    let answer: Value = serde_json::from_str(&stdout).unwrap();
+                    assert_eq!(answer["data"]["recommendation"], "defer", "{context}");
+                }
+            }
             for (route, request) in observed.iter() {
                 assert_eq!(
                     route,
@@ -886,9 +910,9 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                 let toolchain: rch_common::ToolchainInfo =
                     serde_json::from_value(request["toolchain"].clone()).unwrap();
                 assert_eq!(
-                    toolchain.rustup_toolchain(),
+                    Ok(toolchain.rustup_toolchain().as_str()),
                     *expected,
-                    "{subcommand:?} {arguments:?}",
+                    "{context}"
                 );
                 let job = subcommand.contains(&"--job");
                 assert_eq!(request["job_mode"].as_bool().unwrap_or(false), job);
@@ -2210,6 +2234,9 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     let managed = spawn_cargo(true);
     let unmanaged_pid = format!("pid={} ", unmanaged.0.id());
     let managed_pid = format!("pid={} ", managed.0.id());
+    // Under a worker's TMPDIR the path would be too long for any socket, and
+    // that is another error than a missing one.
+    let sockets = rch_common::testing::short_socket_dir();
     let cli = |machine: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
@@ -2219,7 +2246,7 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
             .env("XDG_CONFIG_HOME", temp.path().join("xdg-config"))
             .env("RCH_CONFIG_DIR", &config_dir)
             .env("RCH_STATE_HOME", &state_dir)
-            .env("RCH_SOCKET_PATH", temp.path().join("absent.sock"))
+            .env("RCH_SOCKET_PATH", sockets.path().join("absent.sock"))
             .env("RCH_LOG_LEVEL", "warn")
             .env_remove("RUST_LOG")
             .env_remove("RCH_LOG_FILE")
@@ -2282,7 +2309,6 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     }
     // A reachable service with a malformed response must preserve the same
     // warning. These sockets test protocol errors, not a healthy real daemon.
-    let sockets = rch_common::testing::short_socket_dir();
     for (index, body) in ["not-json", "{\"daemon\":"].into_iter().enumerate() {
         let socket = sockets.path().join(format!("invalid-{index}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -3630,26 +3656,43 @@ fn test_exec_refuses_non_compilation_local_fallback_when_remote_required() {
         "TEST START: test_exec_refuses_non_compilation_local_fallback_when_remote_required"
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rch"))
-        .env("RCH_REQUIRE_REMOTE", "1")
-        .args(["exec", "--", "echo", "should_not_run_locally"])
-        .output()
-        .expect("Failed to run rch exec non-compilation command");
+    for (command, reason) in [
+        (
+            &["echo", "should_not_run_locally"][..],
+            "no compilation keyword",
+        ),
+        (
+            &["cargo", "cargo", "test"][..],
+            r#"cargo subcommand "cargo" not interceptable"#,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .args(["exec", "--"])
+            .args(command)
+            .output()
+            .expect("Failed to run rch exec non-compilation command");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "RCH_REQUIRE_REMOTE=1 must fail closed for non-compilation exec commands"
-    );
-    assert!(
-        stdout.trim().is_empty(),
-        "non-compilation command must not execute locally; stdout={stdout:?}"
-    );
-    assert_contains(
-        &stderr,
-        "remote required; refusing local fallback [RCH-E301] (non-compilation command)",
-    );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "RCH_REQUIRE_REMOTE=1 must fail closed for non-compilation exec commands"
+        );
+        assert!(
+            stdout.trim().is_empty(),
+            "non-compilation command must not execute locally; stdout={stdout:?}"
+        );
+        assert_contains(
+            &stderr,
+            "remote required; refusing local fallback [RCH-E301] (non-compilation command)",
+        );
+        assert_contains(
+            &stderr,
+            &format!("[RCH] {reason}; the same command will be refused every time"),
+        );
+    }
 
     crate::test_log!(
         "TEST PASS: test_exec_refuses_non_compilation_local_fallback_when_remote_required"
@@ -4474,6 +4517,19 @@ fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
     let strict = "RCH_REQUIRE_REMOTE=1 cargo build | xargs rm";
     assert_eq!(hook(strict)["permissionDecision"], "deny");
     assert_eq!(data(&["admit", strict])["recommendation"], "defer");
+
+    // No worker gets a build whose toolchain exec can't tell. Without a worker
+    // it runs here, unless the caller forbids that (bd-tmo7w).
+    let opaque = ["--", "sudo", "cargo", "build"];
+    for (options, recommendation) in [
+        (&["admit"][..], "local"),
+        (&["admit", "--require-remote"], "defer"),
+    ] {
+        let answer = data(&[options, &opaque].concat());
+        assert_eq!(answer["recommendation"], recommendation, "{answer}");
+        assert_eq!(answer["observation"], "not_needed", "{answer}");
+        assert_contains(answer["detail"].as_str().unwrap(), "because of `sudo`;");
+    }
 }
 
 // =============================================================================
@@ -7325,6 +7381,68 @@ fn exec_marks_only_a_defaulted_job_estimate_as_fittable() {
     }
 }
 
+/// bd-tmo7w: `timeout 300 cargo test` was refused with advice about Rustup.
+#[cfg(unix)]
+#[test]
+fn a_launcher_before_cargo_is_read_or_named_in_the_refusal() {
+    init_test_logging();
+    for (command, reason) in [
+        // These get as far as the daemon, and there is none.
+        (&["timeout", "300", "cargo", "check"][..], None),
+        (&["nice", "cargo", "check"], None),
+        (&["time", "cargo", "check"], None),
+        (&["sudo", "cargo", "check"], Some("because of `sudo`;")),
+    ] {
+        let args = [&["--"], command].concat();
+        let run = run_isolated_exec("", false, true, false, &args);
+        let context = format!("{command:?}: stderr={}", run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{context}");
+        assert!(!run.local_cargo_ran, "cargo ran locally; {context}");
+        assert_contains(&run.stderr, reason.unwrap_or("daemon unavailable"));
+        assert!(!run.stderr.contains("rustup show"), "{context}");
+        assert_eq!(
+            run.stderr.contains("client_toolchain_unresolved"),
+            reason.is_some(),
+            "{context}"
+        );
+        assert_eq!(
+            run.envelope()["refusal"]["command_started"],
+            false,
+            "{context}"
+        );
+    }
+
+    // A command that no worker can ever take must not look like a busy pool: a
+    // script tried one 146 times. Asking for workers changes nothing about it.
+    // A toolchain that Rustup did not name may be there the next time.
+    for (command, resolved, disposition, code, retry) in [
+        (["sudo", "cargo", "check"], true, "permanent", 1, false),
+        (["nice", "cargo", "check"], false, "unknown", 103, true),
+    ] {
+        for pinned in [&[][..], &[("RCH_WORKER", "one,two")]] {
+            let run = run_isolated_exec_with_env(
+                "",
+                true,
+                resolved,
+                true,
+                &[&["--"], &command[..]].concat(),
+                FallbackDaemonFixture::Missing,
+                pinned,
+            );
+            let context = format!("{command:?} {pinned:?}: stderr={}", run.stderr);
+            assert_eq!(run.status.code(), Some(code), "{context}");
+            assert!(!run.local_cargo_ran, "cargo ran locally; {context}");
+            assert_contains(&run.stderr, "client_toolchain_unresolved");
+            assert_eq!(run.stderr.contains("retryable"), retry, "{context}");
+            assert!(!run.stderr.contains("requested worker set"), "{context}");
+            let refusal = &run.envelope()["refusal"];
+            assert_eq!(refusal["source"], "selection", "{context}");
+            assert_eq!(refusal["disposition"], disposition, "{context}");
+            assert_eq!(refusal["command_started"], false, "{context}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_allow_local_fallback_false_refuses_every_remote_failure_exit() {
@@ -9395,8 +9513,9 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
 
     use OutputContract::*;
     use serde_json::{Value, json};
-    let cli = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_rch"));
+    let cli_at = |program: &std::path::Path| {
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
@@ -9411,6 +9530,16 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             .current_dir(home);
         cmd
     };
+    let cli = || cli_at(built);
+    // `rch update --verify` checks the programs beside its own. In a build
+    // folder those can come from an earlier build of another version, so that
+    // command runs from a folder where it is alone.
+    let alone = home.join("alone");
+    std::fs::create_dir(&alone).unwrap();
+    let alone = alone.join(built.file_name().unwrap());
+    std::fs::hard_link(built, &alone)
+        .or_else(|_| std::fs::copy(built, &alone).map(drop))
+        .unwrap();
     let discovery = |args: &[&str]| -> Value {
         let out = cli().args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -9515,7 +9644,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         };
         for format in ["json", "toon"] {
             let start = std::time::Instant::now();
-            let mut cmd = cli();
+            let mut cmd = cli_at(if path == "update" { &alone } else { built });
             cmd.arg("--no-self-healing");
             if format == "json" {
                 cmd.arg("--json");

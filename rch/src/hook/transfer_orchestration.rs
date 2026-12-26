@@ -38,8 +38,9 @@ use super::daemon_ipc::urlencoding_encode;
 use super::dependency_closure::{
     SyncClosureMode, SyncClosurePlanEntry, SyncRootOutcome, build_native_sync_closure_plan,
     build_owned_sync_closure_layout, build_sync_closure_manifest, build_sync_closure_plan,
-    merge_sync_result, native_repository_source_root, verify_remote_dependency_manifests,
-    verify_selected_dependency_inputs, workspace_metadata_sync_patterns,
+    merge_sync_result, native_repository_source_root, place_closure_in_build_container,
+    verify_remote_dependency_manifests, verify_selected_dependency_inputs,
+    workspace_metadata_sync_patterns,
 };
 use super::formatting::{cache_hit, detect_target_label, emit_job_banner, render_compile_summary};
 use super::progress_reporting::{
@@ -411,6 +412,7 @@ struct DiskUsageCapture {
     output_complete: Option<bool>,
     conflict: bool,
     largest_process_bytes: Option<u64>,
+    build_memory_bytes: Option<u64>,
 }
 
 impl DiskUsageCapture {
@@ -445,9 +447,10 @@ impl DiskUsageCapture {
         self.exit_code = status;
         self.output_complete = output_complete;
         self.peak_output_bytes = Some(self.peak_output_bytes.unwrap_or(0).max(peak));
-        // Unlike the disk figures it says the same whatever became of the
-        // output, so neither a conflict nor a partial walk takes it away.
+        // Unlike the disk figures these say the same whatever became of the
+        // output, so neither a conflict nor a partial walk takes them away.
         self.largest_process_bytes = self.largest_process_bytes.max(usage.largest_process_bytes);
+        self.build_memory_bytes = self.build_memory_bytes.max(usage.build_memory_bytes);
         true
     }
 
@@ -560,11 +563,17 @@ fn verified_zero_outputs_after_cargo_receipt(
 /// A recovery request can interrupt collection, never execution. Keep the same
 /// session and authority guards outside this boundary across the one explicit
 /// retry, and wait for transport cancellation to reap its receiver first.
+///
+/// `pipeline` is the result of preparing the local stage. The command has ended
+/// by then, so a stage that cannot be prepared is one more failed collection.
+/// Any other error would call the completion unconfirmed and take the worker
+/// out of service for a problem of this machine.
 async fn retrieve_with_live_recovery<T>(
-    pipeline: &TransferPipeline,
+    pipeline: anyhow::Result<TransferPipeline>,
     lease: Option<&DurableLeaseWriter>,
     mut retrieve: impl AsyncFnMut(&TransferPipeline) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let pipeline = &pipeline?;
     // Retrieval futures are large; heap-pin them (bd-uz82c).
     let Some(lease) = lease else {
         return Box::pin(retrieve(pipeline)).await;
@@ -2225,37 +2234,12 @@ async fn execute_remote_compilation_inner(
             proof_build_id,
             &project_hash[..project_hash.len().min(16)]
         );
-        for entry in &mut sync_plan {
-            let relative = entry
-                .local_root
-                .strip_prefix(topology_policy.canonical_root())
-                .with_context(|| {
-                    format!(
-                        "source-content root {} is outside canonical topology {}",
-                        entry.local_root.display(),
-                        topology_policy.canonical_root().display()
-                    )
-                })?;
-            let relative = relative.to_str().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "source-content remote relative path is not UTF-8: {}",
-                    relative.display()
-                )
-            })?;
-            if relative.is_empty() || relative.chars().any(char::is_control) {
-                anyhow::bail!("source-content remote relative path is invalid");
-            }
-            entry.remote_root = format!("{proof_base}/{relative}");
-            entry.root_hash = blake3::hash(
-                format!(
-                    "rch.source_content_root_hash.v1\0{}\0{}\0{}",
-                    entry.root_hash, proof_build_id, relative
-                )
-                .as_bytes(),
-            )
-            .to_hex()
-            .to_string();
-        }
+        place_closure_in_build_container(
+            &mut sync_plan,
+            topology_policy,
+            &proof_base,
+            proof_build_id,
+        )?;
     }
     verify_coalesced_source_plan(&sync_plan, &coalesced_source_roots)?;
     if fresh_result_dirs {
@@ -2777,6 +2761,7 @@ async fn execute_remote_compilation_inner(
             .with_remote_cargo_target_dir_override(target)
             .with_disk_budget(execution_disk_budget)
             .with_cpu_slots(execution_cpu_slots)
+            .with_memory_need(worker.memory)
             .with_overlay_pool(overlay_pool.clone())
         });
     // Ownership repair changes source-tree metadata too. It must wait for the
@@ -3080,6 +3065,7 @@ async fn execute_remote_compilation_inner(
                 .with_cargo_profile_forwarding(forward_cargo_profile_settings)
                 .with_disk_budget(execution_disk_budget)
                 .with_cpu_slots(execution_cpu_slots)
+                .with_memory_need(worker.memory)
                 .with_room_hold(room_hold.as_ref().map(super::ssh::RoomHold::name))
                 .with_overlay_pool(overlay_pool.clone())
                 .with_test_thread_slots(worker.reserved_slots);
@@ -3731,6 +3717,7 @@ async fn execute_remote_compilation_inner(
             disk_raised_growth_bytes: None,
             disk_observation: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             cargo_stdout: None,
             source_sync: Some(report),
         });
@@ -5028,8 +5015,8 @@ async fn execute_remote_compilation_inner(
                 artifact_patterns = session.cargo_artifact_patterns("project")?;
             }
             let retrieval_pipeline = match recovery_session.as_mut() {
-                Some(session) => session.staging_pipeline("project", &pipeline)?,
-                None => pipeline.clone(),
+                Some(session) => session.staging_pipeline("project", &pipeline),
+                None => Ok(pipeline.clone()),
             };
             info!("Retrieving build artifacts...");
             reporter.verbose("[RCH] artifacts: retrieving...");
@@ -5047,7 +5034,7 @@ async fn execute_remote_compilation_inner(
             };
 
             let retrieval = retrieve_with_live_recovery(
-                &retrieval_pipeline,
+                retrieval_pipeline,
                 durable_lease,
                 async |retrieval_pipeline| {
                     if platform_preflight
@@ -5219,8 +5206,8 @@ async fn execute_remote_compilation_inner(
                 let target_pipeline =
                     bind_retrieval_source_authority(target_pipeline, source_identity)?;
                 let target_pipeline = match recovery_session.as_mut() {
-                    Some(session) => session.staging_pipeline("target", &target_pipeline)?,
-                    None => target_pipeline,
+                    Some(session) => session.staging_pipeline("target", &target_pipeline),
+                    None => Ok(target_pipeline),
                 };
 
                 let mut target_progress = if progress_enabled {
@@ -5234,7 +5221,7 @@ async fn execute_remote_compilation_inner(
                 };
 
                 let target_retrieval = retrieve_with_live_recovery(
-                    &target_pipeline,
+                    target_pipeline,
                     durable_lease,
                     async |target_pipeline| {
                         if platform_preflight
@@ -5373,11 +5360,11 @@ async fn execute_remote_compilation_inner(
                 .to_string();
             let phase_name = format!("result:{}", dir.display());
             let result_pipeline = match recovery_session.as_mut() {
-                Some(session) => session.staging_pipeline(&phase_name, &pipeline)?,
-                None => pipeline.clone(),
+                Some(session) => session.staging_pipeline(&phase_name, &pipeline),
+                None => Ok(pipeline.clone()),
             };
-            match retrieve_with_live_recovery(
-                &result_pipeline,
+            let retrieved = retrieve_with_live_recovery(
+                result_pipeline,
                 durable_lease,
                 async |result_pipeline| {
                     result_pipeline
@@ -5385,12 +5372,16 @@ async fn execute_remote_compilation_inner(
                         .await
                 },
             )
-            .await
-            {
+            .await;
+            let retrieved = match retrieved {
+                Ok(retrieved) => match recovery_session.as_mut() {
+                    Some(session) => session.publish(&phase_name).await.map(|()| retrieved),
+                    None => Ok(retrieved),
+                },
+                Err(error) => Err(error),
+            };
+            match retrieved {
                 Ok(retrieved) => {
-                    if let Some(session) = recovery_session.as_mut() {
-                        session.publish(&phase_name).await?;
-                    }
                     reporter.verbose(&format!(
                         "[RCH] result dir '{}': {} files, {} bytes",
                         dir.display(),
@@ -5408,12 +5399,12 @@ async fn execute_remote_compilation_inner(
                 }
                 Err(e) => {
                     warn!(
-                        "Declared result dir '{}' could not be retrieved from {}: {}",
+                        "Declared result dir '{}' could not be retrieved from {}: {:#}",
                         dir.display(),
                         worker_config.id,
                         e
                     );
-                    result_dir_failures.push(format!("{}: {}", dir.display(), e));
+                    result_dir_failures.push(format!("{}: {:#}", dir.display(), e));
                     exec_dir_stats.push(ExecResultDirStat {
                         path: dir.display().to_string(),
                         remote_source,
@@ -5690,11 +5681,13 @@ async fn execute_remote_compilation_inner(
     );
     if collection_error.is_some()
         && !retrieval_complete
-        && recovery_session.is_some()
+        && let Some(session) = recovery_session.as_ref()
         && let Some(wrapper) = local_wrapper_id
     {
         reporter.summary_critical(&format!(
-            "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command."
+            "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command. \
+             If nobody needs the outputs, `{}` ends it instead.",
+            session.without_outputs_command()
         ));
     }
     if let Some(session) = recovery_session.as_mut() {
@@ -5866,6 +5859,7 @@ async fn execute_remote_compilation_inner(
         disk_raised_growth_bytes: disk_usage.borrow().finished_growth(),
         disk_observation,
         largest_process_bytes: disk_usage.borrow().largest_process_bytes,
+        build_memory_bytes: disk_usage.borrow().build_memory_bytes,
         cargo_stdout,
         source_sync: None,
     })
@@ -6226,6 +6220,7 @@ mod tests {
             speed_score: 90.0,
             declared_os: Some("macos".into()),
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         }
     }
@@ -6642,29 +6637,33 @@ mod tests {
         assert_eq!(captured.finished_growth(), None);
     }
 
-    /// bd-4uo9p: what the largest process held does not depend on the output,
-    /// so nothing that spoils the disk figures may lose it.
+    /// bd-4uo9p: the memory that a build held does not depend on its output, so
+    /// nothing that spoils the disk figures may lose it.
     #[test]
-    fn the_memory_of_the_largest_process_outlasts_incomplete_disk_figures() {
+    fn the_memory_of_a_build_outlasts_incomplete_disk_figures() {
         use super::*;
 
         let (pipeline, mut usage) = disk_usage_capture_fixture();
         let mut captured = DiskUsageCapture::default();
         // An older worker does not report it.
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
-        assert_eq!(captured.largest_process_bytes, None);
+        let memory =
+            |seen: &DiskUsageCapture| (seen.largest_process_bytes, seen.build_memory_bytes);
+        assert_eq!(memory(&captured), (None, None));
 
         usage["largest_process_bytes"] = (24_u64 << 30).into();
+        usage["build_memory_bytes"] = (40_u64 << 30).into();
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
-        assert_eq!(captured.largest_process_bytes, Some(24 << 30));
+        assert_eq!(memory(&captured), (Some(24 << 30), Some(40 << 30)));
 
         usage["largest_process_bytes"] = (3_u64 << 30).into();
+        usage["build_memory_bytes"] = (4_u64 << 30).into();
         usage["output_complete"] = false.into();
         usage["incremental"] = serde_json::Value::Null;
         assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
         assert!(captured.conflict);
         assert_eq!(captured.finished_growth(), None);
-        assert_eq!(captured.largest_process_bytes, Some(24 << 30));
+        assert_eq!(memory(&captured), (Some(24 << 30), Some(40 << 30)));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use super::types::{
 
 const SUPPORTED_CONFIG_KEYS: &str = concat!(
     "timeouts.scale, transfer.verify_artifacts, ",
-    "transfer.retrieval_staging_dir, transfer.retrieval_min_free_bytes, transfer.max_transfer_time_ms, ",
+    "transfer.retrieval_staging_dir, transfer.retrieval_min_free_bytes, transfer.upload_staging_dir, transfer.upload_min_free_bytes, transfer.max_transfer_time_ms, ",
     "transfer.ssh_control_persist_secs, transfer.ssh_server_alive_interval_secs, ",
     "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.cargo_run_local, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
@@ -152,6 +152,8 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 ssh_server_alive_interval_secs: config.transfer.ssh_server_alive_interval_secs,
                 retrieval_staging_dir: config.transfer.retrieval_staging_dir.clone(),
                 retrieval_min_free_bytes: config.transfer.retrieval_min_free_bytes,
+                upload_staging_dir: config.transfer.upload_staging_dir.clone(),
+                upload_min_free_bytes: config.transfer.upload_min_free_bytes,
                 compression_level: config.transfer.compression_level,
                 exclude_patterns: config.transfer.exclude_patterns.clone(),
                 cargo_retrieval_exclude_dirs: config.transfer.cargo_retrieval_exclude_dirs.clone(),
@@ -484,7 +486,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
         )
     );
     for (key, mut value) in transfer_config_values(&config.transfer) {
-        if key == RETRIEVAL_STAGING_DIR && config.transfer.retrieval_staging_dir.is_some() {
+        if matches!(key, RETRIEVAL_STAGING_DIR | UPLOAD_STAGING_DIR) && value != "(none)" {
             value = format!("{value:?}");
         }
         println!(
@@ -893,15 +895,21 @@ pub fn config_get(key: &str, show_sources: bool, ctx: &OutputContext) -> Result<
 
 const RETRIEVAL_STAGING_DIR: &str = "transfer.retrieval_staging_dir";
 const RETRIEVAL_MIN_FREE_BYTES: &str = "transfer.retrieval_min_free_bytes";
+const UPLOAD_STAGING_DIR: &str = "transfer.upload_staging_dir";
+const UPLOAD_MIN_FREE_BYTES: &str = "transfer.upload_min_free_bytes";
 const MAX_TRANSFER_TIME_MS: &str = "transfer.max_transfer_time_ms";
 const SSH_CONTROL_PERSIST_SECS: &str = "transfer.ssh_control_persist_secs";
 const SSH_SERVER_ALIVE_INTERVAL_SECS: &str = "transfer.ssh_server_alive_interval_secs";
 
 // Keep get, show --sources and diff consistent. Unset and explicit zero
 // have different meanings for SSH reuse, keepalives and transfer estimates.
-fn transfer_config_values(transfer: &rch_common::TransferConfig) -> [(&'static str, String); 5] {
+fn transfer_config_values(transfer: &rch_common::TransferConfig) -> [(&'static str, String); 7] {
     let optional = |value: Option<u64>| {
         value.map_or_else(|| "(none)".to_string(), |number| number.to_string())
+    };
+    let folder = |dir: &Option<PathBuf>| {
+        dir.as_deref()
+            .map_or_else(|| "(none)".to_string(), |path| path.display().to_string())
     };
     [
         (
@@ -914,14 +922,16 @@ fn transfer_config_values(transfer: &rch_common::TransferConfig) -> [(&'static s
         ),
         (
             RETRIEVAL_STAGING_DIR,
-            transfer
-                .retrieval_staging_dir
-                .as_deref()
-                .map_or_else(|| "(none)".to_string(), |path| path.display().to_string()),
+            folder(&transfer.retrieval_staging_dir),
         ),
         (
             RETRIEVAL_MIN_FREE_BYTES,
             transfer.retrieval_min_free_bytes.to_string(),
+        ),
+        (UPLOAD_STAGING_DIR, folder(&transfer.upload_staging_dir)),
+        (
+            UPLOAD_MIN_FREE_BYTES,
+            transfer.upload_min_free_bytes.to_string(),
         ),
         (
             MAX_TRANSFER_TIME_MS,
@@ -1563,7 +1573,7 @@ fn edit_transfer_config(path: &Path, key: &str, value: Option<&str>) -> Result<(
         .context("expected a transfer setting")?;
     let replacement = match (key, value) {
         (_, None) => None,
-        (RETRIEVAL_STAGING_DIR, Some(dir)) => {
+        (RETRIEVAL_STAGING_DIR | UPLOAD_STAGING_DIR, Some(dir)) => {
             if !Path::new(dir).is_absolute() || dir.chars().any(char::is_control) {
                 return Err(ConfigError::InvalidValue {
                     field: key.to_string(),
@@ -1659,6 +1669,8 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
         key,
         RETRIEVAL_STAGING_DIR
             | RETRIEVAL_MIN_FREE_BYTES
+            | UPLOAD_STAGING_DIR
+            | UPLOAD_MIN_FREE_BYTES
             | MAX_TRANSFER_TIME_MS
             | SSH_CONTROL_PERSIST_SECS
             | SSH_SERVER_ALIVE_INTERVAL_SECS

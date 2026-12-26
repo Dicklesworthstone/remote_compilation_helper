@@ -84,7 +84,7 @@ function parseArgs(argv) {
     label: "rch fleet",
     maxParallel: DEFAULT_MAX_PARALLEL,
     // rchd tailnet API (bd-2f5ms): bearer token, and how long the ssh-only
-    // self-checks (doctor / shim / hook) may be reused between ticks.
+    // self-checks (doctor / shim / hook / command counts) may be reused between ticks.
     apiToken: null,
     selfcheckMaxAge: 900,
     selfcheckCache: ".selfcheck-cache.json",
@@ -140,7 +140,8 @@ function parseArgs(argv) {
           "  [--dispatchers a,b=100.x.y.z:9101,c]\n" +
           "                         dev machines. `name` = probe over ssh; `name=host:port` = ask\n" +
           "                         rchd's tailnet status API (config [api]) and ssh only for the\n" +
-          "                         doctor/shim/hook self-checks. Use `local` for this machine\n" +
+          "                         doctor/shim/hook self-checks and the command counts.\n" +
+          "                         Use `local` for this machine\n" +
           "  [--api-token T]        bearer token for the API (or RCH_DASH_API_TOKEN)\n" +
           "  [--selfcheck-max-age S] reuse ssh self-checks this old, in seconds (default 900)\n" +
           "  [--selfcheck-cache path] where they are kept (default .selfcheck-cache.json)\n" +
@@ -347,8 +348,16 @@ export function buildProbeScript(nonce = PROBE_NONCE, sections = PROBE_SECTIONS)
   ].join("\n");
 }
 
-/** The ssh-only self-checks: what rchd's API cannot answer about the dev machine itself. */
-const SELFCHECK_SECTIONS = PROBE_SECTIONS.filter((s) => ["d", "h", "k"].includes(s.key));
+/**
+ * The ssh-only self-checks: what rchd's API cannot answer about the dev machine
+ * itself. `n` is `rch status` again, for its `commands`: the client counts those
+ * and the daemon does not know them. A full ssh probe has them in `s`.
+ */
+const SELFCHECK_KEYS = ["d", "h", "k", "n"];
+const SELFCHECK_SECTIONS = [
+  ...PROBE_SECTIONS.filter((s) => SELFCHECK_KEYS.includes(s.key)),
+  { key: "n", cmd: rchProbeCommand("status", 70) },
+];
 const SELFCHECK_SCRIPT = buildProbeScript(PROBE_NONCE, SELFCHECK_SECTIONS);
 
 /**
@@ -496,7 +505,7 @@ function parseRchJson(subcommand, res) {
   if (parsed && typeof parsed === "object" && "data" in parsed) {
     return parsed.data == null
       ? { data: null, error: `${subcommand}: envelope carried no data` }
-      : { data: parsed.data, error: null };
+      : { data: parsed.data, error: null, timestamp: parsed.timestamp };
   }
   return { data: parsed ?? null, error: parsed == null ? `${subcommand}: empty payload` : null };
 }
@@ -620,6 +629,37 @@ function testCommandStats(raw) {
     if (codes) tests.worker_refusals_by_code = codes;
   }
   return tests;
+}
+
+// CommandCounts in rch/src/command_ledger.rs. Each `rch exec` command is in
+// exactly one of them, however many workers it tried.
+const commandOutcomes = [
+  "answered", "ran_here", "refused", "no_result", "client_lost", "left_waiting", "cancelled", "running",
+];
+
+/**
+ * What became of a dev machine's recent commands. Null when its `rch` does not
+ * say. Status schema 1.4 counts them and omits the object when none started in
+ * the window, so there its absence means zero.
+ */
+function commandCounts({ data, timestamp }) {
+  // The last time that a Date can hold. A later one throws in the browser.
+  const lastTime = 8.64e15;
+  const observed = {
+    as_of_unix_ms: validCount(timestamp) && timestamp * 1000 <= lastTime ? timestamp * 1000 : null,
+  };
+  const raw = data?.commands;
+  if (raw == null) {
+    const [major, minor] = String(data?.schema_version ?? "").split(".").map(Number);
+    if (!(major > 1 || (major === 1 && minor >= 4))) return null;
+    const none = Object.fromEntries(commandOutcomes.map((key) => [key, 0]));
+    return { window_hours: null, first_started_unix_ms: null, ...observed, ...none };
+  }
+  const { window_hours, first_started_unix_ms } = raw;
+  const counts = Object.fromEntries(commandOutcomes.map((key) => [key, raw[key]]));
+  if (![window_hours, first_started_unix_ms, ...Object.values(counts)].every(validCount) ||
+      first_started_unix_ms > lastTime) return null;
+  return { window_hours, first_started_unix_ms, ...observed, ...counts };
 }
 
 // A worker ID can point to a different endpoint after a reload. Only fall
@@ -1087,7 +1127,7 @@ export function sectionsFromApi(r, selfChecks) {
     });
   if (r.metrics?.ok) sections.set("m", { text: r.metrics.text, rc: 0 });
   else errors.m = why(r.metrics);
-  for (const key of ["d", "h", "k"]) {
+  for (const key of SELFCHECK_KEYS) {
     const sec = selfChecks?.sections?.[key];
     if (sec && typeof sec.text === "string") sections.set(key, { text: sec.text, rc: sec.rc ?? 0 });
   }
@@ -1097,6 +1137,15 @@ export function sectionsFromApi(r, selfChecks) {
 function parsedShim(section) {
   return section?.rc === 0 && typeof section.text === "string"
     ? parseRchJson("shim status", { stdout: section.text }).data : null;
+}
+
+/** The rest of `rch status` is tens of KB per machine that the API has already
+ * answered, so it stays out of the cache file. */
+function onlyCommands(section) {
+  const { data, timestamp } = parseRchJson("status", { stdout: section.text });
+  if (!data) return "";
+  const { schema_version, commands } = data;
+  return JSON.stringify({ success: true, timestamp, data: { schema_version, commands } });
 }
 
 function cachedSurvey(entry, shim = parsedShim(entry?.sections?.h)) {
@@ -1121,7 +1170,9 @@ export async function selfChecksFor(host, opts, refresh = async () => {
   const age = Date.now() - Date.parse(entry?.at);
   const shim = parsedShim(entry?.sections?.h);
   const prior = cachedSurvey(entry, shim);
-  if (shim && age >= 0 && age < maxAgeMs && entry.refresh !== "failed" &&
+  // An empty `n` is a `rch status` that failed: ask again instead of hiding the
+  // machine's commands until the entry expires.
+  if (shim && age >= 0 && age < maxAgeMs && entry.refresh !== "failed" && entry.sections.n?.text !== "" &&
       !["stale", "clock_skew", "scan_failed", "invalid_sample"].includes(prior.reason)) {
     return { ...entry, refresh: "cached" };
   }
@@ -1131,9 +1182,9 @@ export async function selfChecksFor(host, opts, refresh = async () => {
     refresh: parsedShim(split.get("h")) ? "fresh" : "failed",
     last_success: prior.last_success,
   };
-  for (const key of ["d", "h", "k"]) {
+  for (const key of SELFCHECK_KEYS) {
     const sec = split.get(key);
-    if (sec) fresh.sections[key] = { text: sec.text, rc: sec.rc };
+    if (sec) fresh.sections[key] = { text: key === "n" ? onlyCommands(sec) : sec.text, rc: sec.rc };
   }
   if (fresh.refresh === "fresh") cache[host] = fresh;
   else if (entry?.sections) cache[host] = { ...entry, refresh: "failed" };
@@ -1361,6 +1412,9 @@ export function dispatcherFromProbe(host, probe) {
   const doctorRes = parseRchJson("doctor", sectionResult(probe, "d"));
   const shimRes = parseRchJson("shim status", sectionResult(probe, "h"));
   const hookRes = parseRchJson("hook status", sectionResult(probe, "k"));
+  // Without `n` the counts are in `s`, whose error is listed already.
+  const commandsRes = probe.sections.has("n")
+    ? parseRchJson("command counts", sectionResult(probe, "n")) : { ...statusRes, error: null };
 
   const status = statusRes.data;
   const caps = capsRes.data;
@@ -1379,6 +1433,7 @@ export function dispatcherFromProbe(host, probe) {
     doctorRes.error,
     shimRes.error,
     hookRes.error,
+    commandsRes.error,
   ].filter(Boolean);
   const reachable = Boolean(status);
   // `workers list` failing silently blanks every tag and priority; say so
@@ -1764,6 +1819,7 @@ export function dispatcherFromProbe(host, probe) {
     shim,
     hook,
     tests: testCommandStats(full?.test_stats),
+    commands: commandCounts(commandsRes),
     workers,
   };
 }
@@ -2397,7 +2453,7 @@ async function main() {
   const targets = [...seenHosts.values()];
 
   // The self-check cache is a private sidecar keyed by dispatcher, outside
-  // public/. API probes cache doctor/shim/hook sections. Full SSH probes
+  // public/. API probes cache the SELFCHECK_KEYS sections. Full SSH probes
   // keep only the compiler count and timestamp.
   const opts = {
     apiToken: args.apiToken?.trim() || process.env.RCH_DASH_API_TOKEN?.trim() || null,

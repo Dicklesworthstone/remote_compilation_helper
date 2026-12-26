@@ -277,22 +277,28 @@ struct Fixture {
     root: PathBuf,
     base: PathBuf,
     tree: PathBuf,
+    /// Removes the folder. Kept on a worker, the markers in it would hold the
+    /// whole mirror for good (bd-q7vsu).
+    _guard: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new()
+        let guard = tempfile::Builder::new()
             .prefix("rch-native-staging-")
             .tempdir()
-            .unwrap()
-            .keep()
-            .canonicalize()
             .unwrap();
+        let root = guard.path().canonicalize().unwrap();
         let base = root.join("base with ' quotes");
         let tree = base.join("project/hash");
         fs::create_dir_all(&tree).unwrap();
         fs::write(tree.join("input"), b"retain unless fully authorized").unwrap();
-        Self { root, base, tree }
+        Self {
+            root,
+            base,
+            tree,
+            _guard: guard,
+        }
     }
 
     fn witness(&self) -> String {

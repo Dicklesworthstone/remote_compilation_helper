@@ -358,6 +358,28 @@ export interface CompilerSurvey {
   last_success: { count: number; observed_unix_ms: number } | null;
 }
 
+/**
+ * `data.commands` of `rch status --json`: what became of each `rch exec`
+ * command that started in the window. Every command is in exactly one count,
+ * however many workers it tried. A compile that never reached `rch exec`, or
+ * that `rch exec` ran here because of the configuration, is in none of them.
+ */
+export interface CommandCounts {
+  /** The window ends at `as_of_unix_ms`. Null when no command started in it. */
+  window_hours: number | null;
+  /** The first counted command. A machine that has just begun to count has a late one. */
+  first_started_unix_ms: number | null;
+  as_of_unix_ms: number | null;
+  answered: number;
+  ran_here: number;
+  refused: number;
+  no_result: number;
+  client_lost: number;
+  left_waiting: number;
+  cancelled: number;
+  running: number;
+}
+
 /** A dev machine — a box that RUNS rch and dispatches builds to the pool. */
 export interface Dispatcher {
   id: string;
@@ -380,7 +402,7 @@ export interface Dispatcher {
    * answer — then `collection_errors` says why). Absent on older snapshots.
    */
   transport?: "api" | "ssh";
-  /** When the ssh self-checks (doctor/shim/hook) behind an API-collected record were taken. */
+  /** When the ssh self-checks (doctor/shim/hook, `commands`) behind an API-collected record were taken. */
   selfchecks_at?: string | null;
   compiler_survey?: CompilerSurvey;
   readiness?: {
@@ -498,6 +520,8 @@ export interface Dispatcher {
       | { source: "recent_memory"; max_records: number }
       | { source: "unknown" };
   } | null;
+  /** What became of this machine's `rch exec` commands. Missing before 2.1.51. */
+  commands?: CommandCounts | null;
   /**
    * This machine's own derated slot reading for every worker in the fleet, as
    * ONE ROW of the (dispatcher x worker) matrix, aligned index-for-index to

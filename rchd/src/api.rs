@@ -7,6 +7,7 @@
 use crate::DaemonContext;
 use crate::alerts::AlertInfo;
 use crate::events::EventBus;
+use crate::headroom::MemoryOf;
 use crate::history::{
     ActiveBuildAdmission, BuildHistory, QueueSelectionContract, QueuedWaiterClaim,
 };
@@ -146,6 +147,9 @@ enum ApiRequest {
         /// How long the build had been waiting before this request; zero if
         /// the client does not say (`queue_waited_secs`, bd-qk7wt).
         queue_waited: Duration,
+        /// A retry that waits with its next request if this one finds the
+        /// worker busy (`asks_again=1`, bd-4uo9p).
+        asks_again: bool,
         /// A job's `cores` is only the client's configured default
         /// (`job_mode=1&cores_default=1`); see `fitted_default_job_cores`.
         default_job_cores: bool,
@@ -990,6 +994,7 @@ async fn handle_connection_with_metrics(
             dry_run,
             resume_queued,
             queue_waited,
+            asks_again,
             default_job_cores,
             convergence_scope,
             preview_excluded_workers,
@@ -1016,6 +1021,7 @@ async fn handle_connection_with_metrics(
                     QueueEntry {
                         resume: resume_queued,
                         waited: queue_waited,
+                        asks_again,
                     },
                     convergence_scope.as_ref(),
                 )
@@ -2146,6 +2152,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut disk_growth_stopped = None;
         let mut disk_observation = None;
         let mut largest_process_bytes = None;
+        let mut build_memory_bytes = None;
         let mut local_wrapper_id = None;
         let mut worker_fault = false;
         let mut worker_disk_full = false;
@@ -2231,16 +2238,13 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                         _ => return Err(anyhow!("Invalid disk growth stop flag")),
                     });
                 }
-                "largest_process_bytes" => {
-                    anyhow::ensure!(
-                        largest_process_bytes.is_none(),
-                        "Duplicate process memory measurement"
-                    );
-                    largest_process_bytes = Some(
-                        value
-                            .parse::<u64>()
-                            .context("Invalid process memory measurement")?,
-                    );
+                "largest_process_bytes" | "build_memory_bytes" => {
+                    let measured = match key {
+                        "largest_process_bytes" => &mut largest_process_bytes,
+                        _ => &mut build_memory_bytes,
+                    };
+                    anyhow::ensure!(measured.is_none(), "Duplicate memory measurement");
+                    *measured = Some(value.parse::<u64>().context("Invalid memory measurement")?);
                 }
                 "disk_observation" => {
                     anyhow::ensure!(disk_observation.is_none(), "Duplicate disk observation");
@@ -2313,6 +2317,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             disk_growth_stopped,
             disk_observation,
             largest_process_bytes,
+            build_memory_bytes,
             local_wrapper_id,
             timing: None,
             worker_fault,
@@ -2662,6 +2667,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut wait_timeout_value = None;
     let mut batch_wait = false;
     let mut queue_waited = Duration::ZERO;
+    let mut asks_again = false;
     let mut remote_only = false;
     let mut toolchain = None;
     let mut required_runtime = RequiredRuntime::default();
@@ -2762,6 +2768,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 let secs = value.parse::<u64>().unwrap_or(0);
                 queue_waited = Duration::from_secs(secs.min(JOB_QUEUE_WAIT_CEILING_SECS));
             }
+            "asks_again" => asks_again = value == "1",
             "remote_only" => {
                 remote_only = value == "1" || value.eq_ignore_ascii_case("true");
             }
@@ -2934,6 +2941,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         dry_run,
         resume_queued,
         queue_waited,
+        asks_again,
         // Only a job's estimate may be a default; a compilation keeps its
         // existing refusal on an undersized pin (rch#35).
         default_job_cores: cores_default && job_mode,
@@ -3522,6 +3530,7 @@ async fn handle_select_worker_dry_run_with_options(
                 speed_score,
                 declared_os: rch_common::declared_os(&config.tags),
                 project_lane: 0,
+                memory: None,
                 disk_budget: ctx
                     .worker_selector
                     .build_disk_budget_for_endpoint(request, &endpoint),
@@ -3788,6 +3797,7 @@ async fn handle_select_worker_request_inner(
     QueueEntry {
         resume: resume_queued,
         waited,
+        asks_again,
     }: QueueEntry,
     convergence_scope: Option<&SelectionConvergenceScope>,
     mut queue_obs: Option<&mut SelectionQueueObservation>,
@@ -3887,7 +3897,8 @@ async fn handle_select_worker_request_inner(
         ctx: &DaemonContext,
         request: &SelectionRequest,
         default_job_cores: bool,
-        patient: bool,
+        patience: Option<Duration>,
+        asks_again: bool,
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
         queue_candidates: &mut std::collections::HashSet<String>,
@@ -3947,11 +3958,13 @@ async fn handle_select_worker_request_inner(
                 let wait = waiter.and_then(|claim| ctx.history.queue_wait(claim));
                 let rules = crate::selection::WaitRules {
                     queued: waiter.is_some(),
-                    patient,
+                    patient: patience.is_some(),
+                    wait_limit: patience.unwrap_or_default(),
                     accepts_fewer_slots: wait.is_some_and(|(waited, _)| waited >= LONG_QUEUE_WAIT),
                     accepts_less_ram: wait.is_some_and(|(waited, limit)| {
                         waited >= LONG_RAM_WAIT.min(limit / 5 * 4)
                     }),
+                    asks_again,
                     held_for_others: steered_off_holds.clone(),
                     full_lanes: project_holds
                         .iter()
@@ -3959,6 +3972,7 @@ async fn handle_select_worker_request_inner(
                         .map(|(worker, _)| worker.clone())
                         .collect(),
                 };
+                let ram_counts = !rules.accepts_less_ram;
                 let (result, candidates) = ctx
                     .worker_selector
                     .select_with_queue_candidates_and_convergence(
@@ -3972,6 +3986,7 @@ async fn handle_select_worker_request_inner(
                 let selection_us =
                     u64::try_from(selection_start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 *queue_candidates = candidates;
+                let ram_must_suffice = ram_counts && !result.ram_is_taken;
                 let selection_reason = result.reason;
                 let mut selection_diagnostics = result.diagnostics;
 
@@ -4228,6 +4243,20 @@ async fn handle_select_worker_request_inner(
 
                     let slots_available = worker.available_slots().await;
                     let speed_score = worker.get_speed_score();
+                    // The worker reserves it. It must not refuse a build that is
+                    // here although its RAM is given away, for want of a better
+                    // worker or after a long wait (bd-4uo9p).
+                    let known = ctx.history.known_memory(
+                        MemoryOf::WholeBuild,
+                        &state.project_id,
+                        &state.command,
+                    );
+                    let memory = known.and_then(std::num::NonZeroU64::new).map(|bytes| {
+                        rch_common::types::BuildMemoryNeed {
+                            bytes,
+                            required: ram_must_suffice,
+                        }
+                    });
 
                     if request.command_priority != CommandPriority::Normal {
                         ctx.events.emit(
@@ -4255,6 +4284,7 @@ async fn handle_select_worker_request_inner(
                             speed_score,
                             declared_os,
                             project_lane: state.project_lane,
+                            memory,
                             disk_budget: if state.disk_headroom_gib != 0 {
                                 Some(rch_common::BuildDiskBudget {
                                     max_growth_bytes: u64::from(state.disk_headroom_gib)
@@ -4331,7 +4361,14 @@ async fn handle_select_worker_request_inner(
     // A build that could run locally does so instead of waiting for its own
     // project's builds or for a worker that went away. One with nowhere else
     // to go, or that asked for a long wait, waits for both.
-    let patient = wait_for_worker && (remote_only || matches!(wait, QueueWait::Batch { .. }));
+    //
+    // The wait is counted from the row's age. A build that a restart sent back
+    // still gets the full wait it asks for now, not only what was left of the
+    // earlier one.
+    let granted_secs = queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let effective_queue_timeout_secs = granted_secs.saturating_add(waited.as_secs());
+    let patience = (wait_for_worker && (remote_only || matches!(wait, QueueWait::Batch { .. })))
+        .then_some(Duration::from_secs(effective_queue_timeout_secs));
     let mut queue_candidates = std::collections::HashSet::new();
     let mut initial = if resumed.is_some() {
         SelectionResponse {
@@ -4345,7 +4382,9 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
-            patient,
+            patience,
+            // An impatient one waits as well, but only once it is queued.
+            patience.is_none() && (wait_for_worker || asks_again),
             local_wrapper_id.clone(),
             None,
             &mut queue_candidates,
@@ -4368,10 +4407,6 @@ async fn handle_select_worker_request_inner(
         .clone()
         .unwrap_or_else(|| "<unknown>".to_string());
 
-    // Counted from the row's age. A build that a restart sent back still gets
-    // the full wait it asks for now, not only what was left of the earlier one.
-    let granted_secs = queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
-    let effective_queue_timeout_secs = granted_secs.saturating_add(waited.as_secs());
     let selection_digest =
         queue_selection_digest_with_convergence(&request, wait, convergence_scope)?;
     recover_restart_admission(ctx).await;
@@ -4624,7 +4659,8 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
-            patient,
+            patience,
+            false,
             local_wrapper_id.clone(),
             Some(&waiter),
             &mut queue_candidates,
@@ -4705,31 +4741,30 @@ async fn handle_select_worker_request_inner(
                 }
                 queue_candidates.insert(id);
             }
-            match response.diagnostics.as_ref().and_then(|diagnostics| {
+            let hold = response.diagnostics.as_ref().and_then(|diagnostics| {
                 drainable_queue_hold(
                     diagnostics,
                     &queue_candidates,
                     &held_elsewhere,
                     current.as_deref(),
                 )
-            }) {
-                Some(worker_id) => {
-                    if ctx.history.claim_queue_hold(
-                        queued.id,
-                        queued.queued_at_mono,
-                        worker_id.clone(),
-                    ) {
-                        info!(
-                            queue_id = queued.id,
-                            project = %queued.project_id,
-                            worker = %worker_id,
-                            slots = queued.slots_needed,
-                            waited_secs = queued.queued_at_mono.elapsed().as_secs(),
-                            "Queue hold: draining worker resources for a starving build"
-                        );
-                    }
-                }
-                None => ctx.history.release_queue_hold(queued.id),
+            });
+            // Without a worker to hold, the present hold is not refreshed and
+            // soon ends. One bad reading must not end it: a younger build would
+            // take the room that the worker has made for this one.
+            if let Some(worker_id) = hold
+                && ctx
+                    .history
+                    .claim_queue_hold(queued.id, queued.queued_at_mono, worker_id.clone())
+            {
+                info!(
+                    queue_id = queued.id,
+                    project = %queued.project_id,
+                    worker = %worker_id,
+                    slots = queued.slots_needed,
+                    waited_secs = queued.queued_at_mono.elapsed().as_secs(),
+                    "Queue hold: draining worker resources for a starving build"
+                );
             }
         }
         // A lost reservation race carries no diagnostics; keep the round before.
@@ -4815,13 +4850,15 @@ struct QueueEntry {
     /// How long it had been waiting before this request (bd-qk7wt). Not part
     /// of the queue identity, which a daemon that ignored the key also stored.
     waited: Duration,
+    /// See [`crate::selection::WaitRules::asks_again`].
+    asks_again: bool,
 }
 
 impl From<bool> for QueueEntry {
     fn from(resume: bool) -> Self {
         Self {
             resume,
-            waited: Duration::ZERO,
+            ..Self::default()
         }
     }
 }
@@ -4849,7 +4886,8 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
 const LONG_QUEUE_WAIT: Duration = Duration::from_secs(120);
 
 /// How long a build waits at most for a worker with the RAM that one process
-/// of its command has needed before (bd-4uo9p). A build with less time to wait
+/// of its command has needed before, or for one where other builds have not
+/// reserved what all of them needed (bd-4uo9p). A build with less time to wait
 /// uses four fifths of it: a try on a smaller worker beats giving up.
 const LONG_RAM_WAIT: Duration = Duration::from_secs(30 * 60);
 
@@ -6824,11 +6862,13 @@ async fn handle_release_worker_from(
             return Ok(());
         };
         let remote_command_started = !prelaunch_refused && state.remote_command_started();
-        if let Some(bytes) = request
-            .largest_process_bytes
-            .filter(|_| remote_command_started)
-        {
-            ctx.history.learn_largest_process(&state, bytes);
+        for (of, measured) in [
+            (MemoryOf::LargestProcess, request.largest_process_bytes),
+            (MemoryOf::WholeBuild, request.build_memory_bytes),
+        ] {
+            if let Some(bytes) = measured.filter(|_| remote_command_started) {
+                ctx.history.learn_memory(&state, of, bytes);
+            }
         }
         let released_disk_budget = state.has_disk_budget_reservation();
         // What admission funded: the sampled free space, growth and floor.
@@ -8987,6 +9027,7 @@ async fn handle_self_test_load_canary(
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(request.submission_id.clone()),
             timing: None,
@@ -10252,6 +10293,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(owner.into()),
             worker_id: WorkerId::new("large"),
@@ -10369,6 +10411,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some("rchw-disk-owner".into()),
             worker_id: WorkerId::new("disk-worker"),
@@ -10519,14 +10562,14 @@ mod tests {
             .await
             .expect("the build keeps asking");
         };
-        let hold_becomes = async |held: bool| {
+        let holds_the_worker = async || {
             tokio::time::timeout(Duration::from_secs(5), async {
-                while ctx.history.queue_hold_of(queue_id).is_some() != held {
+                while ctx.history.queue_hold_of(queue_id).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("the build should hold the worker: {held}"));
+            .expect("the build should hold the worker");
         };
         // Each is a project of its own: two builds of one project would not
         // share the worker in any case.
@@ -10545,16 +10588,23 @@ mod tests {
 
         // The others leave enough. Now only this daemon's build is in the way.
         ledger_has(46).await;
-        hold_becomes(true).await;
+        holds_the_worker().await;
         let refused = start_younger("younger-2").await;
         assert!(refused.worker.is_none());
         assert_eq!(refused.reason, SelectionReason::AllWorkersBusy);
 
-        // They come back, and leave again.
+        // They come back. A bad reading does not end the hold at once, but it is
+        // not refreshed any more.
         ledger_has(47).await;
-        hold_becomes(false).await;
+        asks_three_times().await;
+        assert!(ctx.history.queue_hold_of(queue_id).is_some());
+        ctx.history.expire_queue_hold();
+        asks_three_times().await;
+        assert_eq!(ctx.history.queue_hold_of(queue_id), None);
+
+        // They leave again.
         ledger_has(46).await;
-        hold_becomes(true).await;
+        holds_the_worker().await;
         for index in 0..249 {
             let project = format!("other-{index}");
             let queued = (ctx.history).enqueue_build(project, "build".into(), 1, 4, None);
@@ -11764,7 +11814,7 @@ mod tests {
 
     /// bd-4uo9p: above all the build whose compiler was killed teaches it.
     #[tokio::test]
-    async fn a_build_teaches_how_much_memory_its_largest_process_needed() {
+    async fn a_build_teaches_how_much_memory_it_needed() {
         let _guard = test_guard!();
         let gib = rch_common::BuildDiskBudget::GIB;
         let pool = WorkerPool::new();
@@ -11775,21 +11825,28 @@ mod tests {
         for (outcome, bytes, known) in [
             // An older client reports nothing.
             ("exit_code=0", None, None),
-            ("exit_code=101", Some(24 * gib), Some(24.0)),
-            ("exit_code=0", Some(3 * gib), Some(24.0)),
-            ("exit_code=137", Some(31 * gib), Some(31.0)),
+            ("exit_code=101", Some((24, 40)), Some((24, 40))),
+            ("exit_code=0", Some((3, 5)), Some((24, 40))),
+            ("exit_code=137", Some((31, 35)), Some((31, 40))),
         ] {
             let release = match bytes {
-                Some(bytes) => format!("{outcome}&largest_process_bytes={bytes}"),
+                Some((largest, together)) => format!(
+                    "{outcome}&largest_process_bytes={}&build_memory_bytes={}",
+                    largest * gib,
+                    together * gib
+                ),
                 None => outcome.to_string(),
             };
             run_growth_test_build(&ctx, &request, &release).await;
-            let found = ctx.history.largest_process_gib("hungry", &command);
+            let found = |of| Some(ctx.history.known_memory(of, "hungry", &command)? / gib);
+            let found = found(MemoryOf::LargestProcess).zip(found(MemoryOf::WholeBuild));
             assert_eq!(found, known, "{release}");
         }
         for invalid in [
             "largest_process_bytes=1&largest_process_bytes=1",
             "largest_process_bytes=-1",
+            "build_memory_bytes=1&build_memory_bytes=1",
+            "build_memory_bytes=x",
         ] {
             let line = format!("POST /release-worker?worker=w&slots=1&{invalid}");
             assert!(parse_request(&line).is_err(), "{invalid}");
@@ -13630,11 +13687,19 @@ mod tests {
     }
 
     /// bd-bwbpl: a stall of a minute or two on the only worker refused builds
-    /// that had asked to wait, whether they were queued or just arriving.
+    /// that had asked to wait, whether they were queued or just arriving. A job
+    /// that may wait for an hour sits out as long a stall, and one that a
+    /// restart sent back also counts what it had waited before.
     #[tokio::test]
     async fn a_waiting_build_outlasts_recent_critical_pressure() {
-        for (pressure_secs, remote_only) in [(60, true), (60, false), (1_200, true)] {
-            let waits = remote_only && pressure_secs == 60;
+        for (pressure_secs, remote_only, wait_secs, waited_secs, waits) in [
+            (60, true, 30, 0, true),
+            (60, false, 30, 0, false),
+            (1_200, true, 30, 0, false),
+            (1_200, true, 3_600, 0, true),
+            (4_000, true, 3_600, 0, false),
+            (4_000, true, 3_600, 1_200, true),
+        ] {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("only", 4)).await;
             set_test_build_disk(&pool, "only", 100.0).await;
@@ -13653,6 +13718,7 @@ mod tests {
                 "project": "patient",
                 "estimated_cores": 2,
                 "preferred_workers": ["only"],
+                "job_mode": wait_secs > 300,
             }))
             .unwrap();
             let stall = async {
@@ -13676,10 +13742,13 @@ mod tests {
                 request,
                 false,
                 true,
-                Some(30),
+                Some(wait_secs),
                 remote_only,
                 None,
-                false,
+                QueueEntry {
+                    waited: Duration::from_secs(waited_secs),
+                    ..QueueEntry::default()
+                },
                 None,
             );
             let (response, ()) = tokio::join!(waiting, stall);
@@ -15568,10 +15637,9 @@ mod tests {
     async fn restart_lease_census_counts_large_mixed_directory_and_preserves_history() {
         const ENTRIES: usize = 65_546;
         const JOURNALS: usize = 27_529;
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        // Removed afterwards: kept, these files take 260 MiB on the worker
+        // after every run (bd-q7vsu).
+        let directory = tempfile::tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut history = make_test_lease(stale, std::process::id());
@@ -15748,7 +15816,11 @@ mod tests {
     #[tokio::test]
     async fn drain_polls_reuse_settled_history_and_still_track_live_leases() {
         const SETTLED: usize = 20_000;
-        let ctx = make_test_context(WorkerPool::new());
+        // Removed afterwards: kept, these files take 80 MiB on the worker
+        // after every run (bd-q7vsu).
+        let leases = tempfile::tempdir().unwrap();
+        let mut ctx = make_test_context(WorkerPool::new());
+        ctx.client_lease_dir = leases.path().to_owned();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut history = make_test_lease(stale, std::process::id());
@@ -17726,6 +17798,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 2,
@@ -18255,7 +18328,12 @@ mod tests {
     /// The next one waits for it, but not until its time is up.
     #[tokio::test]
     async fn a_build_waits_for_the_ram_it_needs_but_not_forever() {
-        for (hold_ends, expected) in [(true, "large"), (false, "small")] {
+        // One that could run locally instead waits just as well.
+        for (remote_only, hold_ends, expected) in [
+            (true, true, "large"),
+            (true, false, "small"),
+            (false, true, "large"),
+        ] {
             let pool = WorkerPool::new();
             for (id, total_gib) in [("small", 30.6), ("large", 58.9)] {
                 pool.add_worker(make_test_worker(id, 4)).await;
@@ -18276,8 +18354,10 @@ mod tests {
                 1,
                 BuildLocation::Remote,
             );
-            ctx.history
-                .learn_largest_process(&seen, 32 * rch_common::BuildDiskBudget::GIB);
+            for of in [MemoryOf::LargestProcess, MemoryOf::WholeBuild] {
+                ctx.history
+                    .learn_memory(&seen, of, 32 * rch_common::BuildDiskBudget::GIB);
+            }
             let (older, _claim) = ctx
                 .history
                 .enqueue_selection_build(
@@ -18310,8 +18390,8 @@ mod tests {
                 request,
                 false,
                 true,
-                Some(10),
-                true,
+                Some(20),
+                remote_only,
                 None,
                 false,
                 None,
@@ -18328,9 +18408,82 @@ mod tests {
             let (response, ()) = tokio::join!(waiting, hold);
             let selected = response.unwrap().worker.expect("a worker in the end");
             assert_eq!(selected.id.as_str(), expected);
+            // The worker must not refuse a build that has waited long enough.
+            assert_eq!(selected.memory.unwrap().required, hold_ends);
             if !hold_ends {
-                assert!(started.elapsed() >= Duration::from_secs(8));
+                assert!(started.elapsed() >= Duration::from_secs(16));
             }
+        }
+    }
+
+    /// bd-4uo9p: the worker reserves the RAM that the command is known to need,
+    /// and refuses the build only if the daemon has chosen it for that RAM.
+    #[tokio::test]
+    async fn the_answer_says_what_ram_the_worker_shall_reserve() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        for (case, known_gib, reserved_gib, required) in [
+            ("nothing known", 0, 0, None),
+            ("an idle worker", 20, 0, Some(true)),
+            ("exactly what is left", 20, 8, Some(true)),
+            ("no better worker", 20, 9, Some(false)),
+            ("more than it has, but alone", 45, 0, Some(true)),
+        ] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let report = |reserved_gib| rch_common::WorkerCapabilities {
+                build_disk_free_gb: Some(200.0),
+                build_disk_total_gb: Some(400.0),
+                build_memory_reservation_v1: Some(rch_common::types::BuildMemoryReservation {
+                    capacity_bytes: 28 * GIB,
+                    reserved_bytes: reserved_gib * GIB,
+                }),
+                ..Default::default()
+            };
+            worker.set_capabilities(report(reserved_gib)).await;
+            let ctx = make_test_context(pool);
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "heavy",
+                "command": "cargo build -p heavy",
+                "estimated_cores": 2,
+            }))
+            .unwrap();
+            let seen = BuildHistory::new(1).start_active_build(
+                request.project.clone(),
+                "elsewhere".into(),
+                request.command.clone().unwrap(),
+                1,
+                1,
+                BuildLocation::Remote,
+            );
+            ctx.history
+                .learn_memory(&seen, MemoryOf::WholeBuild, known_gib * GIB);
+            // A retry that waits afterwards does not have to take it yet.
+            if required == Some(false) {
+                let asked = "GET /select-worker?project=heavy&command=cargo%20build%20-p%20heavy\
+                             &cores=2&worker=only&asks_again=1\n";
+                let answer = send_socket_request(&ctx, asked).await;
+                assert_eq!(answer["reason"], "all_workers_busy", "{answer}");
+                assert!(answer["worker"].is_null(), "{answer}");
+            }
+            // Between the choice and the answer another dispatcher takes all the
+            // RAM. The worker has to refuse then, so the answer must not say
+            // that this was known and accepted.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let answer = handle_select_worker_with_wrapper(&ctx, request, false, None, None);
+            tokio::pin!(answer);
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(answer.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            worker.set_capabilities(report(28)).await;
+            drop(audit);
+            let response = answer.await.unwrap();
+            let need = response.worker.expect("the only worker").memory;
+            let expected = required.map(|required| (known_gib * GIB, required));
+            let need = need.map(|need| (need.bytes.get(), need.required));
+            assert_eq!(need, expected, "{case}");
         }
     }
 
@@ -23214,6 +23367,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some("disk-owner".into()),
             worker_id: WorkerId::new("worker1"),
@@ -23627,6 +23781,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             exit_code: None,
             duration_ms: None,
@@ -23808,6 +23963,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             exit_code: Some(0),
             duration_ms: None,
@@ -23899,6 +24055,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -23973,6 +24130,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             duration_ms: None,
             bytes_transferred: Some(1024),
@@ -24151,6 +24309,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 slots: 999,
                 build_id: Some(build_id),
@@ -24226,6 +24385,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             build_id: Some(build_id),
             exit_code: Some(0),
@@ -24272,6 +24432,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -24431,6 +24592,7 @@ mod tests {
                         disk_raised_growth_bytes: None,
                         disk_growth_stopped: None,
                         largest_process_bytes: None,
+                        build_memory_bytes: None,
                         disk_observation: None,
                         worker_id: WorkerId::new("worker1"),
                         slots: 4,
@@ -24481,6 +24643,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 build_id: Some(build_id),
                 exit_code: Some(1),
@@ -24535,6 +24698,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -24667,6 +24831,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -24761,6 +24926,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 duration_ms: Some(42_000),
                 bytes_transferred: None,
@@ -25587,6 +25753,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 slots: 4,
                 build_id: Some(build_id),
@@ -25705,8 +25872,8 @@ mod tests {
                 false,
                 Some(format!("rchw-{}", Uuid::new_v4())),
                 QueueEntry {
-                    resume: false,
                     waited: Duration::from_secs(waited_secs),
+                    ..QueueEntry::default()
                 },
                 None,
                 None,
@@ -27714,6 +27881,7 @@ mod tests {
             speed_score: 50.0,
             declared_os: Some("linux".to_string()),
             project_lane: 0,
+            memory: None,
             disk_budget: None,
         };
 
@@ -27994,6 +28162,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-normal".into()),
                 timing: None,
@@ -28059,6 +28228,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-e330".into()),
                 timing: None,
@@ -28171,6 +28341,7 @@ mod tests {
             disk_raised_growth_bytes: None,
             disk_growth_stopped: None,
             largest_process_bytes: None,
+            build_memory_bytes: None,
             disk_observation: None,
             local_wrapper_id: Some(wrapper.into()),
             timing: None,
@@ -28704,6 +28875,7 @@ mod tests {
                 disk_raised_growth_bytes: None,
                 disk_growth_stopped: None,
                 largest_process_bytes: None,
+                build_memory_bytes: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-bg".into()),
                 timing: None,

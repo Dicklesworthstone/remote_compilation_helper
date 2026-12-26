@@ -429,23 +429,6 @@ where
     }
 }
 
-/// The selection errors that this client produces itself, before it opens a
-/// socket. Compare the whole text: a daemon's answer never equals one of them.
-const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
-     resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
-     project pin (`rustup show`) before retrying; a worker default is not a substitute.";
-/// `rustup show` in the project can look healthy here, because it also reads a
-/// toolchain file that is not committed.
-const COMMIT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: the selected commit has no rust-toolchain file, and this \
-     host's Rustup named no toolchain for a clean checkout of it in time; no worker was \
-     requested. Commit a rust-toolchain.toml, set a Rustup default, or name the toolchain in \
-     the command (`cargo +<toolchain> ...`); a worker default is not a substitute.";
-
-/// Whether this client refused by itself, without asking a daemon.
-pub(super) fn is_client_toolchain_refusal(reason: &str) -> bool {
-    reason == CLIENT_TOOLCHAIN_UNRESOLVED || reason == COMMIT_TOOLCHAIN_UNRESOLVED
-}
-
 /// An optional field must not turn a failed client-side Rustup resolution into
 /// permission to use the worker's default compiler. Apply the same preflight to
 /// actual admission and dry-run diagnostics, before any socket or queue owner
@@ -453,24 +436,20 @@ pub(super) fn is_client_toolchain_refusal(reason: &str) -> bool {
 /// could spuriously trigger daemon restart. The caller's placement policy still
 /// decides whether a never-dispatched command may execute locally.
 fn unresolved_toolchain_refusal(
+    command: &str,
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     no_toolchain_file: bool,
 ) -> Option<SelectionResponse> {
-    if !required_runtime.needs_rust_toolchain() {
-        return None;
-    }
-    if toolchain.is_some_and(ToolchainInfo::is_valid_rustup_argument) {
-        return None;
-    }
-    let reason = if no_toolchain_file {
-        COMMIT_TOOLCHAIN_UNRESOLVED
-    } else {
-        CLIENT_TOOLCHAIN_UNRESOLVED
-    };
+    let reason = crate::toolchain::unresolved_toolchain_reason(
+        command,
+        toolchain,
+        required_runtime,
+        no_toolchain_file,
+    )?;
     Some(SelectionResponse {
         worker: None,
-        reason: SelectionReason::SelectionError(reason.to_owned()),
+        reason: SelectionReason::SelectionError(reason),
         build_id: None,
         diagnostics: None,
     })
@@ -551,6 +530,10 @@ pub(crate) struct WorkerWait {
     /// instead of behind everything that came later (bd-qk7wt, bd-4irrn). Older
     /// daemons ignore the key.
     pub(crate) waited: Duration,
+    /// It does not wait now, but asks again and waits if this worker is busy.
+    /// Then rchd may call one busy that only lacks the RAM (bd-4uo9p). Older
+    /// daemons ignore the key.
+    pub(crate) asks_again: bool,
 }
 
 impl From<bool> for WorkerWait {
@@ -559,6 +542,7 @@ impl From<bool> for WorkerWait {
             wait,
             remote_only: false,
             waited: Duration::ZERO,
+            asks_again: false,
         }
     }
 }
@@ -890,6 +874,7 @@ async fn query_daemon_with_mode_excluding(
         wait: wait_for_worker,
         remote_only,
         waited,
+        asks_again,
     }: WorkerWait,
     preferred_workers: &[WorkerId],
     job_mode: bool,
@@ -912,9 +897,12 @@ async fn query_daemon_with_mode_excluding(
     } else if isolated_source {
         anyhow::bail!("isolated source selection requires an explicit staging topology");
     }
-    if let Some(refusal) =
-        unresolved_toolchain_refusal(toolchain, required_runtime, source_mode.no_toolchain_file)
-    {
+    if let Some(refusal) = unresolved_toolchain_refusal(
+        command,
+        toolchain,
+        required_runtime,
+        source_mode.no_toolchain_file,
+    ) {
         return Ok(refusal);
     }
     // Mock support: RCH_MOCK_CIRCUIT_OPEN simulates all circuits open
@@ -1090,6 +1078,8 @@ async fn query_daemon_with_mode_excluding(
             if waited_secs > 0 {
                 query.push_str(&format!("&queue_waited_secs={waited_secs}"));
             }
+        } else if asks_again {
+            query.push_str("&asks_again=1");
         }
 
         // Bound writes independently from the longer, queue-aware response wait.
@@ -1285,6 +1275,8 @@ pub(crate) struct ReleaseFaults<'a> {
     /// The most memory that one process of the build held. The command needs at
     /// least that much, whatever became of this build.
     pub(crate) largest_process_bytes: Option<u64>,
+    /// The same for all its processes together.
+    pub(crate) build_memory_bytes: Option<u64>,
 }
 
 /// [`release_worker`] for a completed remote run, also telling the daemon
@@ -1383,6 +1375,9 @@ pub(crate) async fn release_worker_with_fault(
     }
     if let Some(bytes) = faults.largest_process_bytes {
         request.push_str(&format!("&largest_process_bytes={bytes}"));
+    }
+    if let Some(bytes) = faults.build_memory_bytes {
+        request.push_str(&format!("&build_memory_bytes={bytes}"));
     }
     if let Some(observation) = faults.disk_observation {
         anyhow::ensure!(
@@ -1947,8 +1942,9 @@ fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonRespo
 }
 
 /// How a build whose queue wait ran out keeps its place next time (bd-3v3k1).
-/// Only for a build that waited for the default time: a job waits for hours
-/// anyway, and a general response timeout would override the variable.
+/// A job waits for hours anyway, and a general response timeout would override
+/// the variable. A build that chose a wait learns that it was too short for
+/// this queue, unless it already waited as long as a job does.
 pub(super) fn longer_wait_advice_for(
     reason: &SelectionReason,
     job_mode: bool,
@@ -1957,15 +1953,22 @@ pub(super) fn longer_wait_advice_for(
 ) -> Option<&'static str> {
     let timed_out =
         matches!(reason, SelectionReason::SelectionError(tag) if tag == "queue_timeout");
-    let chosen = [global_override, wait_override]
-        .into_iter()
-        .flatten()
-        .any(|value| parse_timeout_secs(value).is_some());
-    (timed_out && !job_mode && !chosen).then_some(
-        "asking again starts at the back of the queue, but with \
-         RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600 a build keeps its place for an hour \
-         (allow the command that much time)",
-    )
+    if !timed_out || job_mode || global_override.and_then(parse_timeout_secs).is_some() {
+        return None;
+    }
+    match wait_override.and_then(parse_timeout_secs) {
+        None => Some(
+            "asking again starts at the back of the queue, but with \
+             RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600 a build keeps its place for an hour \
+             (allow the command that much time)",
+        ),
+        Some(secs) if secs < DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS => Some(
+            "the queue took longer than the wait you set, and asking again starts at its back; \
+             RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=21600 keeps the place for six hours, and \
+             with `rch exec --detach` the build waits on after this command has ended",
+        ),
+        Some(_) => None,
+    }
 }
 
 pub(super) fn longer_wait_advice(reason: &SelectionReason, job_mode: bool) -> Option<&'static str> {
@@ -2389,6 +2392,11 @@ mod bounded_ipc_tests {
 
     #[test]
     fn toolchain_preflight_is_cargo_specific_and_does_not_rewrite_an_identity() {
+        use crate::toolchain::{
+            CLIENT_TOOLCHAIN_UNRESOLVED, COMMIT_TOOLCHAIN_UNRESOLVED,
+            is_unresolved_toolchain_reason,
+        };
+
         for runtime in [
             RequiredRuntime::None,
             RequiredRuntime::Bun,
@@ -2396,17 +2404,45 @@ mod bounded_ipc_tests {
             RequiredRuntime::Nix,
             RequiredRuntime::Go,
         ] {
-            assert!(unresolved_toolchain_refusal(None, runtime, false).is_none());
+            assert!(unresolved_toolchain_refusal("cargo test", None, runtime, false).is_none());
         }
         for name in ["stable", "nightly-2026-08-31", "custom-with-checks"] {
             let info = ToolchainInfo::new(name, None, "diagnostic compiler version");
             for runtime in [RequiredRuntime::Rust, RequiredRuntime::Zig] {
-                assert!(unresolved_toolchain_refusal(Some(&info), runtime, false).is_none());
+                assert!(
+                    unresolved_toolchain_refusal("cargo test", Some(&info), runtime, false)
+                        .is_none()
+                );
             }
             assert_eq!(info.rustup_toolchain(), name);
         }
         let info = ToolchainInfo::new("nightly", Some("2026-08-31\n".into()), "");
-        assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust, false).is_some());
+        let refusal = |command, info, no_file| {
+            let answer =
+                unresolved_toolchain_refusal(command, info, RequiredRuntime::Rust, no_file);
+            let SelectionReason::SelectionError(reason) = answer.unwrap().reason else {
+                panic!("{command}: not a selection error");
+            };
+            assert!(is_unresolved_toolchain_reason(&reason), "{reason}");
+            reason
+        };
+        assert_eq!(
+            refusal("cargo test", Some(&info), false),
+            CLIENT_TOOLCHAIN_UNRESOLVED
+        );
+        assert_eq!(
+            refusal("timeout 300 cargo test", None, true),
+            COMMIT_TOOLCHAIN_UNRESOLVED
+        );
+        // Neither Rustup nor the commit can help a command that is not read.
+        for no_file in [false, true] {
+            let reason = refusal("sudo cargo test", None, no_file);
+            assert!(reason.contains("because of `sudo`;"), "{reason}");
+            assert!(!reason.contains("rustup show"), "{reason}");
+        }
+        assert!(!is_unresolved_toolchain_reason(
+            "client_toolchain_unresolved: by a daemon"
+        ));
     }
 
     #[tokio::test]
@@ -2837,6 +2873,7 @@ mod bounded_ipc_tests {
                     disk_growth_stopped: false,
                     disk_observation: None,
                     largest_process_bytes: worker_fault.then_some(8),
+                    build_memory_bytes: worker_fault.then_some(9),
                 },
             );
             let (result, request) = timeout(Duration::from_secs(2), async {
@@ -2864,7 +2901,7 @@ mod bounded_ipc_tests {
                 "{request}"
             );
             assert_eq!(
-                request.contains("&largest_process_bytes=8"),
+                request.contains("&largest_process_bytes=8&build_memory_bytes=9"),
                 worker_fault,
                 "{request}"
             );
