@@ -11,6 +11,16 @@ use serde_json::Value;
 impl RecoveryRecipe {
     pub(super) fn storage_value(&self) -> anyhow::Result<Value> {
         let mut value = serde_json::to_value(self)?;
+        // The 2.1.51 inspection reader checks the complete stored recipe.
+        // Its transfer settings predate the optional upload space reserve.
+        // Keep default jobs readable across a rolling upgrade without
+        // changing how ordinary config files express an explicit zero.
+        if self.transfer.upload_min_free_bytes == 0 {
+            value["transfer"]
+                .as_object_mut()
+                .context("recovery recipe has no transfer settings")?
+                .remove("upload_min_free_bytes");
+        }
         for phase in value["phases"]
             .as_array_mut()
             .context("recovery recipe has no phase array")?
@@ -29,6 +39,19 @@ impl RecoveryRecipe {
             }
         }
         Ok(value)
+    }
+
+    /// Some writers persisted the explicit zero. Match that spelling only
+    /// for read-only inspection. Custody release still requires the exact
+    /// representation produced by the live writer.
+    pub(super) fn matches_inspection_record(&self, stored: &Value) -> anyhow::Result<bool> {
+        let mut modeled = self.storage_value()?;
+        if self.transfer.upload_min_free_bytes == 0
+            && stored["transfer"]["upload_min_free_bytes"].as_u64() == Some(0)
+        {
+            modeled["transfer"]["upload_min_free_bytes"] = Value::from(0);
+        }
+        Ok(modeled == *stored)
     }
 
     fn publication_binding(&self, index: usize, include_patterns: bool) -> anyhow::Result<String> {
@@ -501,6 +524,22 @@ mod fresh_job_results_tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn result_inspection_preserves_both_upload_reserve_spellings() {
+        let mut recipe = legacy_recipe();
+        let mut stored = recipe.storage_value().unwrap();
+        assert!(stored["transfer"].get("upload_min_free_bytes").is_none());
+        assert!(recipe.matches_inspection_record(&stored).unwrap());
+        stored["transfer"]["upload_min_free_bytes"] = Value::from(0);
+        assert!(recipe.matches_inspection_record(&stored).unwrap());
+
+        recipe.transfer.upload_min_free_bytes = 4096;
+        assert!(!recipe.matches_inspection_record(&stored).unwrap());
+        let stored = recipe.storage_value().unwrap();
+        assert_eq!(stored["transfer"]["upload_min_free_bytes"], 4096);
+        assert!(recipe.matches_inspection_record(&stored).unwrap());
     }
 
     #[test]

@@ -681,7 +681,7 @@ fn lookup(
     // phases. No per-selector replay, file reads or content hashing.
     let recipe = publication_state::decode_for_inspection(value.clone(), owner)?;
     ensure!(
-        recipe.storage_value()? == *value,
+        recipe.matches_inspection_record(value)?,
         "uncommitted or unknown recovery evidence"
     );
     let payload = recipe.exit_code.context("missing payload status")?;

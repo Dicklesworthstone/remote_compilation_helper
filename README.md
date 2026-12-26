@@ -2769,6 +2769,18 @@ execution receipt. An `absent` file is a valid answer. Later local edits
 leave this answer unchanged. Use [`--verify-result`](#checking-a-single-delivered-job-result)
 separately to compare the file on disk.
 
+For a `collection_error`, check each directory separately. If the job
+delivered `reports/` but failed to deliver `coverage/`, the lookup can
+return `published` for `reports/test.json`, `absent` for another file in
+`reports/`, and `unavailable` with reason `delivery_failed` for a file in
+`coverage/`. The payload exit and the delivery error both remain on record.
+
+An execution receipt can say `unacknowledged` even when the daemon finishes
+recovery before your first lookup. Check `rch --json jobs show "$wrapper"`
+for `data.terminal_acknowledged` and compare `data.job_result.initial_delivery`
+with `data.job_result.delivery`. Use the original admission for the lookup
+after settlement.
+
 If the output pipe closed before you saved the receipt, use an independent
 record of that invocation's wrapper, build ID and worker. Supply the command
 fingerprint whenever you have it. Without the expected build ID and worker,

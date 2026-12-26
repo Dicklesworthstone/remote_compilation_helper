@@ -1539,6 +1539,68 @@ fn publish_report(fixture: &mut Fixture, build: u64, identity: &str) {
 }
 
 #[test]
+fn result_digest_lookup_reads_legacy_and_explicit_upload_reserves_only() {
+    let fixture = published_report_fixture();
+    let wrapper = &fixture.lease.identity.local_wrapper_id;
+    for (field, accepted) in [
+        (None, true),
+        (Some(("upload_min_free_bytes", json!(0))), true),
+        (Some(("upload_min_free_bytes", json!(4096))), true),
+        (Some(("upload_min_free_bytes", Value::Null)), false),
+        (Some(("upload_min_free_bytes", json!("0"))), false),
+        (Some(("unknown_upload_setting", json!(0))), false),
+    ] {
+        let mut lease = fixture.lease.clone();
+        let transfer = lease.recovery.as_mut().unwrap()["transfer"]
+            .as_object_mut()
+            .unwrap();
+        transfer.remove("upload_min_free_bytes");
+        if let Some((key, value)) = field {
+            transfer.insert(key.to_owned(), value);
+        }
+        write_lease(&fixture.lease_path, &lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        for digest in [false, true] {
+            let mut cmd = fixture.jobs_command_with_format("--json");
+            cmd.args(["show", wrapper]);
+            if digest {
+                cmd.args([
+                    "--result-digest=reports/test.json",
+                    "--expect-build-id=30154070756951249",
+                    "--expect-worker=worker-a",
+                ]);
+            } else {
+                cmd.arg("--verify-result=reports/test.json");
+            }
+            let output = cmd.output().unwrap();
+            let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(i32::from(!accepted)), "{doc}");
+            assert_eq!(doc["success"], accepted);
+            let data = &doc["data"];
+            if accepted {
+                let file = if digest {
+                    &data["result_digests"]["files"][0]
+                } else {
+                    data
+                };
+                assert_eq!(file["historical"], "published");
+                assert_eq!(
+                    file["blake3"],
+                    blake3::hash(b"private report contents")
+                        .to_hex()
+                        .to_string()
+                );
+            } else {
+                assert_eq!(data["reason"], "invalid_history", "{doc}");
+                assert!(data.get("result_digests").is_none());
+                assert!(data["blake3"].is_null());
+            }
+            assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes() {
     let fixture = published_report_fixture();
     let validator = jobs_validator(&fixture, Some("show"));
