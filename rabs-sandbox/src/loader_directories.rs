@@ -9,6 +9,7 @@
 //! publication and installation boundary. It is not a filesystem lock.
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Maximum distinct non-toolchain loader roots in one compiler environment.
@@ -88,6 +89,7 @@ fn normalized_absolute(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+#[cfg(target_os = "linux")]
 fn checkpoint(stopped: &impl Fn() -> bool) -> io::Result<()> {
     if stopped() {
         Err(io::Error::new(

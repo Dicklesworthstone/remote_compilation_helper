@@ -1771,15 +1771,13 @@ mod tests {
         assert!(open_staging_file(&held, "aliased-input").is_err());
     }
 
-    // rustix has no mkfifoat on Apple targets; the other FIFO tests are Linux-only too.
-    #[cfg(target_os = "linux")]
     #[test]
     fn staging_input_reopen_refuses_fifo_without_waiting_for_a_writer() {
         use rustix::fs::{Mode, OFlags};
         use std::time::Duration;
         let owner = private();
         let held = File::open(owner.path()).unwrap();
-        rustix::fs::mkfifoat(&held, "fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        crate::unix_fixtures::make_fifo(&owner.path().join("fifo"));
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             sender
@@ -2753,15 +2751,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_substituted_fifo_is_rejected_without_waiting_for_a_writer() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
         let owner = private();
         let (mut receiver, root) = completed_source(owner.path());
         let path = root.join("src/lib.rs");
         fs::rename(&path, owner.path().join("preserved")).unwrap();
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        crate::unix_fixtures::make_fifo(&path);
         assert_poisoned(&mut receiver);
     }
 

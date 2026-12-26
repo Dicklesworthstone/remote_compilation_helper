@@ -305,6 +305,20 @@ impl ToolchainFileCache {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    fn rename_incoming(&self, name: &str) -> io::Result<()> {
+        rustix::fs::renameat(&self.root.directory, INCOMING, &self.root.directory, name)?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn rename_incoming(&self, _name: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "toolchain file reuse requires Linux",
+        ))
+    }
+
     #[doc(hidden)]
     pub fn writer(&self, stopped: &impl Fn() -> bool) -> io::Result<Option<CacheWriter>> {
         checkpoint(stopped)?;
@@ -586,18 +600,7 @@ impl CacheWriter {
         // The owned writer excludes other cache writers. Replace the exact
         // inventoried generation in one rename, after all fallible copying and
         // verification, so a failed retry never unlinks its recovery prefix.
-        #[cfg(target_os = "linux")]
-        rustix::fs::renameat(
-            &self.cache.root.directory,
-            INCOMING,
-            &self.cache.root.directory,
-            name,
-        )?;
-        #[cfg(not(target_os = "linux"))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "toolchain file reuse requires Linux",
-        ));
+        self.cache.rename_incoming(name)?;
         let metadata = file.metadata()?;
         if !same_state(&metadata, &self.cache.open_child(name, false)?.metadata()?) {
             return Err(invalid("published toolchain cache replacement changed"));

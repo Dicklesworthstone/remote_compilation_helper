@@ -8,6 +8,7 @@
 //! Their empty or nonempty metadata never becomes a dependency witness.
 
 use super::{CanonicalPaths, ordinary_absolute};
+#[cfg(target_os = "linux")]
 use crate::coord::canonical_local::RestoredTargetProvenance;
 use crate::coord::live::CoordLive;
 use crate::coord::live_dependency::remote::{QualifiedImmutableDependencyLeaf, RemoteValidation};
@@ -36,6 +37,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(all(test, not(target_os = "linux")))]
+use tests::RestoredTargetProvenance;
 
 // Several profiles/directories can occur within an operation. Once published
 // output is installed, its completion standing cannot be silently lost at a
@@ -966,6 +969,7 @@ impl CanonicalPaths {
     /// Only a completely restored private target can re-establish installation
     /// witnesses. Historical rows never supply a file generation or authority:
     /// both are acquired now, before Cargo can use any restored output.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn rehydrate_committed_outputs(
         &self,
         coordinator: &Arc<CoordLive>,
@@ -1730,6 +1734,44 @@ mod tests {
             installed,
             None,
         )
+    }
+
+    // Outside Linux there is no target-state restorer. Keep the registry tests
+    // exercising both ownership checks against a real, held directory without
+    // supplying a production constructor on these hosts.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) struct RestoredTargetProvenance {
+        target: PathBuf,
+        directory: std::fs::File,
+        seeds: CommittedOutputSeeds,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl RestoredTargetProvenance {
+        fn for_test(target: &Path, seeds: CommittedOutputSeeds) -> io::Result<Self> {
+            seeds.validate().map_err(io::Error::other)?;
+            let owner = Self {
+                target: target.to_owned(),
+                directory: std::fs::File::open(target)?,
+                seeds,
+            };
+            owner.seeds_for(target)?;
+            Ok(owner)
+        }
+
+        pub(super) fn seeds_for(&self, target: &Path) -> io::Result<&CommittedOutputSeeds> {
+            let current = std::fs::symlink_metadata(target)?;
+            let held = self.directory.metadata()?;
+            if target != self.target
+                || !current.is_dir()
+                || current.mode() & 0o7777 != 0o700
+                || current.uid() != rustix::process::geteuid().as_raw()
+                || (current.dev(), current.ino()) != (held.dev(), held.ino())
+            {
+                return Err(io::Error::other("restored target fixture lost ownership"));
+            }
+            Ok(&self.seeds)
+        }
     }
 
     fn restored_owner(
@@ -2673,6 +2715,7 @@ mod tests {
             "changed-manifest",
             "cancelled",
             "foreign-owner",
+            "replaced-root",
         ] {
             let fixture = WorkspaceLineageFixture::new();
             let outputs = [
@@ -2717,6 +2760,19 @@ mod tests {
                     std::fs::rename(&metadata, metadata.with_extension("displaced")).unwrap();
                 }
                 "quarantined" => fixture.quarantine(&offer.manifest.action_key),
+                "replaced-root" => {
+                    // Same path, same files, different target directory. Only
+                    // the held root descriptor can distinguish these owners.
+                    let root = restored.physical(Path::new(TARGET_ROOT)).unwrap();
+                    let old = root.with_extension("before");
+                    std::fs::rename(&root, &old).unwrap();
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&root)
+                        .unwrap();
+                    std::fs::rename(old.join("debug"), root.join("debug")).unwrap();
+                    assert!(owner.seeds_for(&root).is_err());
+                }
                 "changed-manifest" | "cancelled" | "foreign-owner" => {}
                 _ => unreachable!(),
             }

@@ -11,6 +11,7 @@
 //! poisons the receiver; failed staging is retained for its owner to inspect.
 
 use crate::toolchain_dataset::{PreparedToolchain, ToolchainIdentity, ToolchainLimits};
+#[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
@@ -61,6 +62,7 @@ pub struct ToolchainFile {
     pub sha256: [u8; 32],
 }
 
+#[cfg(target_os = "linux")]
 impl ToolchainFile {
     pub(crate) fn metadata_bytes(&self) -> usize {
         160 + self.path.len()
@@ -95,6 +97,7 @@ pub enum ToolchainCheckpointError {
     Destination(io::Error),
 }
 
+#[cfg(target_os = "linux")]
 impl ToolchainEntry {
     pub(crate) fn metadata_bytes(&self) -> usize {
         // Charge fixed object/index overhead as well as all variable strings.
@@ -106,9 +109,11 @@ impl ToolchainEntry {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+#[cfg(target_os = "linux")]
 fn require(condition: bool, message: &str) -> io::Result<()> {
     if condition {
         Ok(())
@@ -117,6 +122,7 @@ fn require(condition: bool, message: &str) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) enum LinkNode<'a> {
     Directory,
     File,
@@ -125,6 +131,7 @@ pub(crate) enum LinkNode<'a> {
 
 /// Shared with local capture, so uploaded links have exactly the same bounded
 /// containment, existence and cycle semantics as a locally captured dataset.
+#[cfg(target_os = "linux")]
 pub(crate) fn validate_link<'a>(
     path: &str,
     target: &str,

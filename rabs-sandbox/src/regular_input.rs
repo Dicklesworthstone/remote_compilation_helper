@@ -34,14 +34,13 @@ pub fn open(path: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn regular_inputs_keep_their_bytes_and_raw_names() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory
             .path()
-            .join(std::ffi::OsString::from_vec(b"input-\xff".to_vec()));
+            .join(crate::unix_fixtures::non_ascii_name("input-", ""));
         for bytes in [b"".as_slice(), b"\0binary\xff".as_slice()] {
             std::fs::write(&path, bytes).unwrap();
             let mut held = open(&path).unwrap();
@@ -71,13 +70,12 @@ mod tests {
         assert_eq!(std::fs::read(input).unwrap(), b"unchanged");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn fifo_acquisition_does_not_wait_for_a_writer() {
         use std::time::Duration;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fifo");
-        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        crate::unix_fixtures::make_fifo(&path);
         let (sender, receiver) = std::sync::mpsc::channel();
         let input = path.clone();
         let thread = std::thread::spawn(move || sender.send(open(&input).is_err()).unwrap());

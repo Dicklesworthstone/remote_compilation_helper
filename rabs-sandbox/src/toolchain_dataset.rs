@@ -330,9 +330,11 @@ impl PreparedToolchain {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+#[cfg(target_os = "linux")]
 fn require(condition: bool, message: &str) -> io::Result<()> {
     if condition {
         Ok(())
@@ -340,6 +342,7 @@ fn require(condition: bool, message: &str) -> io::Result<()> {
         Err(invalid(message))
     }
 }
+#[cfg(target_os = "linux")]
 fn checkpoint(stopped: &impl Fn() -> bool) -> io::Result<()> {
     if stopped() {
         Err(io::Error::new(

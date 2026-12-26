@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -268,7 +267,7 @@ fn raw_names_sibling_churn_and_permanent_locks_do_not_invalidate_ownership() {
     let root = directory();
     let path = root
         .path()
-        .join(OsString::from_vec(b"edge-\xff.sock".to_vec()));
+        .join(crate::unix_fixtures::non_ascii_name("edge-", ".sock"));
     let mut lease = EndpointLease::acquire(&path).unwrap();
     let listener = UnixListener::bind(&path).unwrap();
     lease.claim_bound().unwrap();

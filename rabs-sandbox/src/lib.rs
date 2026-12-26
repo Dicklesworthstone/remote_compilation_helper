@@ -77,3 +77,43 @@ pub mod unit_convergence;
 #[cfg(feature = "experimental-unwired-models")]
 pub mod unit_mappings;
 pub mod upload_policy;
+
+#[cfg(all(test, unix))]
+mod unix_fixtures {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    use std::path::Path;
+
+    pub fn non_ascii_name(prefix: &str, suffix: &str) -> OsString {
+        let mut name = OsString::from(prefix);
+        // APFS requires valid UTF-8. Exercise opaque bytes where supported.
+        if cfg!(target_vendor = "apple") {
+            name.push("λ");
+        } else {
+            name.push(OsStr::from_bytes(b"\xff"));
+        }
+        name.push(suffix);
+        name
+    }
+
+    pub fn make_fifo(path: &Path) {
+        use std::fs;
+
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, Mode, mkfifoat};
+            mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_fifo());
+    }
+}

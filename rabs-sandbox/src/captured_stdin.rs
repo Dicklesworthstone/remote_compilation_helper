@@ -94,6 +94,7 @@ fn checkpoint(stopped: &impl Fn() -> bool) -> io::Result<()> {
 #[derive(Debug)]
 pub struct CapturedStdin {
     file: File,
+    #[cfg(target_os = "linux")]
     len: u64,
     handed_off: bool,
 }

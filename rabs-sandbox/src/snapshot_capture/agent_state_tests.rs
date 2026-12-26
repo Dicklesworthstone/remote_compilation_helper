@@ -164,15 +164,31 @@ fn source_changes_with_agent_names_still_exhaust_the_capture_budget() {
 #[cfg(unix)]
 #[test]
 fn excluded_directories_are_not_enumerated_even_with_opaque_or_unreadable_children() {
-    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
 
     let (_, roots) = fixture();
+    // APFS rejects opaque bytes. A literal backslash is representable there
+    // but equally invalid in a manifest. Check that the selected name would
+    // actually fail capture if the scanner descended into the directory.
+    let opaque = if cfg!(target_vendor = "apple") {
+        std::ffi::OsString::from("invalid-\\-name")
+    } else {
+        crate::unix_fixtures::non_ascii_name("invalid-", "-name")
+    };
+    let control = tempfile::tempdir().unwrap();
+    fs::write(control.path().join(&opaque), b"visible").unwrap();
+    let visible = [("control".to_owned(), control.path().to_owned())];
+    assert!(matches!(
+        capture_sealed_source(&visible, false, 1, 4096),
+        Err(CaptureError::Rejected {
+            reason: CaptureRejection::InvalidPath,
+            ..
+        })
+    ));
     for (_, root) in &roots {
         for directory in STATE_DIRS {
             let path = root.join(directory);
-            let opaque = std::ffi::OsString::from_vec(b"invalid-\xff-name".to_vec());
-            fs::write(path.join(opaque), b"private opaque filename").unwrap();
+            fs::write(path.join(&opaque), b"private opaque filename").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         }
     }

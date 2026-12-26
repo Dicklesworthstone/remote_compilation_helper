@@ -287,7 +287,6 @@ impl PreparedArtifacts {
     }
 
     /// The execution-owned output contract, including Cargo's dynamic mode.
-    #[cfg(target_os = "linux")]
     pub(crate) fn plan(&self) -> &ArtifactPlan {
         &self.plan
     }
