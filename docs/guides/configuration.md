@@ -714,7 +714,11 @@ Check ownership and active use with the worker's operator before retiring it.
 | Staged source trees, including `offroot/<hash>/<project>` | The separate `[cache_cleanup]` section of `daemon.toml` controls the staging sweep. |
 
 Adding `gc_extra_roots` expands the search for recognized runtime directories.
-It gives ordinary project folders no expiry. **Keep the staging root separate
+On Linux, cleanup leaves alone what another disk holds that is mounted inside a
+searched directory. `rch gc` and the log of the daemon's target sweep name that
+disk's mount point after `behind:`. If the disk is meant to be there, add the
+mount point too.
+The setting gives ordinary project folders no expiry. **Keep the staging root separate
 from your project root.** A worker's `remote_base` takes precedence over
 `cache_cleanup.remote_base` (default `/data/tmp/rch`). Keep the fallback
 aligned with `[transfer] remote_base`.
@@ -724,7 +728,8 @@ Normally a staged directory becomes a candidate after 72 hours
 (`max_cache_age_hours`). When disk space runs low, a scheduled sweep can
 consider younger directories, oldest first. The separate early pressure
 sweep keeps the source age limit.
-Activity, source claims and retention checks can keep a candidate in place.
+Activity, source claims, retention checks and anything mounted in it can keep a
+candidate in place.
 Windows workers support inventory only.
 
 For a read-only check, substitute the worker ID for `builder`.

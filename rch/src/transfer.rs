@@ -12231,6 +12231,58 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     }
 
     fn remote_tree_retirement_command(root: &str) -> String {
+        // `rm -rf` empties what a test left mounted in the job's folder, also
+        // the outside folder behind a bind mount, and then fails at the mount
+        // point, each time again (bd-lpmnt, bd-igg12). The tree belongs to this
+        // finished job alone, so its mounts go first, the newest one first.
+        // Never a lazy unmount: a busy one means that something still runs here.
+        //
+        // Below a shared mount the kernel repeats each unmount at every copy of
+        // that mount. systemd makes all of them shared, so after a test's
+        // `mount --rbind /dev` it would take the worker's own /dev/mqueue away.
+        // So the outermost mount in the tree stops sharing before one on it
+        // goes, together with all on it: a systemd host has two mounts at the
+        // path of binfmt_misc, and only the upper one can be named. Both
+        // commands act on what is on top at a path. So if another mount hides
+        // the one in question, nothing more is unmounted.
+        const UNMOUNT_TREE: &str = r#"rch_mount_path() {
+    # %b wants a 0 before the list's three digits.
+    printf '%b.' "$(printf '%s\n' "$1" | sed 's/\\/\\0/g')"
+}
+rch_unmount_tree() {
+    rch_rounds=0 rch_unshared=
+    while :; do
+        if rch_mounted_in "$1"; then :
+        elif [ "$?" -eq 1 ]; then
+            return 0
+        else
+            printf 'RCH_TREE_RETIREMENT_REFUSED: nothing deleted, the list of mounts cannot be read\n' >&2
+            return 1
+        fi
+        rch_rounds=$((rch_rounds + 1))
+        if [ -n "$rch_mount_around" ] && [ "$rch_mount_around" != "$rch_mount" ] &&
+            [ "$rch_mount_around" != "$rch_unshared" ]; then
+            rch_unshared=$rch_mount_around
+            rch_mount_around=$(rch_mount_path "$rch_mount_around")
+            mount --make-rprivate "${rch_mount_around%.}" >&2
+            continue
+        fi
+        rch_mount=$(rch_mount_path "$rch_mount"); rch_mount=${rch_mount%.}
+        if [ -n "$rch_mount_around" ]; then
+            rch_advice='An unmount could also take mounts of the worker away. Reboot the worker'
+        elif [ "$rch_rounds" -gt 1000 ] || ! umount "$rch_mount" >&2; then
+            rch_advice='End what still uses it'
+        else
+            continue
+        fi
+        # Any other login can unmount only its own FUSE mounts.
+        [ "$(id -u)" = 0 ] || rch_advice='RCH is not root there. End what still uses it, or let root unmount it as the README of RCH says'
+        printf 'RCH_TREE_RETIREMENT_REFUSED: nothing deleted, the job left %s mounted. %s, then recover the job\n' "$rch_mount" "$rch_advice" >&2
+        return 1
+    done
+}
+"#;
+        let mounted_in = rch_common::stale_target_reap::MOUNT_GUARD_SHELL;
         let root = escape(Cow::from(root));
         // Go leaves its module cache read-only (0555 directories), so a
         // non-root worker user cannot unlink inside it and `rm -rf` fails.
@@ -12242,35 +12294,15 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // retry. find enters a directory right after its tests, so one that
         // cannot be entered needs its chmod at once; a batch would run too
         // late. The thousands of a Go cache can be entered and share a chmod.
-        //
-        // A test can leave a filesystem mounted in the tree, such as a loop
-        // image under its TMPDIR. `rm -rf` would delete what that filesystem
-        // holds and then fail on the mount point anyway, so the tree is kept
-        // whole and the mounts are named instead (bd-lpmnt). Linux lists them
-        // in /proc/self/mountinfo, which escapes space, tab and backslash as
-        // octal; the root is escaped the same way before it is compared.
-        // Where that list cannot be read, removal goes ahead as before.
-        // `find -xdev` keeps the permission repair on the tree's filesystem.
-        let mounts = format!(
-            "[ ! -L {root} ] && [ -r /proc/self/mountinfo ] \
-             && __rch_real=$(cd -P -- {root} 2>/dev/null && pwd -P) \
-             && __rch_root=$(printf '%s\\n' \"$__rch_real\" \
-             | sed -e 's/\\\\/\\\\134/g' -e 's/ /\\\\040/g' -e 's/\t/\\\\011/g') \
-             && __RCH_ROOT=$__rch_root awk 'BEGIN {{ r = ENVIRON[\"__RCH_ROOT\"]; n = length(r) }} \
-             $5 == r || substr($5, 1, n + 1) == r \"/\" {{ printf \"%s%s\", s, $5; s = \", \" }}' \
-             /proc/self/mountinfo"
-        );
+        // `-xdev` keeps that out of another disk mounted here since the check.
         format!(
-            "if [ -e {root} ] || [ -L {root} ]; then \
-             if __rch_mounts=$({mounts}) && [ -n \"$__rch_mounts\" ]; then \
-             printf 'RCH_TREE_RETIREMENT_REFUSED: filesystems are mounted in %s: %s. \
-             Removing it would delete what they hold. Unmount them on this worker, \
-             then run rch jobs recover.\\n' {root} \"$__rch_mounts\" >&2; false; \
-             else rm -rf -- {root} 2>/dev/null || \
+            "{mounted_in}{UNMOUNT_TREE}\
+             if [ -e {root} ] || [ -L {root} ] || rch_mounted_in {root}; then rch_unmount_tree {root} && \
+             {{ rm -rf -- {root} 2>/dev/null || \
              {{ [ -L {root} ] || find {root} -xdev -type d \
              \\( ! -perm -u=rx -exec chmod u+rwx -- {{}} ';' \
              -o ! -perm -u=w -exec chmod u+w -- {{}} + \\); \
-             rm -rf -- {root}; }}; fi; fi"
+             rm -rf -- {root}; }}; }}; fi"
         )
     }
 
@@ -28365,6 +28397,268 @@ func main() {
     }
 
     #[cfg(target_os = "linux")]
+    fn retire_tree(root: &Path) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap()),
+            ])
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount(arguments: &[&str], paths: &[&Path]) {
+        let output = std::process::Command::new("mount")
+            .args(arguments)
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// What a job's test left mounted goes before the job's folder does, and
+    /// what lies behind it stays (bd-igg12).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_pair_retirement_unmounts_what_the_job_left_or_deletes_nothing() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::source_pair_retirement_unmounts_what_the_job_left_or_deletes_nothing"
+        )) {
+            return;
+        }
+        let evidence = tempfile::tempdir().unwrap();
+        let evidence = evidence.path().canonicalize().unwrap();
+        let outside = evidence.join("outside");
+        std::fs::create_dir_all(outside.join("inner")).unwrap();
+        std::fs::write(outside.join("keep"), "foreign").unwrap();
+        let root = evidence.join("source with ' quotes");
+        // The kernel writes the second one as `point\0401`.
+        let points =
+            ["mnt", "point 1", "dead", "image"].map(|name| root.join(".rch-tmp").join(name));
+        for point in &points {
+            std::fs::create_dir_all(point).unwrap();
+        }
+        std::fs::write(root.join("input"), "the job's").unwrap();
+        // It stands for a loop image of the job's own (bd-lpmnt).
+        let _image = TestMount::tmpfs(&points[3]);
+        std::fs::write(points[3].join("held"), "inside the mount").unwrap();
+        let _mounts = [
+            TestMount::dead_fuse(&points[2]),
+            TestMount::bind(&outside, &points[0]),
+            // One in the other, so the order counts.
+            TestMount::bind(&points[1], &points[0].join("inner")),
+            TestMount::bind(&outside, &points[1]),
+        ];
+
+        // Only the link goes, not what it leads to.
+        let link = evidence.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(retire_tree(&link).status.success());
+        assert!(!link.is_symlink() && points[0].join("keep").is_file());
+
+        // Something still runs in the last one.
+        let mut user = std::process::Command::new("sleep")
+            .arg("600")
+            .current_dir(&points[1])
+            .spawn()
+            .unwrap();
+        // Most workers have another login than root, which may unmount nothing.
+        let bin = evidence.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        rch_common::testing::write_program(&bin.join("id"), "#!/bin/sh\necho 1000\n", 0o700);
+        let refusals = [
+            ("End what still uses it, then", "true"),
+            ("RCH is not root there.", "PATH=\"$OTHER_ID:$PATH\""),
+        ]
+        .map(|(advice, setup)| {
+            let command = TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap());
+            let refused = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{setup}\n{command}")])
+                .env("OTHER_ID", &bin)
+                .output()
+                .unwrap();
+            (advice, refused)
+        });
+        let _ = user.kill();
+        let _ = user.wait();
+        for (advice, refused) in refusals {
+            assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+            let stderr = String::from_utf8(refused.stderr).unwrap();
+            let refusal = format!(
+                "RCH_TREE_RETIREMENT_REFUSED: nothing deleted, the job left {} mounted. {advice}",
+                points[1].display()
+            );
+            assert!(stderr.contains(&refusal), "{stderr}");
+        }
+        assert!(root.join("input").is_file() && outside.join("keep").is_file());
+        assert!(points[3].join("held").is_file());
+
+        // `rm` accepts a slash too many, so the search for mounts has to.
+        let retired = retire_tree(Path::new(&format!("{}//", root.display())));
+        assert!(
+            retired.status.success() && retired.stdout.is_empty() && retired.stderr.is_empty(),
+            "{retired:?}"
+        );
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep")).unwrap(),
+            "foreign"
+        );
+        assert!(outside.join("inner").is_dir());
+
+        // Nobody can look at this one, but it is there.
+        std::fs::create_dir(&root).unwrap();
+        let _dead = TestMount::dead_fuse(&root);
+        assert!(retire_tree(&root).status.success());
+        assert_eq!(
+            std::fs::symlink_metadata(&root).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    /// systemd makes every mount shared. An unmount in one copy of a shared
+    /// mount then happens in all of them, so a test's `mount --rbind /dev` must
+    /// not cost the worker its own /dev/mqueue (bd-igg12).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_pair_retirement_never_unmounts_anything_outside_the_tree() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::source_pair_retirement_never_unmounts_anything_outside_the_tree"
+        )) {
+            return;
+        }
+        let evidence = tempfile::tempdir().unwrap();
+        let evidence = evidence.path().canonicalize().unwrap();
+        // `host` is the worker's own mount with others in it, as /dev is. Two of
+        // them have the same path, as systemd's automount for binfmt_misc and
+        // what that mounts.
+        let [host, early, over, late] =
+            ["host", "early", "over", "late"].map(|name| evidence.join(name));
+        for folder in [
+            &host.join("early"),
+            &host.join("late"),
+            &early,
+            &over,
+            &late,
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for source in [&early, &over, &late] {
+            std::fs::write(source.join("keep"), source.to_str().unwrap()).unwrap();
+        }
+        let _host = TestMount::bind(&host, &host);
+        mount(&["--make-shared"], &[&host]);
+        let _early = TestMount::bind(&early, &host.join("early"));
+        let over_early = TestMount::bind(&over, &host.join("early"));
+        let on_top = |name: &str| std::fs::read_to_string(host.join(name).join("keep")).unwrap();
+        let still_there = || {
+            on_top("early") == over.to_str().unwrap() && on_top("late") == late.to_str().unwrap()
+        };
+
+        let root = evidence.join("source");
+        let point = root.join(".rch-tmp/dev");
+        std::fs::create_dir_all(&point).unwrap();
+        mount(&["--rbind"], &[&host, &point]);
+        // Another job's mount shows up in the tree as its newest one.
+        let _late = TestMount::bind(&late, &host.join("late"));
+        for name in ["early", "late"] {
+            assert!(point.join(name).join("keep").is_file(), "{name}");
+        }
+        let retired = retire_tree(&root);
+        assert!(
+            retired.status.success() && retired.stderr.is_empty(),
+            "{retired:?}"
+        );
+        assert!(still_there() && !root.exists());
+        drop(over_early);
+        assert_eq!(on_top("early"), early.to_str().unwrap());
+
+        // A second mount at the same point hides the shared one, and the kernel
+        // puts it on `host` as well. Unmounting it would reach `host` again.
+        std::fs::create_dir_all(&point).unwrap();
+        let _lower = TestMount::bind(&host, &point);
+        let _upper = TestMount::bind(&early, &point);
+        let in_both = || [&host, &point].map(|folder| folder.join("keep").is_file());
+        assert_eq!(in_both(), [true, true]);
+        let refused = retire_tree(&root);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "the job left {} mounted. An unmount could also take mounts of the worker away",
+                point.display()
+            )),
+            "{stderr}"
+        );
+        assert_eq!(in_both(), [true, true]);
+    }
+
+    /// The newest mount in the tree can lie hidden under an older one. Its path
+    /// then leads to something else, here to a mount which the worker shares.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_pair_retirement_refuses_when_the_newest_mount_is_hidden() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::source_pair_retirement_refuses_when_the_newest_mount_is_hidden"
+        )) {
+            return;
+        }
+        let evidence = tempfile::tempdir().unwrap();
+        let evidence = evidence.path().canonicalize().unwrap();
+        let [devices, disk, early, late] =
+            ["devices", "disk", "early", "late"].map(|name| evidence.join(name));
+        let root = disk.join("source");
+        let [point, view] = ["dev", "view"].map(|name| root.join(name));
+        for folder in [&devices.join("early"), &point.join("early"), &view, &late] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::create_dir(&early).unwrap();
+        std::fs::write(early.join("keep"), "the worker's").unwrap();
+        let _devices = TestMount::bind(&devices, &devices);
+        let _disk = TestMount::bind(&disk, &disk);
+        mount(&["--make-shared"], &[&devices]);
+        mount(&["--make-shared"], &[&disk]);
+        let _early = TestMount::bind(&early, &devices.join("early"));
+        // The job has the devices and its whole disk in its folder. What it
+        // mounts through its view of the disk is also on the disk itself, there
+        // below the devices.
+        mount(&["--rbind"], &[&devices, &point]);
+        mount(&["--bind"], &[&disk, &view]);
+        let hidden = TestMount::bind(&late, &view.join("source/dev/early"));
+
+        let still_there = || {
+            [&devices, &point]
+                .iter()
+                .all(|folder| folder.join("early/keep").is_file())
+        };
+        assert!(still_there());
+        let refused = retire_tree(&root);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("the job left {}/early mounted", point.display())),
+            "{stderr}"
+        );
+        assert!(still_there());
+
+        // Only the hidden one was in the way.
+        drop(hidden);
+        let retired = retire_tree(&root);
+        assert!(retired.status.success(), "{retired:?}");
+        assert!(!root.exists() && devices.join("early/keep").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn source_pair_retirement_accepts_an_already_retired_root() {
         let evidence = tempfile::tempdir().unwrap().keep();
@@ -28390,67 +28684,6 @@ func main() {
             std::fs::read_to_string(retained.join("fixture")).unwrap(),
             "retained source"
         );
-    }
-
-    /// A tmpfs mounted in the tree stands for a loop image a test left
-    /// mounted under its TMPDIR (bd-lpmnt). Retirement keeps all of it and
-    /// names the mount; once it is unmounted, the same command removes it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "needs root to mount a tmpfs"]
-    fn source_pair_retirement_keeps_a_tree_with_a_mounted_filesystem() {
-        struct Mounted(std::path::PathBuf);
-        impl Drop for Mounted {
-            fn drop(&mut self) {
-                let _ = std::process::Command::new("umount").arg(&self.0).status();
-            }
-        }
-        let retire = |root: &std::path::Path| {
-            std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    &TransferPipeline::remote_tree_retirement_command(root.to_str().unwrap()),
-                ])
-                .output()
-                .unwrap()
-        };
-        let evidence = tempfile::tempdir().unwrap().keep();
-        let root = evidence.join("source with ' quotes");
-        let point = root.join(".rch-tmp/.tmpA/mnt");
-        std::fs::create_dir_all(&point).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
-        let mounted = std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "-o", "size=1m", "rch-retirement-test"])
-            .arg(&point)
-            .status()
-            .unwrap();
-        assert!(mounted.success());
-        let guard = Mounted(point.clone());
-        std::fs::write(point.join("held"), "inside the mount").unwrap();
-
-        let refused = retire(&root);
-        assert!(!refused.status.success(), "{refused:?}");
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(
-            stderr.starts_with("RCH_TREE_RETIREMENT_REFUSED: filesystems are mounted in ")
-                && stderr.contains(r"source\040with\040'\040quotes/.rch-tmp/.tmpA/mnt")
-                && stderr.contains("Unmount them on this worker"),
-            "{stderr}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(point.join("held")).unwrap(),
-            "inside the mount"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
-            "[package]"
-        );
-
-        drop(guard);
-        assert!(!point.join("held").exists());
-        let retired = retire(&root);
-        assert!(retired.status.success(), "{retired:?}");
-        assert!(!root.exists());
     }
 
     #[cfg(target_os = "linux")]

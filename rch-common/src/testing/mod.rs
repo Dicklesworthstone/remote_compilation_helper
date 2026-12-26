@@ -190,6 +190,124 @@ pub fn write_program(path: &std::path::Path, body: impl AsRef<[u8]>, mode: u32) 
     assert!(status.success(), "write {}: {status}", path.display());
 }
 
+/// Run the calling test again in a mount namespace of its own, where it can use
+/// [`TestMount`]. Nobody else on the host sees what it mounts, and nothing stays
+/// mounted when it dies. `path` is `concat!(module_path!(), "::the_test")`.
+///
+/// True inside of it: go on with the test. False outside: the test has passed
+/// there, or this login may not mount anything and the test is skipped. RCH's
+/// `vmi` workers build as root and run it.
+#[cfg(target_os = "linux")]
+#[track_caller]
+#[must_use]
+pub fn in_private_mounts(path: &str) -> bool {
+    use std::io::Write;
+
+    const INSIDE: &str = "RCH_TEST_PRIVATE_MOUNTS";
+    if std::env::var_os(INSIDE).is_some() {
+        // The variable alone proves nothing, and a mount outside would stay.
+        let [own, host] = ["self", "1"].map(|process| {
+            std::fs::read_link(format!("/proc/{process}/ns/mnt")).expect("read a mount namespace")
+        });
+        assert_ne!(own, host, "{path} may not mount anything on the host");
+        return true;
+    }
+    // The test harness leaves out the name of the crate.
+    let (_, name) = path.split_once("::").expect("a crate and a test");
+    let unshare = || {
+        let mut command = std::process::Command::new("unshare");
+        command.args(["--mount", "--propagation", "private", "--"]);
+        command
+    };
+    let probe = unshare().arg("true").output();
+    if !probe.is_ok_and(|output| output.status.success()) {
+        // Not `eprintln!`: the harness hides that of a test that passes.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {name}: this login may not mount anything here"
+        );
+        return false;
+    }
+    let output = unshare()
+        .arg(std::env::current_exe().expect("locate current test executable"))
+        .args([name, "--exact", "--nocapture"])
+        .env(INSIDE, "1")
+        .output()
+        .expect("run the test in its own mount namespace");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{name} in its own mount namespace: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Something mounted at a path until this is dropped.
+///
+/// Create it after the `TempDir` around it, so that it goes first: removing the
+/// `TempDir` would empty what is mounted.
+#[cfg(target_os = "linux")]
+pub struct TestMount(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl TestMount {
+    /// `source` also shown at `target`, two folders or two files. On a systemd
+    /// host all mounts are shared. Here they are not, unless the test makes
+    /// `source` a shared mount before.
+    #[track_caller]
+    pub fn bind(source: &std::path::Path, target: &std::path::Path) -> Self {
+        let output = std::process::Command::new("mount")
+            .arg("--bind")
+            .args([source, target])
+            .output()
+            .expect("run mount");
+        assert!(output.status.success(), "{output:?}");
+        Self(target.to_path_buf())
+    }
+
+    /// A disk of its own at `target`, empty and with its own device number. A
+    /// loop image looks the same, but not every host can make one.
+    #[track_caller]
+    pub fn tmpfs(target: &std::path::Path) -> Self {
+        let output = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=1m", "rch-test"])
+            .arg(target)
+            .output()
+            .expect("run mount");
+        assert!(output.status.success(), "{output:?}");
+        Self(target.to_path_buf())
+    }
+
+    /// A FUSE mount whose process is gone, as a killed test leaves it. Until it
+    /// is unmounted, not even root can look at `target`.
+    #[track_caller]
+    pub fn dead_fuse(target: &std::path::Path) -> Self {
+        // Nobody answers on descriptor 5, and it closes when this shell ends.
+        const MOUNT: &str = "exec 5<>/dev/fuse && mount -i -t fuse \
+             -o fd=5,rootmode=40000,user_id=0,group_id=0 none \"$1\"";
+        let output = std::process::Command::new("sh")
+            .args(["-c", MOUNT, "sh"])
+            .arg(target)
+            .output()
+            .expect("run mount");
+        assert!(output.status.success(), "{output:?}");
+        let mount = Self(target.to_path_buf());
+        let error = std::fs::symlink_metadata(target).expect_err("a dead mount");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error}");
+        mount
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TestMount {
+    fn drop(&mut self) {
+        // A test may have unmounted it itself.
+        let _ = std::process::Command::new("umount").arg(&self.0).output();
+    }
+}
+
 /// Pin worker-side protocol tests to the explicitly selected or sibling build.
 ///
 /// Cargo places test executables under either `deps` or the per-unit

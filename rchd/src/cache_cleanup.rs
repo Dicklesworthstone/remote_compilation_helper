@@ -104,7 +104,8 @@ struct CleanupMetrics {
     low_disk_mode: bool,
     remove_errors: u64,
     /// Candidates kept because of a `.rch-retention-v1` or `.sbh-protect`
-    /// marker, or because a build's source claim names them. They never age out.
+    /// marker, because something is mounted in them, or because a build's
+    /// source claim names them. They never age out.
     held_dirs: u64,
 }
 
@@ -216,7 +217,7 @@ rch_cleanup_source_candidate_begin() {
         fi
         if [ "$rch_source_admission_status" -eq 3 ]; then
             rch_cleanup_held=1
-            printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\n' "$1" >&2
+            printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s marker=%s\n' "$1" "$rch_retained_marker" >&2
             return 1
         fi
         # Removed by someone else while this sweep waited for the registry lock.
@@ -243,7 +244,7 @@ rch_cleanup_source_candidate_begin() {
     if ! rch_cleanup_source_candidate_end "$1"; then return 3; fi
     if [ "$rch_retention_status" -eq 0 ]; then
         rch_cleanup_held=1
-        printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\n' "$1" >&2
+        printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s marker=%s\n' "$1" "$rch_retained_marker" >&2
         return 1
     fi
     return 2
@@ -571,6 +572,9 @@ fn audit_admission_pass(
             }),
             "worker {worker} returned an incomplete admission pressure report"
         );
+    } else {
+        // The pass does not start when a mount left it without candidates.
+        crate::stale_target_reap::log_left_out(worker, &result.stdout);
     }
     Ok(())
 }
@@ -618,7 +622,7 @@ fn settle_cleanup(
             info!("Cache cleanup completed on worker {worker_id} in {duration:?} ({summary})");
             if let Some(hold) = first_hold(&result.stderr) {
                 info!(
-                    "Cache cleanup on worker {worker_id} kept {} cache(s) with a keep marker or a build's claim; first: {hold}",
+                    "Cache cleanup on worker {worker_id} kept {} cache(s) with a keep marker, a build's claim or a mount; first: {hold}",
                     metrics.as_ref().map_or(0, |m| m.held_dirs),
                 );
             }
@@ -2157,7 +2161,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
 "#,
         );
         assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_CLEANUP_RETENTION_HOLD"));
+        assert_late_marker_is_named(&output, &directory);
         assert!(!directory.join("claims/released").exists());
         assert!(
             std::fs::symlink_metadata(
@@ -2167,6 +2171,43 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .file_type()
             .is_symlink()
         );
+    }
+
+    /// The sweep reports a marker that it did not see on its first look.
+    #[cfg(target_os = "linux")]
+    fn assert_late_marker_is_named(output: &std::process::Output, directory: &std::path::Path) {
+        let candidate = directory.join("parent with ' quote/candidate");
+        let line = format!(
+            "RCH_CLEANUP_RETENTION_HOLD {}\n",
+            hold_line(&candidate, ".rch-retention-v1")
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+    }
+
+    /// A marker can appear when the sweep has just claimed the folder. Then the
+    /// sweep gives its claim back and names the marker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_source_transaction_returns_its_claim_when_a_marker_follows_it() {
+        let _guard = test_guard!();
+        let (output, directory, _fixture) = source_transaction_fixture(
+            r#"
+rch_gc_reserve_claim() {
+    [ "$1" = bind ] || return 0;
+    ln -s 'retention-metadata-not-a-path' "$candidate/.rch-retention-v1";
+};
+if rch_cleanup_source_candidate_begin "$candidate"; then exit 10; else [ "$?" -eq 1 ]; fi;
+[ "$rch_cleanup_held" -eq 1 ];
+[ -z "$__gc_reservation" ];
+set -- "$__gc_source_registry"/released/fc-*.claim;
+[ "$#" -eq 1 ];
+[ -f "$1" ];
+flock -n "$__gc_source_registry/metadata.lock" true;
+"#,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_late_marker_is_named(&output, &directory);
     }
 
     #[cfg(target_os = "linux")]
@@ -3870,6 +3911,171 @@ printf '%s' "$claim"
             physical.display(),
             physical.join(marker).display()
         )
+    }
+
+    /// A test can leave something mounted in its mirror, and `rm -rf` would
+    /// empty that too (bd-igg12).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_command_never_empties_what_is_mounted_in_a_mirror() {
+        use rch_common::testing::{TestMount, in_private_mounts};
+
+        if !in_private_mounts(concat!(
+            module_path!(),
+            "::cleanup_command_never_empties_what_is_mounted_in_a_mirror"
+        )) {
+            return;
+        }
+        let fixture = tempfile::tempdir().expect("fixture");
+        let folder = |path: &str| {
+            let path = fixture.path().join(path);
+            std::fs::create_dir_all(path.join("mnt")).expect("folder");
+            let file = path.join("input");
+            std::fs::write(&file, "kept\n").expect("write input");
+            age_record(&file);
+            age_dir(&path.join("mnt"));
+            age_dir(&path);
+            path
+        };
+        let base = fixture.path().join("base");
+        let outside = folder("outside");
+        let mirror = folder("base/project/mounted");
+        let idle = folder("base/project/idle");
+
+        let mount = TestMount::bind(&outside, &mirror.join("mnt"));
+        let (stdout, stderr, code) = run_sweep(&base, &[]);
+        assert!(outside.join("input").is_file(), "{stdout}{stderr}");
+        assert!(mirror.join("input").is_file(), "{stdout}{stderr}");
+        assert!(!idle.exists(), "{stdout}{stderr}");
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        let metrics = parse_cleanup_metrics(&stdout).expect("metrics");
+        assert_eq!((metrics.removed_dirs, metrics.held_dirs), (1, 1));
+        assert_eq!(
+            first_hold(&stderr),
+            Some(format!("{} (mounted)", hold_line(&mirror, "mnt")).as_str()),
+            "{stderr}"
+        );
+
+        // Only the mount held it.
+        drop(mount);
+        let (stdout, stderr, _) = run_sweep(&base, &[]);
+        assert!(!mirror.exists(), "{stdout}{stderr}");
+        assert!(outside.join("input").is_file());
+
+        // The pass that makes room for the next build picks its folders itself.
+        let [held, free, disk] = ["base/held", "base/free", "disk"].map(|project| {
+            let pool = folder(&format!("{project}/.rch-target-w-pool-1"));
+            let old = std::time::SystemTime::now() - Duration::from_secs(5 * 3600);
+            for path in [pool.join("mnt"), pool.clone()] {
+                std::fs::File::open(path)
+                    .expect("open pool")
+                    .set_modified(old)
+                    .expect("backdate pool");
+            }
+            pool.canonicalize().expect("pool")
+        });
+        let bin = fixture.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        write_shim(
+            &bin,
+            "df",
+            "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\n\
+             echo 'fs 209715200 1 31457280 1% /'\n",
+        );
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .expect("PATH");
+        let guard = rch_common::stale_target_reap::source_claim_gc_guard_fragment_with_registry(
+            fixture.path().join("claims").to_str().unwrap(),
+        );
+        let quoted = |path: &std::path::Path| format!("'{}'", path.display());
+        let command = build_cleanup_command_with_source_guard(
+            &quoted(&base),
+            &quoted(&fixture.path().join("runs")),
+            72,
+            10,
+            70,
+            &guard,
+            Some(40),
+        );
+        // Another disk is of no use to this pass, so it says nothing of it.
+        let project = base.join("own");
+        std::fs::create_dir(&project).expect("mount point");
+        let own = TestMount::bind(disk.parent().expect("disk"), &project);
+        let mount = TestMount::bind(&outside, &held.join("mnt"));
+        let output = run_cleanup_script(&command, |shell| {
+            shell
+                .env("PATH", &path)
+                .env("TMPDIR", fixture.path())
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary());
+        });
+        assert!(output.status.success(), "{output:?}");
+        assert!(outside.join("input").is_file() && held.join("input").is_file());
+        assert!(!free.exists(), "{output:?}");
+        let held = held.display();
+        let skip = format!("RCH_GC_SKIP discovery mounted:{held}/mnt {held}\n");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&skip), "{stdout}");
+        assert!(disk.join("input").is_file(), "{stdout}");
+        assert!(!stdout.contains("behind:"), "{stdout}");
+        drop((own, mount));
+    }
+
+    /// Nothing on a disk mounted below a scan root is ever cleaned up, so its
+    /// owner has to hear of it, also when the mount left no candidates at all
+    /// and the pass did not start (bd-igg12).
+    #[test]
+    fn a_cleanup_says_what_it_left_out_because_of_a_mount() {
+        let _guard = test_guard!();
+        let left_out = "RCH_GC_SKIP discovery behind:/data/big /data/big/p/.rch-target-w-pool-1\n\
+                        RCH_GC_SKIP discovery mounted:/data/p/t/m /data/p/t\n\
+                        RCH_GC_SKIP discovery mounted:/data/p/u /data/p/u\n";
+        let declined = "RCH_GC_SKIP cap active /data/p/.rch-target-w-pool-2\n";
+        let pass = |line: &str| {
+            format!(
+                "RCH_REAP_PRESSURE start avail_kb=1 want_kb=2 reason=admission_line\n{line}\
+                 RCH_GC_GATES handles=1 procs=1\n\
+                 RCH_REAP_PRESSURE final avail_kb=1 want_kb=2 reason=admission_line\n"
+            )
+        };
+        for (stdout, notes) in [
+            (left_out.to_string(), 1),
+            (pass(left_out), 1),
+            (declined.to_string(), 0),
+            (pass(declined), 0),
+        ] {
+            let log = tempfile::NamedTempFile::new().expect("log");
+            let writer = log.reopen().expect("log writer");
+            let logs = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().expect("log handle"))
+                .finish();
+            let settled = tracing::subscriber::with_default(logs, || {
+                audit_admission_pass(
+                    &WorkerId::new("w"),
+                    &rch_common::CommandResult {
+                        exit_code: 0,
+                        stdout: stdout.clone(),
+                        stderr: String::new(),
+                        duration_ms: 0,
+                    },
+                )
+            });
+            assert!(settled.is_ok(), "{settled:?}");
+            let log = std::fs::read_to_string(log.path()).expect("read log");
+            for note in [
+                "Cleanup keeps 2 cache(s) with something mounted, first \
+                 /data/p/t (mounted:/data/p/t/m). The README",
+                "Cleanup did not search 1 mount(s) below its folders, first \
+                 /data/big/p/.rch-target-w-pool-1 (behind:/data/big). If a disk",
+            ] {
+                assert_eq!(log.matches(note).count(), notes, "{log}");
+            }
+            // Only the second one can be helped with a setting.
+            assert_eq!(log.matches("gc_extra_roots").count(), notes, "{log}");
+            assert_eq!(log.matches("WARN").count(), 2 * notes, "{log}");
+        }
     }
 
     /// A marker committed in a project reaches every mirror of it and must not

@@ -93,6 +93,8 @@ mod discovery {
     // Only a name already returned by readdir can vanish harmlessly. The
     // configured roots are opened and revalidated separately, without this
     // exception. A replacement link or non-directory still aborts the walk.
+    // NOTCONN is a FUSE mount whose process is gone. Nobody can look into it
+    // until it is unmounted (bd-igg12).
     fn open_child(parent: &Dir, name: &std::ffi::CStr) -> rustix::io::Result<Option<Dir>> {
         let fd = parent.fd()?;
         match fs::accessat(
@@ -101,11 +103,11 @@ mod discovery {
             Access::READ_OK | Access::EXEC_OK,
             AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
         ) {
-            Err(Errno::ACCESS | Errno::PERM | Errno::NOENT) => return Ok(None),
+            Err(Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::NOTCONN) => return Ok(None),
             result => result?,
         }
         match fs::openat(fd, name, DIRECTORY, Mode::empty()) {
-            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::NOENT | Errno::NOTCONN) => Ok(None),
             result => Dir::new(result?).map(Some),
         }
     }
@@ -318,7 +320,11 @@ mod discovery {
         ) -> Result<()> {
             found.directories += 1;
             while let Some(entry) = dir.next() {
-                let entry = entry?;
+                let entry = match entry {
+                    // `open_child` can succeed without asking the process.
+                    Err(Errno::NOTCONN) if !self.roots.contains_key(parent.as_os_str()) => break,
+                    entry => entry?,
+                };
                 let name = entry.file_name();
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;

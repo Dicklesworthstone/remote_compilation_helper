@@ -328,6 +328,10 @@ fn audit_scratch_sweep(
             "Some build temp folders were not swept"
         );
     }
+    let mounted: Vec<_> = folders.iter().flat_map(|folder| &folder.mounted).collect();
+    if !mounted.is_empty() {
+        info!(worker = %worker_id, ?mounted, "Kept build temp folders with something mounted in them");
+    }
     Ok(Some(ReapMetrics {
         removed: folders.iter().map(|folder| folder.removed).sum(),
         freed_bytes: folders
@@ -762,6 +766,39 @@ impl StaleTargetReaper {
     }
 }
 
+/// Say when the search for old caches left some out because of a mount
+/// (bd-igg12). When a disk of the worker's own is mounted below a scan root,
+/// nothing on it is ever cleaned up until that disk is a scan root too. A mount
+/// in a cache can only be something left over, and no setting helps there.
+pub(crate) fn log_left_out(worker_id: &WorkerId, stdout: &str) {
+    let mut skips = stale_target_reap::parse_gc_skips(stdout);
+    skips.retain(|skip| skip.trigger == "discovery");
+    let (behind, mounted): (Vec<_>, Vec<_>) = skips
+        .into_iter()
+        .partition(|skip| skip.reason.starts_with("behind:"));
+    if let Some(first) = mounted.first() {
+        warn!(
+            worker = %worker_id,
+            "Cleanup keeps {} cache(s) with something mounted, first {} ({}). The README says \
+             how to unmount what a test left there",
+            mounted.len(),
+            first.path,
+            first.reason
+        );
+    }
+    if let Some(first) = behind.first() {
+        warn!(
+            worker = %worker_id,
+            "Cleanup did not search {} mount(s) below its folders, first {} ({}). If a disk of \
+             this worker is meant to be there, add its mount point to gc_extra_roots in \
+             [remediation.pooled_target]",
+            behind.len(),
+            first.path,
+            first.reason
+        );
+    }
+}
+
 /// Emit the per-removal audit trail from one sweep's stdout.
 ///
 /// Bead 6dj11: one info line per reaped dir with size and the policy that
@@ -769,6 +806,7 @@ impl StaleTargetReaper {
 /// bd-kwvy8: failed removals surface at warn — a half-removed dir with an
 /// unincremented counter was undiagnosable while `rm` was silenced.
 fn log_reap_audit(worker_id: &WorkerId, stdout: &str) {
+    log_left_out(worker_id, stdout);
     // Printed only by a worker too full for another build. A reach below the
     // wanted space says why its warm caches were left alone.
     for room in stdout
