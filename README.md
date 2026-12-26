@@ -4492,6 +4492,9 @@ they are more than three days old. A sibling stays, at any age, while a source
 claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
+A marker that is part of the project counts too, so every sibling of that project
+stays for good. If neither the build nor the worker needs the marker, list
+`.sbh-protect` in the project's `.rchignore`; it is then no longer uploaded.
 
 The same pass saves space in the siblings that stay. In one that became final
 less than six hours ago, a file with the same path, content, mode and owner as in
