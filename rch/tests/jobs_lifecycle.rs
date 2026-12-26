@@ -1259,12 +1259,14 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
         identity_file: "/unused/worker-key".into(),
         ..WorkerConfig::default()
     };
-    for (payload, delivered, pending) in [
-        (102, true, false),
-        (0, false, true),
-        (17, false, true),
-        (102, false, true),
-        (17, true, true),
+    for (payload, delivered, pending, abandoned) in [
+        (102, true, false, None),
+        (0, false, true, None),
+        (17, false, true, None),
+        (102, false, true, None),
+        (17, true, true, None),
+        (0, false, true, Some("missing")),
+        (102, false, true, Some("device_changed")),
     ] {
         let mut fixture = Fixture::new(true);
         make_pre_admission_owner_absent(&mut fixture.lease);
@@ -1297,6 +1299,18 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                 "result_count":1,"collection_failed":pending,"terminal":!pending
             }
         }));
+        if let Some(reason) = abandoned {
+            // Terminal readers use the sealed decision even if the original
+            // result directory is offline. No filesystem observation can
+            // recreate that decision for an ordinary failed collection.
+            let recipe = fixture.lease.recovery.as_mut().unwrap();
+            let root = fixture.root.path().with_extension("offline");
+            recipe["result_destination"] = json!({
+                "root":root, "device":1, "inode":2, "owner":3
+            });
+            recipe["phases"][0]["local"] = json!(root);
+            recipe["abandoned_result_destination_v1"] = json!(reason);
+        }
         fixture.lease.exit_code = Some(exit);
         fixture.lease.acknowledge_terminal(2);
         write_lease(&fixture.lease_path, &fixture.lease);
@@ -1325,10 +1339,13 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                 assert!(!raw.contains("private-output") && !raw.contains("fixture-source"));
                 assert!(!raw.contains(identity));
                 let data = if format == "--json" {
-                    if action == "show" {
+                    if action == "show" || abandoned.is_some() {
                         let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
-                        let validator = jobs_validator(&fixture, Some("show"));
+                        let validator = jobs_validator(&fixture, Some(action));
                         validator.validate(&report).unwrap();
+                        let mut unknown = report.clone();
+                        unknown["data"]["abandoned_result_destination"] = json!("unknown");
+                        assert!(!validator.is_valid(&unknown));
                         report["data"]["job_result"]["delivery"] = json!("unknown-state");
                         assert!(!validator.is_valid(&report));
                     }
@@ -1341,6 +1358,11 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                 };
                 assert_eq!(data["exit_code"], exit);
                 assert_eq!(data["job_result"], expected, "{action} {format}");
+                assert_eq!(
+                    data.get("abandoned_result_destination"),
+                    abandoned.map(Value::from).as_ref(),
+                    "{action} {format}"
+                );
                 assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
             }
         }
