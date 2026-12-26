@@ -412,7 +412,9 @@ fn namespace_refusal(
         && status == Some(76)
         && detail.contains("RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY")
     {
-        error.context(crate::transfer::SourceAuthorityBusy(format!(
+        // One lock for the whole worker: it says nothing about who owns this
+        // project's source there (bd-9o5uk).
+        error.context(crate::transfer::SourceSetupTimedOut(format!(
             "worker registry metadata lock on {} remained busy; no source grant was admitted",
             worker.id
         )))
@@ -1065,8 +1067,11 @@ mod tests {
             remote_base: None,
         };
         let busy = b"RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY elapsed_ms=5003 lock=/registry/metadata.lock\n";
+        let too_slow = |error: &anyhow::Error| error.is::<crate::transfer::SourceSetupTimedOut>();
         let error = namespace_refusal(&worker, &test_policy(), Some(76), busy);
-        assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+        assert!(too_slow(&error), "{error:#}");
+        // Nobody owns the source there, so the project may come back at once.
+        assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
         let detail = format!("{error:#}");
         assert!(detail.contains("metadata-worker"));
         assert!(detail.contains("elapsed_ms=5003"));
@@ -1077,6 +1082,7 @@ mod tests {
         for status in [None, Some(73), Some(137)] {
             let error = namespace_refusal(&worker, &test_policy(), status, busy);
             assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(!too_slow(&error), "{error:#}");
             assert!(format!("{error:#}").contains("elapsed_ms=5003"));
         }
         for refusal in [
@@ -1089,6 +1095,7 @@ mod tests {
             for status in [Some(73), Some(76)] {
                 let error = namespace_refusal(&worker, &test_policy(), status, refusal.as_bytes());
                 assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+                assert!(!too_slow(&error), "{error:#}");
                 assert!(format!("{error:#}").contains(refusal));
             }
         }

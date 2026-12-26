@@ -10588,7 +10588,7 @@ fn namespace_preflight_marker_preserves_source_busy_and_unconfirmed_precedence()
         Some(&wrapper),
         SourceNamespacePreflightStage::NamespaceInitialization,
         anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
-            "registry metadata lock remained busy".into(),
+            "overlapping source owner did not retire within the admission wait".into(),
         ))
         .context("namespace transport failed"),
     );
@@ -10596,6 +10596,27 @@ fn namespace_preflight_marker_preserves_source_busy_and_unconfirmed_precedence()
     assert!(crate::transfer::source_authority_busy(&error));
     let result = Err(error);
     assert!(remote_release_faults(&result, &worker).source_busy);
+    // A worker that was only too slow moves the build on in the same way, but
+    // the release must not say that somebody owns the source (bd-9o5uk).
+    let slow = writer.source_namespace_preflight_failed(
+        &worker,
+        Some(41),
+        Some(&wrapper),
+        SourceNamespacePreflightStage::NamespaceInitialization,
+        anyhow::Error::new(crate::transfer::SourceSetupTimedOut(
+            "registry metadata lock remained busy".into(),
+        ))
+        .context("namespace transport failed"),
+    );
+    assert!(PlacementRefusal::from_error(&slow, true).is_some());
+    for error in [&slow, result.as_ref().unwrap_err()] {
+        assert_eq!(
+            remote_result::RefusalSource::pipeline(error, &worker, None),
+            remote_result::RefusalSource::SourceBusy,
+            "{error:#}"
+        );
+    }
+    assert!(!remote_release_faults(&Err(slow), &worker).source_busy);
     let result = result.map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
     assert!(!remote_release_faults(&result, &worker).source_busy);
     assert_eq!(

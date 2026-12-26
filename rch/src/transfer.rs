@@ -1701,9 +1701,9 @@ impl std::error::Error for SourceAuthorityBusy {}
 #[error("{0}")]
 pub(crate) struct SourcePairOccupied(pub(crate) String);
 
-/// The worker did not finish preparing the source folder in time. That step
-/// holds no source or build grant, so a leftover of it cannot affect a build on
-/// another worker.
+/// The worker did not finish preparing the source folder in time, or could not
+/// start because its claims registry stayed locked. That step holds no source or
+/// build grant, so a leftover of it cannot affect a build on another worker.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SourceSetupTimedOut(pub(crate) String);

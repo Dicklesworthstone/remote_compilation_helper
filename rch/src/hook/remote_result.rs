@@ -200,7 +200,9 @@ impl RefusalSource {
             ) {
                 return Self::TransferSkipped;
             }
-            if crate::transfer::source_authority_busy(error) {
+            if crate::transfer::source_authority_busy(error)
+                || error.is::<crate::transfer::SourceSetupTimedOut>()
+            {
                 return Self::SourceBusy;
             }
             if crate::transfer::find_source_sync_stall(error)
