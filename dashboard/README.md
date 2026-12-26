@@ -635,8 +635,15 @@ no command counts are available. A compile that never reaches `rch exec` is not
 counted anywhere here, and neither is one that `rch exec` runs on the dev machine
 because of the configuration, for example `force_local`. The hook and the shim
 show whether builds can get past `rch`, and `local_now` counts the compilers that
-run here right now. A machine whose `rch status` fails has no counts either. The
-reason is in `collection_errors`, and the next run asks again.
+run here right now.
+
+A successful `rch status` with schema 1.4 omits `commands` when no commands
+started in the last 24 hours. That dispatcher counts toward coverage with
+zero commands. A timeout, a truncated reply, an explicit `null` or incomplete
+counts leave its share and the fleet percentage unknown. The collector records
+the reason in `collection_errors` and asks again on the next run, even within
+the 15-minute self-check cache lifetime. Worker, build and compiler readings
+from the other successful checks remain visible.
 
 ### Workers
 

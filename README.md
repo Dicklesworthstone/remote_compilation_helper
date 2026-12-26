@@ -4310,6 +4310,12 @@ compile that never reaches `rch exec`, for example without a hook, is not in it,
 and neither is a command that runs locally because of the configuration. A
 dispatcher with an `rch` older than 2.1.51 has no share.
 
+The fleet percentage needs a 24-hour report from every dispatcher and at
+least one command owed a result. An idle dispatcher counts as reporting.
+If a report fails or arrives incomplete, `offload_pct` is `null`. Check
+`commands_dispatchers` for the number reporting and `collection_errors` on
+the affected machine. Its workers and active builds can still be visible.
+
 #### Reading fleet health across dispatchers
 
 Two dispatchers can see the same worker differently. For example, an SSH

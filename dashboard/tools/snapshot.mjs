@@ -505,7 +505,7 @@ function parseRchJson(subcommand, res) {
   if (parsed && typeof parsed === "object" && "data" in parsed) {
     return parsed.data == null
       ? { data: null, error: `${subcommand}: envelope carried no data` }
-      : { data: parsed.data, error: null, timestamp: parsed.timestamp };
+      : { data: parsed.data, error: null, timestamp: parsed.timestamp, success: parsed.success };
   }
   return { data: parsed ?? null, error: parsed == null ? `${subcommand}: empty payload` : null };
 }
@@ -638,28 +638,43 @@ const commandOutcomes = [
 ];
 
 /**
- * What became of a dev machine's recent commands. Null when its `rch` does not
- * say. Status schema 1.4 counts them and omits the object when none started in
- * the window, so there its absence means zero.
+ * The daemon can still tell us about workers after a status failure. Only a
+ * successful client status can vouch for the command ledger. In schema 1.4+
+ * it omits the object when no command started in the window.
  */
-function commandCounts({ data, timestamp }) {
-  // The last time that a Date can hold. A later one throws in the browser.
-  const lastTime = 8.64e15;
-  const observed = {
-    as_of_unix_ms: validCount(timestamp) && timestamp * 1000 <= lastTime ? timestamp * 1000 : null,
-  };
-  const raw = data?.commands;
-  if (raw == null) {
-    const [major, minor] = String(data?.schema_version ?? "").split(".").map(Number);
-    if (!(major > 1 || (major === 1 && minor >= 4))) return null;
-    const none = Object.fromEntries(commandOutcomes.map((key) => [key, 0]));
-    return { window_hours: null, first_started_unix_ms: null, ...observed, ...none };
+function commandCounts({ data, timestamp, success }, rc) {
+  const invalid = { counts: null, error: "command counts: invalid sample" };
+  if (!data || typeof data !== "object" || Array.isArray(data)) return invalid;
+  const schema = data.schema_version;
+  const version = typeof schema === "string" && /^1\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.exec(schema);
+  const minor = version ? Number(version[1]) : null;
+  const omitted = !Object.hasOwn(data, "commands");
+  if (omitted && (schema === undefined || (minor !== null && minor < 4))) {
+    return { counts: null }; // Older clients have no ledger.
   }
+  if (!Number.isSafeInteger(rc)) return invalid;
+  if (rc !== 0) return { counts: null, error: `command counts: exited ${rc}` };
+  if (!validCount(minor) || minor < 4 || success !== true ||
+      !validCount(timestamp) || timestamp === 0 || timestamp > 8.64e12) return invalid;
+  const as_of_unix_ms = timestamp * 1000;
+  if (omitted) {
+    const none = Object.fromEntries(commandOutcomes.map((key) => [key, 0]));
+    return { counts: { window_hours: null, first_started_unix_ms: null, as_of_unix_ms, ...none } };
+  }
+  const raw = data.commands;
+  // An unfamiliar outcome could change the denominator. Require every known
+  // field and reject extras until we know how to count them.
+  if (!raw || typeof raw !== "object" || Object.keys(raw).length !== commandOutcomes.length + 2) return invalid;
   const { window_hours, first_started_unix_ms } = raw;
-  const counts = Object.fromEntries(commandOutcomes.map((key) => [key, raw[key]]));
-  if (![window_hours, first_started_unix_ms, ...Object.values(counts)].every(validCount) ||
-      first_started_unix_ms > lastTime) return null;
-  return { window_hours, first_started_unix_ms, ...observed, ...counts };
+  // The envelope timestamp has whole seconds and command starts have milliseconds.
+  if (window_hours !== 24 || !validCount(first_started_unix_ms) || first_started_unix_ms === 0 ||
+      first_started_unix_ms < as_of_unix_ms - 86_400_000 ||
+      first_started_unix_ms >= as_of_unix_ms + 1000 || first_started_unix_ms > 8.64e15) return invalid;
+  const values = commandOutcomes.map((key) => raw[key]);
+  if (!values.every(validCount)) return invalid;
+  const total = values.reduce((a, b) => a + b);
+  if (total === 0 || !Number.isSafeInteger(total * 100)) return invalid;
+  return { counts: { ...raw, as_of_unix_ms } };
 }
 
 // A worker ID can point to a different endpoint after a reload. Only fall
@@ -1139,13 +1154,27 @@ function parsedShim(section) {
     ? parseRchJson("shim status", { stdout: section.text }).data : null;
 }
 
-/** The rest of `rch status` is tens of KB per machine that the API has already
- * answered, so it stays out of the cache file. */
+function commandSection(section) {
+  if (!section || typeof section.text !== "string" || !Number.isSafeInteger(section.rc)) {
+    return { counts: null, error: "command counts: no output" };
+  }
+  if (section.rc !== 0) return { counts: null, error: `command counts: exited ${section.rc}` };
+  const status = parseRchJson("command counts", { stdout: section.text });
+  if (status.error) return { counts: null, error: status.error };
+  return commandCounts(status, section.rc);
+}
+
+/** The API already answered the rest of `rch status`. Keep only these fields
+ * and never persist arbitrary keys from a malformed command report. */
 function onlyCommands(section) {
-  const { data, timestamp } = parseRchJson("status", { stdout: section.text });
-  if (!data) return "";
-  const { schema_version, commands } = data;
-  return JSON.stringify({ success: true, timestamp, data: { schema_version, commands } });
+  if (section.rc !== 0 || typeof section.text !== "string") return "";
+  const status = parseRchJson("command counts", { stdout: section.text });
+  if (!status.data) return "";
+  if (commandCounts(status, section.rc).error) {
+    return JSON.stringify({ success: false, error: { message: "invalid sample" } });
+  }
+  const { schema_version, commands } = status.data;
+  return JSON.stringify({ success: status.success, timestamp: status.timestamp, data: { schema_version, commands } });
 }
 
 function cachedSurvey(entry, shim = parsedShim(entry?.sections?.h)) {
@@ -1170,9 +1199,9 @@ export async function selfChecksFor(host, opts, refresh = async () => {
   const age = Date.now() - Date.parse(entry?.at);
   const shim = parsedShim(entry?.sections?.h);
   const prior = cachedSurvey(entry, shim);
-  // An empty `n` is a `rch status` that failed: ask again instead of hiding the
-  // machine's commands until the entry expires.
-  if (shim && age >= 0 && age < maxAgeMs && entry.refresh !== "failed" && entry.sections.n?.text !== "" &&
+  // A truncated probe can have a healthy shim but no final status frame.
+  // Validate persisted samples too, before trusting them for another tick.
+  if (shim && age >= 0 && age < maxAgeMs && entry.refresh !== "failed" && !commandSection(entry.sections.n).error &&
       !["stale", "clock_skew", "scan_failed", "invalid_sample"].includes(prior.reason)) {
     return { ...entry, refresh: "cached" };
   }
@@ -1186,6 +1215,7 @@ export async function selfChecksFor(host, opts, refresh = async () => {
     const sec = split.get(key);
     if (sec) fresh.sections[key] = { text: key === "n" ? onlyCommands(sec) : sec.text, rc: sec.rc };
   }
+  fresh.sections.n ??= { text: "", rc: 0 };
   if (fresh.refresh === "fresh") cache[host] = fresh;
   else if (entry?.sections) cache[host] = { ...entry, refresh: "failed" };
   return fresh;
@@ -1412,9 +1442,10 @@ export function dispatcherFromProbe(host, probe) {
   const doctorRes = parseRchJson("doctor", sectionResult(probe, "d"));
   const shimRes = parseRchJson("shim status", sectionResult(probe, "h"));
   const hookRes = parseRchJson("hook status", sectionResult(probe, "k"));
-  // Without `n` the counts are in `s`, whose error is listed already.
+  // A full SSH probe carries the ledger in status. Its parse error is listed already.
   const commandsRes = probe.sections.has("n")
-    ? parseRchJson("command counts", sectionResult(probe, "n")) : { ...statusRes, error: null };
+    ? commandSection(probe.sections.get("n"))
+    : statusRes.error ? { counts: null } : commandCounts(statusRes, probe.sections.get("s")?.rc);
 
   const status = statusRes.data;
   const caps = capsRes.data;
@@ -1819,7 +1850,7 @@ export function dispatcherFromProbe(host, probe) {
     shim,
     hook,
     tests: testCommandStats(full?.test_stats),
-    commands: commandCounts(commandsRes),
+    commands: commandsRes.counts,
     workers,
   };
 }

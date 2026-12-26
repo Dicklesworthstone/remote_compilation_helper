@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
+import { commandCoverage } from "../src/problems.js";
 import {
   compressPlaintext,
   decompressPlaintext,
@@ -1534,7 +1535,9 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   });
   const collect = (checks) => dispatcherFromProbe("dev", sectionsFromApi(api, checks));
   for (const [from, to] of [[0, 3], [3, 0]]) {
-    const cache = { dev: { at: new Date().toISOString(), sections: { h: shimSection(from) } } };
+    const cache = { dev: { at: new Date().toISOString(), sections: {
+      h: shimSection(from), n: { text: JSON.stringify({ success: true, data: { schema_version: "1.3.0" } }), rc: 0 },
+    } } };
     const cached = collect(await selfChecksFor("dev", { cache }, () => {
       throw new Error("fresh entry should be reused");
     }));
@@ -1608,8 +1611,8 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     left_waiting: 9, cancelled: 4, running: 5,
   };
   const windowed = { window_hours: 24, first_started_unix_ms: 1_787_800_000_123, ...counts };
-  const rchStatus = (data) => ({
-    text: JSON.stringify({ success: true, timestamp: 1_787_886_400, data: { daemon: FULL, ...data } }),
+  const rchStatus = (data, envelope = {}) => ({
+    text: JSON.stringify({ success: true, timestamp: 1_787_886_400, ...envelope, data: { daemon: FULL, ...data } }),
     rc: 0,
   });
   const bothWays = async (section, cache = {}) => {
@@ -1664,6 +1667,68 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   chk("the next run asks for a failed command count again",
     isDeepStrictEqual(again.commands, wanted) && !again.collection_errors.join().includes("command counts"),
     JSON.stringify([again.commands, again.collection_errors]));
+
+  const withCounts = (commands, envelope) => rchStatus({ schema_version: "1.4.0", commands }, envelope);
+  const good = withCounts(windowed);
+  const peer = { reachable: true, commands: { ...wanted, ...zero, answered: 2 } };
+  for (const [name, section] of [
+    ["timeout after a complete status", { ...good, rc: 124 }],
+    ["null ledger", withCounts(null)],
+    ["empty object", withCounts({})],
+    ["start with no commands", withCounts({ ...windowed, ...zero })],
+    ["negative count", withCounts({ ...windowed, refused: -1 })],
+    ["partial counts", withCounts(short)],
+    ["unknown outcome", withCounts({ ...windowed, pending_review: 5 })],
+    ["unsafe total", withCounts({ ...windowed, answered: Number.MAX_SAFE_INTEGER })],
+    ["wrong window", withCounts({ ...windowed, window_hours: 1 })],
+    ["before the window", withCounts({ ...windowed, first_started_unix_ms: 1_787_799_999_999 })],
+    ["after the observation", withCounts({ ...windowed, first_started_unix_ms: 1_787_886_401_000 })],
+    ["missing observation", withCounts(windowed, { timestamp: undefined })],
+    ["unconfirmed status", withCounts(windowed, { success: undefined })],
+    ["unversioned counts", rchStatus({ commands: windowed })],
+    ["unknown major version", rchStatus({ schema_version: "2.0.0" })],
+    ["malformed version", rchStatus({ schema_version: "2.bogus" })],
+  ]) {
+    const saved = {};
+    const seen = await bothWays(section, saved);
+    chk(`${name} withholds fleet share and preserves the worker report on both transports`,
+      seen.every((d) => d.reachable && d.workers[0]?.id === FULL.workers[0].id &&
+        d.commands === null && d.collection_errors.some((e) => e.startsWith("command counts: ")) &&
+        commandCoverage([peer, d]).pct === null) && seen[0].compiler_survey.count === 0);
+    if (name === "unknown outcome") {
+      chk("unrecognized outcome names stay out of the cache and diagnostics",
+        !JSON.stringify([saved, seen]).includes("pending_review"));
+    }
+    const [recovered] = await bothWays(good, saved);
+    chk(`${name} is retried on the next collection`, isDeepStrictEqual(recovered.commands, wanted) &&
+      recovered.compiler_survey.refresh === "fresh" && commandCoverage([peer, recovered]).pct === 76);
+  }
+  const cut = {};
+  const partialChecks = collect(await selfChecksFor("dev", { cache: cut },
+    async () => new Map([["h", shimSection(3)], ["k", self.sections.k]])));
+  chk("a truncated self-check leaves other sections intact and says which count is missing",
+    partialChecks.reachable && partialChecks.compiler_survey.count === 3 && partialChecks.hook.claude_code &&
+    partialChecks.commands === null && partialChecks.collection_errors.includes("command counts: no output") &&
+    commandCoverage([peer, partialChecks]).pct === null);
+  const [repaired] = await bothWays(good, cut);
+  chk("the next collection repairs a truncated self-check", isDeepStrictEqual(repaired.commands, wanted));
+  for (const n of [undefined, withCounts(null), { ...good, rc: 124 }]) {
+    const stored = { dev: { at: new Date().toISOString(), sections: { h: shimSection(1), n } } };
+    const [d] = await bothWays(good, stored);
+    chk("a partial sample already on disk is refreshed within the cache lifetime",
+      isDeepStrictEqual(d.commands, wanted) && d.compiler_survey.refresh === "fresh");
+  }
+  for (const first_started_unix_ms of [1_787_800_000_000, 1_787_886_400_999]) {
+    const seen = await bothWays(withCounts({ ...windowed, first_started_unix_ms }));
+    chk("the window includes its start and the observation's entire final second",
+      seen.every((d) => d.commands?.first_started_unix_ms === first_started_unix_ms));
+  }
+  const quiet = {};
+  await bothWays(rchStatus({ schema_version: "1.4.0" }), quiet);
+  const [stillQuiet] = await bothWays(good, quiet);
+  chk("a confirmed empty window stays cached and counts towards fleet coverage",
+    stillQuiet.compiler_survey.refresh === "cached" && isDeepStrictEqual(stillQuiet.commands, idle[0].commands) &&
+      commandCoverage([peer, stillQuiet]).pct === 100);
 
   // Everything above hands in the answers. This runs the script that a dev
   // machine really gets, with a stand-in `rch` in its home folder.
