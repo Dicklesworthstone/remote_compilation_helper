@@ -684,6 +684,10 @@ pub(crate) struct WaitRules {
     /// once queued, a short outage. A build that may run locally does that
     /// instead.
     pub(crate) patient: bool,
+    /// How long it may wait in all. A shortage of memory or an I/O stall that
+    /// has not lasted longer does not end the wait, because it can still pass.
+    /// Builds were refused after waiting for an hour (bd-bwbpl).
+    pub(crate) wait_limit: Duration,
     /// It has waited so long that it takes a free smaller worker although a
     /// full-size one is only busy (bd-5d3er). A free full-size worker still
     /// comes first, and a pin still allows no smaller one.
@@ -3168,6 +3172,19 @@ impl WorkerSelector {
         false
     }
 
+    /// Whether the critical pressure of this worker is still one that a request
+    /// with nowhere else to run sits out (bd-bwbpl). A shortage of memory or an
+    /// I/O stall ends, so it may last as long as the request may wait. A full
+    /// disk can last for days, and a restarted daemon does not know since when.
+    async fn sits_out_pressure(&self, worker: &WorkerState) -> bool {
+        let limit = if worker.pressure_assessment().await.passes_by_itself() {
+            WAITED_OUT_OUTAGE.max(self.wait.wait_limit)
+        } else {
+            WAITED_OUT_OUTAGE
+        };
+        !worker.critical_pressure_outlasted(limit)
+    }
+
     /// What this worker could do before its reports left out toolchain
     /// components that they listed until lately (bd-0tzoj). A slow drive does
     /// that, so a request that already waits does not take it for an answer.
@@ -3453,8 +3470,8 @@ impl WorkerSelector {
         let mut filtered_by_convergence = 0usize;
         let mut filtered_by_pressure = 0usize;
         // Workers that only recent critical pressure, the gate's cooldown after
-        // it, or a report that lately left out a component keeps from a request
-        // that may wait for them.
+        // it, a report that lately left out a component, or a toolchain check
+        // without an answer keeps from a request that may wait for them.
         let mut recovering = 0usize;
         let mut filtered_by_os_gate = 0usize;
         let mut filtered_by_slots = 0usize;
@@ -3627,11 +3644,25 @@ impl WorkerSelector {
         );
         let preflight_failures = self.waits.during("toolchain check", preflights).await;
 
+        // A worker has the slots, or may run the build with fewer.
+        let fits = |total_slots: u32| {
+            total_slots >= request.estimated_cores || (total_slots > 0 && !has_preferred)
+        };
         for (
             (worker, circuit_state, worker_id, topology, capabilities, disk_waiting),
             preflight_failure,
         ) in reached_preflight.into_iter().zip(preflight_failures)
         {
+            // A check without an answer says nothing about the toolchain. A
+            // stalled worker gives none for minutes, and one such check would
+            // end a wait for it. The checks below follow once it answers.
+            let unanswered = requirements.preflight_requirement_error().is_none()
+                && preflight_failure
+                    .as_deref()
+                    .is_some_and(|reason| !is_definitive_failure(reason));
+            let unanswered_for = requirements.preflight_cache_key().map(|toolchain| {
+                worker.toolchain_unanswered_for(toolchain, !unanswered, WAITED_OUT_OUTAGE)
+            });
             if let Some(reason) = preflight_failure {
                 debug!(
                     "Worker {} excluded: toolchain preflight failed ({})",
@@ -3639,6 +3670,16 @@ impl WorkerSelector {
                 );
                 metrics::inc_reliability_error("selection", "toolchain_preflight_failed");
                 filtered_by_hard_preflight += 1;
+                if unanswered
+                    && self.wait.patient
+                    && fits(worker.effective_total_slots().await)
+                    && ((self.wait.queued
+                        && unanswered_for.is_some_and(|silent| silent <= WAITED_OUT_OUTAGE))
+                        || (worker.pressure_assessment().await.state == PressureState::Critical
+                            && self.sits_out_pressure(&worker).await))
+                {
+                    recovering += 1;
+                }
                 continue;
             }
 
@@ -4005,8 +4046,7 @@ impl WorkerSelector {
             }
 
             let undersized = total_slots < request.estimated_cores;
-            // It has the slots, or may run the build with fewer.
-            let fits = !undersized || (total_slots > 0 && !has_preferred);
+            let fits = fits(total_slots);
 
             // Critical pressure is a hard preflight exclusion. We do not
             // include these workers in fail-open remote fallback candidates.
@@ -4017,7 +4057,7 @@ impl WorkerSelector {
                     && !below_disk_floor
                     && fits
                     && self.wait.patient
-                    && !worker.critical_pressure_outlasted(WAITED_OUT_OUTAGE)
+                    && self.sits_out_pressure(&worker).await
                 {
                     recovering += 1;
                 }
@@ -17101,8 +17141,17 @@ printf 'cargo 1.99.0\n'
                 assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{case}");
                 assert!(!looked, "{case}: this would keep the health check out");
                 worker.set_capabilities(report(before)).await;
+                // The component is back, but the drive is still slow, and the
+                // new list asks for a new check of the toolchain.
+                let key = "nightly-2026-07-05";
+                let silent = Some("toolchain_preflight_timeout".into());
                 worker
-                    .record_toolchain_preflight("nightly-2026-07-05".into(), true, None)
+                    .record_toolchain_preflight(key.into(), false, silent)
+                    .await;
+                let (result, _) = ask().await;
+                assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{case}");
+                worker
+                    .record_toolchain_preflight(key.into(), true, None)
                     .await;
                 let (result, _) = ask().await;
                 assert!(result.worker.is_some(), "{case}: {}", result.reason);
@@ -17122,16 +17171,109 @@ printf 'cargo 1.99.0\n'
         }
     }
 
+    /// bd-bwbpl: a stalled worker does not answer the toolchain check in time,
+    /// and one such check ended every wait for it.
+    #[tokio::test]
+    async fn a_waiter_sits_out_a_toolchain_check_without_an_answer() {
+        const TOOLCHAIN: &str = "nightly-2026-07-05";
+        const SILENT: &str = "toolchain_preflight_timeout";
+        const MISSING: &str = "toolchain_preflight_command_failed:1:not installed";
+        const LATELY: Duration = Duration::from_secs(60);
+        const LONG_AGO: Duration = Duration::from_secs(1_200);
+        // How the check ends and since when, whether the worker stalls as long,
+        // whether the request is in the queue and may wait there for an hour,
+        // and whether it does.
+        for (case, outcome, since, stalls, queued, patient, waits) in [
+            ("waiting", SILENT, LATELY, false, true, true, true),
+            ("first request", SILENT, LATELY, false, false, true, false),
+            ("may run locally", SILENT, LATELY, false, true, false, false),
+            ("long silent", SILENT, LONG_AGO, false, true, true, false),
+            ("not installed", MISSING, LATELY, false, true, true, false),
+            ("pin too small", SILENT, LATELY, false, true, true, false),
+            ("stalls for long", SILENT, LONG_AGO, true, true, true, true),
+        ] {
+            let pool = WorkerPool::new();
+            pool.add_worker_state(make_worker("only", 8, 80.0)).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    rustc_version: Some("rustc 1.88.0-nightly".into()),
+                    rustup_toolchains: vec![format!("{TOOLCHAIN}-x86_64-unknown-linux-gnu")],
+                    num_cpus: Some(8),
+                    disk_free_gb: Some(100.0),
+                    disk_total_gb: Some(200.0),
+                    build_disk_free_gb: Some(100.0),
+                    build_disk_total_gb: Some(200.0),
+                    projects_root_ok: Some(true),
+                    ..Default::default()
+                })
+                .await;
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+            let calm = worker.pressure_assessment().await;
+            if stalls {
+                worker
+                    .set_pressure_assessment(crate::disk_pressure::PressureAssessment {
+                        state: PressureState::Critical,
+                        reason_code: "io_stall_critical".into(),
+                        ..calm.clone()
+                    })
+                    .await;
+                worker.backdate_critical_pressure(Some(since));
+            }
+            worker
+                .record_toolchain_preflight(TOOLCHAIN.into(), false, Some(outcome.into()))
+                .await;
+            let mut request = pinned_component_request("waiting", "cargo build");
+            if case == "pin too small" {
+                request.preferred_workers = vec![WorkerId::new("only")];
+                request.estimated_cores = 16;
+            }
+            let ask = async || {
+                let mut round = selector.preview_round();
+                round.wait = WaitRules {
+                    queued,
+                    patient,
+                    wait_limit: Duration::from_secs(3_600),
+                    ..WaitRules::default()
+                };
+                round
+                    .select_in_round(&pool, &request, &HashSet::new())
+                    .await
+            };
+            ask().await;
+            if outcome == SILENT {
+                worker.backdate_unanswered_toolchain_checks(since);
+            }
+            let result = ask().await;
+            assert!(result.worker.is_none(), "{case}: not without the check");
+            let expected = if waits {
+                SelectionReason::AllWorkersBusy
+            } else {
+                SelectionReason::AllWorkersFailedPreflight
+            };
+            assert_eq!(result.reason, expected, "{case}");
+            if waits {
+                worker.set_pressure_assessment(calm).await;
+                worker
+                    .record_toolchain_preflight(TOOLCHAIN.into(), true, None)
+                    .await;
+                let result = ask().await;
+                assert!(result.worker.is_some(), "{case}: {}", result.reason);
+            }
+        }
+    }
+
     /// bd-bwbpl: a stall of a minute or two ended every wait for its worker.
     #[tokio::test]
     async fn a_waiter_sits_out_recent_critical_pressure() {
         const RECENT: Option<Duration> = Some(Duration::from_secs(60));
         const LASTING: Option<Duration> = Some(Duration::from_secs(1_200));
+        const LONGER: Option<Duration> = Some(Duration::from_secs(4_000));
         const RUSTC: Option<&str> = Some("1.87.0");
         for gated in [false, true] {
             // How long the pressure has lasted, whether the request names the
             // worker, its cores of the worker's 4, whether it may wait, and
-            // whether it does.
+            // whether it does. A long wait is an hour, any other 5 minutes.
             for (case, age, pinned, cores, patient, waits) in [
                 ("pinned", RECENT, true, 2, true, true),
                 ("any worker", RECENT, false, 2, true, true),
@@ -17141,13 +17283,24 @@ printf 'cargo 1.99.0\n'
                 ("may not wait", RECENT, true, 2, false, false),
                 ("may not wait, fewer cores", RECENT, false, 8, false, false),
                 ("lasting pressure", LASTING, true, 2, true, false),
+                ("long wait", LASTING, true, 2, true, true),
+                ("long wait, pressure longer", LONGER, true, 2, true, false),
+                ("long wait, no memory", LASTING, true, 2, true, true),
+                ("long wait, /tmp full", LASTING, true, 2, true, false),
+                ("/tmp full", RECENT, true, 2, true, true),
                 ("quarantined", RECENT, true, 2, true, false),
             ] {
                 let context = format!("{case}, gate {gated}");
                 let pool = WorkerPool::new();
                 let state = make_worker("only", 4, 80.0);
-                prepare_fixture_worker(&state, RUSTC, PressureState::Critical, "io_stall_critical")
-                    .await;
+                let pressure = if case.ends_with("/tmp full") {
+                    "tmp_free_below_floor"
+                } else if case.ends_with("no memory") {
+                    "memory_pressure_critical"
+                } else {
+                    "io_stall_critical"
+                };
+                prepare_fixture_worker(&state, RUSTC, PressureState::Critical, pressure).await;
                 pool.add_worker_state(state).await;
                 let worker = pool.get(&WorkerId::new("only")).await.unwrap();
                 let mut selector =
@@ -17185,10 +17338,16 @@ printf 'cargo 1.99.0\n'
                     "preferred_workers": pins,
                 }))
                 .unwrap();
+                let wait_secs = if case.starts_with("long wait") {
+                    3_600
+                } else {
+                    300
+                };
                 let ask = async |queued: bool| {
                     let wait = WaitRules {
                         queued,
                         patient,
+                        wait_limit: Duration::from_secs(wait_secs),
                         ..WaitRules::default()
                     };
                     let (result, held) = selector

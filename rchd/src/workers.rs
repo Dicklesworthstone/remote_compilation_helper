@@ -1122,6 +1122,9 @@ pub struct WorkerState {
     /// Toolchain components that the latest report no longer lists, and since
     /// when. See [`Self::components_lost_within`].
     lost_components: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Toolchains whose check this worker leaves unanswered: since when, and
+    /// when last. See [`Self::toolchain_unanswered_for`].
+    unanswered_toolchain_checks: std::sync::Mutex<HashMap<String, (Instant, Instant)>>,
     /// Disk budget shared by all workers created by the same daemon pool.
     disk_slot_policy: DiskSlotPolicy,
     /// Until this instant, a worker with no disk capacity sample gets no
@@ -1461,6 +1464,7 @@ impl WorkerState {
             pressure_assessment: RwLock::new(pressure),
             critical_pressure_since: std::sync::Mutex::new(None),
             lost_components: std::sync::Mutex::default(),
+            unanswered_toolchain_checks: std::sync::Mutex::default(),
             disk_slot_policy,
             unmeasured_capacity_hold_until: std::sync::Mutex::new(None),
             disabled_reason: RwLock::new(None),
@@ -1983,6 +1987,10 @@ impl WorkerState {
             };
             *self.capabilities.write().await = capabilities;
             self.lost_components
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.unanswered_toolchain_checks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -3074,6 +3082,40 @@ impl WorkerState {
             .filter(|(_, since)| since.elapsed() <= grace)
             .map(|(component, _)| component.clone())
             .collect()
+    }
+
+    /// Note the outcome of a toolchain check, and tell for how long this worker
+    /// has given no answer about that toolchain. Nobody asks while no build
+    /// needs it, so a series ends once `gap` passes without a check.
+    pub(crate) fn toolchain_unanswered_for(
+        &self,
+        toolchain: &str,
+        answered: bool,
+        gap: Duration,
+    ) -> Duration {
+        let mut open = self
+            .unanswered_toolchain_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        open.retain(|_, (_, last)| last.elapsed() <= gap);
+        if answered {
+            open.remove(toolchain);
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let (since, last) = open.entry(toolchain.to_owned()).or_insert((now, now));
+        *last = now;
+        since.elapsed()
+    }
+
+    /// Make the open series of unanswered toolchain checks look `age` old.
+    #[cfg(test)]
+    pub(crate) fn backdate_unanswered_toolchain_checks(&self, age: Duration) {
+        let mut open = self.unanswered_toolchain_checks.lock().unwrap();
+        assert!(!open.is_empty(), "no unanswered check to backdate");
+        for (since, _) in open.values_mut() {
+            *since = Instant::now().checked_sub(age).unwrap();
+        }
     }
 
     /// Make the components that this worker no longer lists look lost for `age`.

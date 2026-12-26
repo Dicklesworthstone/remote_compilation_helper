@@ -3897,7 +3897,7 @@ async fn handle_select_worker_request_inner(
         ctx: &DaemonContext,
         request: &SelectionRequest,
         default_job_cores: bool,
-        patient: bool,
+        patience: Option<Duration>,
         asks_again: bool,
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
@@ -3958,7 +3958,8 @@ async fn handle_select_worker_request_inner(
                 let wait = waiter.and_then(|claim| ctx.history.queue_wait(claim));
                 let rules = crate::selection::WaitRules {
                     queued: waiter.is_some(),
-                    patient,
+                    patient: patience.is_some(),
+                    wait_limit: patience.unwrap_or_default(),
                     accepts_fewer_slots: wait.is_some_and(|(waited, _)| waited >= LONG_QUEUE_WAIT),
                     accepts_less_ram: wait.is_some_and(|(waited, limit)| {
                         waited >= LONG_RAM_WAIT.min(limit / 5 * 4)
@@ -4360,7 +4361,14 @@ async fn handle_select_worker_request_inner(
     // A build that could run locally does so instead of waiting for its own
     // project's builds or for a worker that went away. One with nowhere else
     // to go, or that asked for a long wait, waits for both.
-    let patient = wait_for_worker && (remote_only || matches!(wait, QueueWait::Batch { .. }));
+    //
+    // The wait is counted from the row's age. A build that a restart sent back
+    // still gets the full wait it asks for now, not only what was left of the
+    // earlier one.
+    let granted_secs = queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let effective_queue_timeout_secs = granted_secs.saturating_add(waited.as_secs());
+    let patience = (wait_for_worker && (remote_only || matches!(wait, QueueWait::Batch { .. })))
+        .then_some(Duration::from_secs(effective_queue_timeout_secs));
     let mut queue_candidates = std::collections::HashSet::new();
     let mut initial = if resumed.is_some() {
         SelectionResponse {
@@ -4374,9 +4382,9 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
-            patient,
+            patience,
             // An impatient one waits as well, but only once it is queued.
-            !patient && (wait_for_worker || asks_again),
+            patience.is_none() && (wait_for_worker || asks_again),
             local_wrapper_id.clone(),
             None,
             &mut queue_candidates,
@@ -4399,10 +4407,6 @@ async fn handle_select_worker_request_inner(
         .clone()
         .unwrap_or_else(|| "<unknown>".to_string());
 
-    // Counted from the row's age. A build that a restart sent back still gets
-    // the full wait it asks for now, not only what was left of the earlier one.
-    let granted_secs = queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
-    let effective_queue_timeout_secs = granted_secs.saturating_add(waited.as_secs());
     let selection_digest =
         queue_selection_digest_with_convergence(&request, wait, convergence_scope)?;
     recover_restart_admission(ctx).await;
@@ -4655,7 +4659,7 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
-            patient,
+            patience,
             false,
             local_wrapper_id.clone(),
             Some(&waiter),
@@ -13683,11 +13687,19 @@ mod tests {
     }
 
     /// bd-bwbpl: a stall of a minute or two on the only worker refused builds
-    /// that had asked to wait, whether they were queued or just arriving.
+    /// that had asked to wait, whether they were queued or just arriving. A job
+    /// that may wait for an hour sits out as long a stall, and one that a
+    /// restart sent back also counts what it had waited before.
     #[tokio::test]
     async fn a_waiting_build_outlasts_recent_critical_pressure() {
-        for (pressure_secs, remote_only) in [(60, true), (60, false), (1_200, true)] {
-            let waits = remote_only && pressure_secs == 60;
+        for (pressure_secs, remote_only, wait_secs, waited_secs, waits) in [
+            (60, true, 30, 0, true),
+            (60, false, 30, 0, false),
+            (1_200, true, 30, 0, false),
+            (1_200, true, 3_600, 0, true),
+            (4_000, true, 3_600, 0, false),
+            (4_000, true, 3_600, 1_200, true),
+        ] {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("only", 4)).await;
             set_test_build_disk(&pool, "only", 100.0).await;
@@ -13706,6 +13718,7 @@ mod tests {
                 "project": "patient",
                 "estimated_cores": 2,
                 "preferred_workers": ["only"],
+                "job_mode": wait_secs > 300,
             }))
             .unwrap();
             let stall = async {
@@ -13729,10 +13742,13 @@ mod tests {
                 request,
                 false,
                 true,
-                Some(30),
+                Some(wait_secs),
                 remote_only,
                 None,
-                false,
+                QueueEntry {
+                    waited: Duration::from_secs(waited_secs),
+                    ..QueueEntry::default()
+                },
                 None,
             );
             let (response, ()) = tokio::join!(waiting, stall);

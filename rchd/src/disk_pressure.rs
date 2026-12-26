@@ -142,6 +142,15 @@ impl Default for PressureAssessment {
 }
 
 impl PressureAssessment {
+    /// Whether this critical pressure ends when the builds behind it do. A full
+    /// disk or `/tmp` stays full until somebody makes room.
+    pub(crate) fn passes_by_itself(&self) -> bool {
+        matches!(
+            self.reason_code.as_str(),
+            "memory_pressure_critical" | "io_stall_critical"
+        )
+    }
+
     /// For human diagnostics only. The protocol reason code remains stable.
     pub(crate) fn reason_with_mount(&self) -> std::borrow::Cow<'_, str> {
         match &self.pressure_mounts_v1.trigger {
