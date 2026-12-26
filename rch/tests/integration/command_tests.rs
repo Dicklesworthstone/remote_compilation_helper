@@ -9501,8 +9501,9 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
 
     use OutputContract::*;
     use serde_json::{Value, json};
-    let cli = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_rch"));
+    let cli_at = |program: &std::path::Path| {
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
@@ -9517,6 +9518,16 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             .current_dir(home);
         cmd
     };
+    let cli = || cli_at(built);
+    // `rch update --verify` checks the programs beside its own. In a build
+    // folder those can come from an earlier build of another version, so that
+    // command runs from a folder where it is alone.
+    let alone = home.join("alone");
+    std::fs::create_dir(&alone).unwrap();
+    let alone = alone.join(built.file_name().unwrap());
+    std::fs::hard_link(built, &alone)
+        .or_else(|_| std::fs::copy(built, &alone).map(drop))
+        .unwrap();
     let discovery = |args: &[&str]| -> Value {
         let out = cli().args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -9621,7 +9632,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         };
         for format in ["json", "toon"] {
             let start = std::time::Instant::now();
-            let mut cmd = cli();
+            let mut cmd = cli_at(if path == "update" { &alone } else { built });
             cmd.arg("--no-self-healing");
             if format == "json" {
                 cmd.arg("--json");
