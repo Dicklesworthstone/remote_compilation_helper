@@ -24,7 +24,7 @@ import {
   SNAPSHOT_COMPRESSION,
   SNAPSHOT_GZIP_LEVEL,
 } from "../tools/envelope.mjs";
-import { expandBuilds, expandHints } from "../tools/llm-view.mjs";
+import { buildLlmView, expandBuilds, expandHints } from "../tools/llm-view.mjs";
 import { snapshotPlaintext } from "../tools/scaling.mjs";
 import {
   allSettledBounded,
@@ -1376,6 +1376,77 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     },
   };
   const viaApi = dispatcherFromProbe("dev-a", sectionsFromApi(api, self));
+
+  // A partial detector can hide a dead hook or a stall even in a full list.
+  const activeRow = (i, fields = {}) => ({
+    id_text: String(30071436022382747n + BigInt(i)), worker_id: "worker-a",
+    detector_hook_alive: true, detector_progress_stale: false, detector_heartbeat_stale: false,
+    ...fields,
+  });
+  const activeViews = (active_builds, extra = {}) => {
+    const daemon = { ...FULL, active_builds, ...extra };
+    const now = 1_787_800_000_000; // Last worker contact in api.metrics.
+    const http = sectionsFromApi({ ...api, status: ok(daemon), conv: ok({ summary: {}, workers: [] }) }, self);
+    const ssh = new Map(http.sections);
+    ssh.set("s", { text: JSON.stringify({ success: true, data: { posture: "remote_ready", daemon } }), rc: 0 });
+    return [http, { sections: ssh }].map((probe) => {
+      const dev = dispatcherFromProbe("dev", probe);
+      const workers = mergeWorkers([dev]);
+      return buildLlmView({
+        generated_at: new Date(now).toISOString(), workers, dispatchers: projectDispatchers([dev], workers),
+        totals: computeTotals(workers, [dev]),
+      }, { view: "full", now });
+    });
+  };
+  const staleProgress = { detector_progress_stale: true };
+  const long = { ...staleProgress, detector_build_age_secs: 1801 };
+  for (const [label, fields, extra] of [
+    ["missing hook", { detector_hook_alive: undefined }],
+    ["malformed hook", { detector_hook_alive: "false" }],
+    ["missing progress", { detector_progress_stale: undefined }],
+    ["missing heartbeat", { ...staleProgress, detector_heartbeat_stale: null, detector_confidence: 0.1 }],
+    ["missing age", { ...staleProgress, detector_confidence: 0.5 }],
+    ["negative age", { ...staleProgress, detector_confidence: 1, detector_build_age_secs: -1 }],
+    ["missing confidence", long],
+    ["out-of-range confidence", { ...long, detector_confidence: 7 }],
+    ["inconsistent total", {}, { active_builds_total: 0 }],
+    ["malformed total", {}, { active_builds_total: "1" }],
+    ["malformed truncation flag", {}, { active_builds_truncated: "yes" }],
+  ]) {
+    chk(`${label} prevents a healthy verdict without inventing a build problem on either transport`,
+      activeViews([activeRow(0, fields)], extra).every((v) =>
+        !v.dev_machines[0].active_complete && v.verdict !== "fleet healthy" &&
+        v.problems.some((p) => p.kind === "dev.active_incomplete") &&
+        !v.problems.some((p) => p.kind.startsWith("build.")) &&
+        !v.next_actions.some((a) => a.run.startsWith("rch cancel "))));
+  }
+  for (const [label, fields, kind] of [
+    ["fresh progress", { detector_heartbeat_stale: null }],
+    ["age at threshold", { ...staleProgress, detector_build_age_secs: 1800 }],
+    ["low confidence", { ...staleProgress, detector_confidence: 0.49 }],
+    ["two stale readings", { ...staleProgress, detector_heartbeat_stale: true }, "build.stalled"],
+    ["long quiet build", { ...long, detector_confidence: 0.5, detector_heartbeat_stale: null }, "build.stalled"],
+    ["dead hook", { detector_hook_alive: false, detector_progress_stale: null }, "build.hook_dead"],
+  ]) {
+    const views = activeViews([activeRow(0, fields)], { active_builds_total: 1, active_builds_truncated: false });
+    chk(`${label} is decisive even with other detector fields missing`,
+      views.every((v) => v.dev_machines[0].active_complete &&
+        (kind ? v.problems.some((p) => p.kind === kind) : v.verdict === "fleet healthy")),
+      JSON.stringify(views.map((v) => v.problems.map((p) => p.kind))));
+  }
+  for (const n of [39, 40, 41, 128]) {
+    const rows = Array.from({ length: n }, (_, i) => activeRow(i));
+    rows[n - 1].detector_hook_alive = null;
+    const dead = rows[n - 2];
+    dead.detector_hook_alive = false;
+    const both = [...activeViews(rows), ...activeViews([...rows].reverse())];
+    chk(`a missing hook reading and a dead hook survive the detail cap in either order (${n} builds)`,
+      both.every((v) => !v.dev_machines[0].active_complete && v.dev_machines[0].active === n &&
+        v.dev_machines[0].active_omitted === Math.max(0, n - 40) && v.summary.problems_critical === 1 &&
+        v.problems.some((p) => p.kind === "dev.active_incomplete") &&
+        v.problems.some((p) => p.kind === "build.hook_dead" && p.target === `dev:${dead.id_text}`)));
+  }
+
   const many = Array.from({ length: 28 }, (_, i) => ({
     project_id: `p${28 - i}`, location: i === 0 ? "Remote" : "Local",
     completed_at: new Date(Date.UTC(2026, 0, 1, 0, 0, 28 - i)).toISOString(),

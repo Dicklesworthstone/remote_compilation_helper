@@ -4283,6 +4283,18 @@ collector checks freshness when it takes the snapshot. A dashboard opened
 ten minutes later still describes that snapshot. Query `/ready` directly
 for a decision that depends on capacity right now.
 
+#### Checking active builds
+
+The fleet dashboard checks every reported active build and shows up to
+40 per dispatcher, with stopped hooks and possible stalls first when
+space runs out. In the agent API, `active_omitted` counts builds without
+detail rows. A dispatcher can have complete detector coverage even when
+some rows are omitted.
+
+If `active_complete` is false, check `rch queue --json` on that dispatcher.
+An incomplete list or a missing reading can leave a build's health unknown.
+The dashboard still reports the stopped hooks and stalls it can identify.
+
 #### Interpreting build locations
 
 Suppose a dispatcher retains 100 completion records and returns 20 in its

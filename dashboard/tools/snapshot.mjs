@@ -1330,6 +1330,18 @@ function markOrphans(admission, rows, details) {
   }
 }
 
+// Each stall condition gets stronger with staler signals, higher confidence
+// and greater age. If even the upper bounds cannot trigger a stall, missing
+// fields cannot change a healthy verdict. Only actual readings reach the wire.
+function possibleStall(detector) {
+  return isStalledBuild({
+    heartbeat_stale: detector.heartbeat_stale ?? true,
+    progress_stale: detector.progress_stale ?? true,
+    confidence: detector.confidence ?? 1,
+    build_age_secs: detector.build_age_secs ?? Number.MAX_SAFE_INTEGER,
+  });
+}
+
 // The daemon enumerates a map, not a severity queue. Count every observation
 // and retain only the worst 40 details. Memory is bounded by the existing
 // worker inventory and the detail limit, even for malformed worker IDs.
@@ -1345,19 +1357,21 @@ function activeBuilds(daemon, workers) {
   const text = (value, limit) => typeof value === "string" ? value.slice(0, limit) : null;
   const flag = (value) => typeof value === "boolean" ? value : null;
   let observed = 0, dead = 0, stalled = 0, unattributed = 0;
-  let complete = Array.isArray(daemon?.active_builds) && daemon.active_builds_truncated !== true;
+  let complete = Array.isArray(daemon?.active_builds) &&
+    (daemon.active_builds_truncated === undefined || daemon.active_builds_truncated === false) &&
+    (reported === undefined || reported === rows.length);
   for (const b of rows) {
     if (!b || typeof b !== "object" || Array.isArray(b)) continue;
+    const confidence = num(b.detector_confidence);
     const detector = {
       hook_alive: flag(b.detector_hook_alive),
       heartbeat_stale: flag(b.detector_heartbeat_stale),
       progress_stale: flag(b.detector_progress_stale),
-      confidence: num(b.detector_confidence),
-      build_age_secs: num(b.detector_build_age_secs),
+      confidence: confidence !== null && confidence >= 0 && confidence <= 1 ? confidence : null,
+      build_age_secs: validCount(b.detector_build_age_secs) ? b.detector_build_age_secs : null,
     };
     const rank = isHookDead(detector) ? 0 : isStalledBuild(detector) ? 1 : 2;
-    if (detector.hook_alive === null && detector.heartbeat_stale === null &&
-        detector.progress_stale === null) complete = false;
+    if (detector.hook_alive === null || (rank === 2 && possibleStall(detector))) complete = false;
     observed++;
     if (rank === 0) dead++;
     if (rank === 1) stalled++;

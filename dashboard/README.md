@@ -480,6 +480,7 @@ fix, are served by `?view=help`:
 | `dev.shim_missing` / `dev.shim_stale` | warn | cargo shim absent, out of date, or shadowed on PATH |
 | `dev.daemon_version_skew` | warn | this box runs a different rch than the fleet |
 | `dev.collection_error` | warn | one probe failed; those columns are **unknown, not fine** |
+| `dev.active_incomplete` | warn | the list of active builds is incomplete, a missing detector reading could change a verdict, or a worker's builds cannot all be attributed |
 | `dev.worker_conflict` | warn or critical | dispatchers disagree on a worker ID's host or SSH user. An offline or critical local reading raises the severity to critical. |
 | `dev.degraded` | warn | partial remote capability for a reason not shared fleet-wide |
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
@@ -487,6 +488,15 @@ fix, are served by `?view=help`:
 | `worker.convergence_drift` | warn | worker missing repos a dev machine's builds need |
 | `build.hook_dead` / `build.stalled` | critical / warn | the daemon reported a stopped hook for an active build, or detected a possible stall |
 | `snapshot.stale` / `snapshot.timestamp_unreadable` | critical | this feed itself |
+
+**Active builds.** The collector checks every reported build before it keeps
+up to 40 details per dev machine. `active_omitted` counts the builds without
+details. Check `active_complete` on the dev machine or
+`builds_running_here_complete` in worker diagnosis to see whether the
+observations suffice. For example, a stopped hook is conclusive even if
+the daemon reports no progress age. A fresh heartbeat alone cannot tell
+you whether the hook is still alive. Use `rch queue --json` on the reporting
+machine to inspect an incomplete reading.
 
 **Build ownership.** In the dev machine drawer or the `diagnose` and `full`
 views, use the row's `inspect` command (`rch jobs show <local_wrapper_id>`)
