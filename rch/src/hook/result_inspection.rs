@@ -97,7 +97,7 @@ fn literal(path: &Path) -> bool {
         .any(|c| b"*?[]{}".contains(c))
 }
 
-fn digest_paths(paths: &[PathBuf]) -> Result<Vec<&Path>> {
+fn digest_paths(paths: &[PathBuf]) -> Result<std::collections::BTreeSet<&Path>> {
     ensure!(
         (1..=MAX_PATHS).contains(&paths.len()),
         "--result-digest requires 1 to 64 files"
@@ -107,7 +107,7 @@ fn digest_paths(paths: &[PathBuf]) -> Result<Vec<&Path>> {
         "--result-digest requires distinct normalized file paths up to 4096 bytes each and 16 KiB total",
     )?;
     let mut previous = None;
-    for path in selected {
+    for &path in &selected {
         ensure!(
             literal(path),
             "--result-digest does not accept glob patterns"
@@ -119,7 +119,7 @@ fn digest_paths(paths: &[PathBuf]) -> Result<Vec<&Path>> {
         );
         previous = Some(path);
     }
-    Ok(refs)
+    Ok(selected)
 }
 
 /// Bound the compact JSON representation before admission. Paths are
@@ -506,16 +506,14 @@ fn inspect_digests_at(
     };
     let mut read = || -> Result<()> {
         ensure!(canonical_wrapper(wrapper), Unavailable::InvalidRequest);
-        let refs = digest_paths(paths).map_err(|_| Unavailable::InvalidRequest)?;
+        let paths = digest_paths(paths).map_err(|_| Unavailable::InvalidRequest)?;
         let owner = recovery_owner::acquire_inspection(&absolute_lease_path(path.to_owned())?)?;
-        // Compare the bounded lease before replaying any publication. Pass
-        // that exact snapshot into project under the same existing gate.
-        let (_, bytes) = owner.inspection_snapshot()?;
-        let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
+        // Check the caller's admission before touching a publication. Keep
+        // this exact descriptor open through replay and the final name check.
+        let snapshot = InspectionSnapshot::read(&owner, wrapper, Unavailable::UnboundHistory)?;
+        let lease = &snapshot.lease;
         ensure!(
-            lease.strict_remote
-                && lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION
-                && lease_bytes_fully_modeled(&bytes, &lease),
+            lease.strict_remote && lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION,
             Unavailable::UnboundHistory
         );
         let id = lease
@@ -557,7 +555,7 @@ fn inspect_digests_at(
         if build.is_none() || worker.is_none() {
             return Ok(());
         }
-        let selected = project(&owner, wrapper, Some(&lease), &refs)?.digests;
+        let selected = lookup(snapshot, paths)?.digests;
         for file in &selected.files {
             if let Membership::Unavailable { reason } = &file.outcome
                 && *reason != Unavailable::DeliveryFailed
@@ -596,6 +594,45 @@ pub(in crate::hook) struct Selection {
     target: Target,
 }
 
+struct InspectionSnapshot<'a> {
+    owner: &'a recovery_owner::RecoveryOwnership,
+    file: File,
+    original: rustix::fs::Stat,
+    bytes: Vec<u8>,
+    lease: DurableJobLease,
+}
+
+impl<'a> InspectionSnapshot<'a> {
+    fn read(
+        owner: &'a recovery_owner::RecoveryOwnership,
+        wrapper: &str,
+        unmodeled: Unavailable,
+    ) -> Result<Self> {
+        let (file, bytes) = owner.inspection_snapshot()?;
+        let original = fstat(&file)?;
+        let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
+        ensure!(lease_bytes_fully_modeled(&bytes, &lease), unmodeled);
+        Ok(Self {
+            owner,
+            file,
+            original,
+            bytes,
+            lease,
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        let (named, latest) = self.owner.inspection_snapshot()?;
+        ensure!(
+            self.bytes == latest
+                && same_entry(&self.original, &fstat(&self.file)?)
+                && same_entry(&self.original, &fstat(&named)?),
+            "lease changed"
+        );
+        self.owner.verify()
+    }
+}
+
 /// Read under the caller's existing gate. A live caller supplies its exact
 /// committed snapshot. Only detached inspection by wrapper has no prior lease.
 pub(in crate::hook) fn project(
@@ -604,24 +641,26 @@ pub(in crate::hook) fn project(
     expected: Option<&DurableJobLease>,
     paths: &[&Path],
 ) -> Result<Selection, Unavailable> {
-    lookup(owner, wrapper, expected, paths).map_err(Unavailable::from_error)
+    let read = || -> Result<Selection> {
+        ensure!(canonical_wrapper(wrapper), Unavailable::InvalidRequest);
+        let paths = selected_paths(paths)?;
+        let snapshot = InspectionSnapshot::read(owner, wrapper, Unavailable::InvalidHistory)?;
+        ensure!(
+            expected.is_none_or(|prior| prior == &snapshot.lease),
+            "changed lease evidence"
+        );
+        lookup(snapshot, paths)
+    };
+    read().map_err(Unavailable::from_error)
 }
 
 fn lookup(
-    owner: &recovery_owner::RecoveryOwnership,
-    wrapper: &str,
-    expected: Option<&DurableJobLease>,
-    paths: &[&Path],
+    snapshot: InspectionSnapshot<'_>,
+    paths: std::collections::BTreeSet<&Path>,
 ) -> Result<Selection> {
-    ensure!(canonical_wrapper(wrapper), Unavailable::InvalidRequest);
-    let paths = selected_paths(paths)?;
-    let (file, bytes) = owner.inspection_snapshot()?;
-    let original = fstat(&file)?;
-    let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
-    ensure!(
-        lease_bytes_fully_modeled(&bytes, &lease) && expected.is_none_or(|prior| prior == &lease),
-        "unmodeled or changed lease evidence"
-    );
+    let owner = snapshot.owner;
+    let lease = &snapshot.lease;
+    let wrapper = lease.identity.local_wrapper_id.as_str();
     ensure!(
         lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION && lease.recovery.is_some(),
         Unavailable::UnboundHistory
@@ -632,7 +671,7 @@ fn lookup(
         "contradictory terminal lease"
     );
     if let Some(release) = &lease.custody_release {
-        release.validate_for(&lease)?;
+        release.validate_for(lease)?;
     }
     let value = lease
         .recovery
@@ -682,7 +721,7 @@ fn lookup(
             && (0..=255).contains(&payload)
             && lease.exit_code == Some(returned)
             && returned == expected_exit
-            && (recipe.initial_job_delivery.is_none() || retained_job_result(&lease).is_some()),
+            && (recipe.initial_job_delivery.is_none() || retained_job_result(lease).is_some()),
         "inconsistent admitted job identity or delivery"
     );
     result_recovery::validate_missing_results(&recipe)?;
@@ -714,12 +753,7 @@ fn lookup(
             .is_none_or(|r| r.payloads == released),
         "custody contradicts publication"
     );
-    let (named, latest) = owner.inspection_snapshot()?;
-    ensure!(
-        bytes == latest && same_entry(&original, &fstat(&named)?),
-        "lease changed"
-    );
-    owner.verify()?;
+    snapshot.verify()?;
     let files = paths
         .into_iter()
         .map(|path| membership(&recipe.phases, path))
@@ -729,7 +763,7 @@ fn lookup(
         wrapper_id: wrapper.to_owned(),
         remote_build_id: recipe.build_id.to_string(),
         worker_id: worker.to_owned(),
-        command_fingerprint: lease.command_fingerprint,
+        command_fingerprint: snapshot.lease.command_fingerprint,
         payload_exit_code: payload,
         wrapper_exit_code: returned,
         delivery: if complete {
@@ -1917,6 +1951,50 @@ mod tests {
         let file = OpenOptions::new().write(true).open(sidecar).unwrap();
         file.write_all_at(b"!", 4).unwrap();
         assert_eq!(query(&lease, "reports/test")["historical"], "invalid");
+    }
+
+    #[test]
+    fn result_inspection_rechecks_the_admitted_lease_after_replay() {
+        for replace in [false, true] {
+            let mut job = owned_job();
+            job.ensure_publication_journal(0).unwrap();
+            job.seal_publication(0).unwrap();
+            job.recipe.phases[0].complete = true;
+            finish(&mut job, false);
+            let path = job.writer.path.clone();
+            let wrapper = job.writer.wrapper_id();
+            drop(job);
+
+            let owner = recovery_owner::acquire_inspection(&path).unwrap();
+            let read =
+                || InspectionSnapshot::read(&owner, &wrapper, Unavailable::UnboundHistory).unwrap();
+            let paths = || selected_paths(&[Path::new("reports/test")]).unwrap();
+            assert!(lookup(read(), paths()).is_ok());
+            let admitted = read();
+            if replace {
+                // A new lease with exactly the same bytes must still fail.
+                let saved = path.with_extension("original");
+                fs::rename(&path, &saved).unwrap();
+                fs::copy(saved, &path).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), admitted.bytes);
+                assert_ne!(path.metadata().unwrap().ino(), admitted.original.st_ino);
+            } else {
+                // Even a semantically equivalent edit on the held inode
+                // changes the observed document.
+                OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b" ")
+                    .unwrap();
+                assert_eq!(path.metadata().unwrap().ino(), admitted.original.st_ino);
+                assert_eq!(owner.read(&wrapper).unwrap(), admitted.lease);
+            }
+            let before = snapshot(path.parent().unwrap());
+            let error = lookup(admitted, paths()).err().expect("lease changed");
+            assert_eq!(error.to_string(), "lease changed");
+            assert_eq!(snapshot(path.parent().unwrap()), before);
+        }
     }
 
     #[test]
