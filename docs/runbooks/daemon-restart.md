@@ -694,6 +694,8 @@ On restart:
 - The daemon gets a new incarnation; credentials from earlier maintenance cannot control it.
 - Worker health states reset to "unknown" (re-probed on first use)
 - Circuit breakers reset to "closed"
+- `rch workers disable` and `rch workers drain` still hold until `rch workers enable`. rchd 2.1.52
+  and older forget a plain drain: drain the worker again after such a daemon has restarted.
 - Build history is preserved (if persisted)
 - Builds in flight. `--drain` waits for them, `--handoff` restarts under them and reports what became
   of each, `--force` restarts without looking.

@@ -21537,6 +21537,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drained_worker_stays_out_after_a_restart_until_it_is_enabled() {
+        use rch_common::bypass_record::AdminDisableStore;
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admin_disables.json");
+        let start = || async {
+            let store = Arc::new(tokio::sync::Mutex::new(
+                AdminDisableStore::try_load(&path).unwrap(),
+            ));
+            let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+            for worker in ["full", "other"] {
+                pool.add_worker(make_test_worker(worker, 8)).await;
+                set_test_build_disk(&pool, worker, 100.0).await;
+            }
+            let mut ctx = make_test_context(pool);
+            ctx.admin_disable_store = Some(store);
+            ctx
+        };
+        let id = WorkerId::new("full");
+        let ctx = start().await;
+        let response = send_socket_request(&ctx, "POST /workers/full/drain\n").await;
+        assert_eq!(response["status"], "ok");
+        assert_eq!(response["new_status"], "drained");
+        drop(ctx);
+
+        let ctx = start().await;
+        let worker = ctx.pool.get(&id).await.unwrap();
+        // Startup counts the builds it took over after it has added the
+        // workers. They finish; nothing new joins them.
+        worker.restore_slots(2).unwrap();
+        ctx.pool.prune_drained().await;
+        assert_eq!(worker.status().await, WorkerStatus::Draining);
+        assert!(!worker.reserve_slots(1).await);
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=any&command=cargo%20test%20--workspace&cores=1&runtime=none"
+        ).unwrap() else { panic!("ordinary placement") };
+        let selected = handle_select_worker_dry_run(&ctx, &request).await;
+        assert_eq!(selected.worker.unwrap().id, WorkerId::new("other"));
+        worker.release_slots(2).await;
+        assert_eq!(worker.status().await, WorkerStatus::Drained);
+
+        assert_eq!(handle_worker_enable(&ctx, &id).await.status, "ok");
+        drop(ctx);
+        let ctx = start().await;
+        let worker = ctx.pool.get(&id).await.unwrap();
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+        assert!(worker.reserve_slots(1).await);
+    }
+
+    #[tokio::test]
+    async fn drain_that_cannot_be_saved_says_so_and_still_stops_new_builds() {
+        use rch_common::bypass_record::AdminDisableStore;
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("a file, not a folder");
+        std::fs::write(&blocked, "").unwrap();
+        let store = Arc::new(tokio::sync::Mutex::new(AdminDisableStore::with_path(
+            blocked.join("admin_disables.json"),
+        )));
+        let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+        pool.add_worker(make_test_worker("full", 8)).await;
+        let mut ctx = make_test_context(pool);
+        ctx.admin_disable_store = Some(store);
+        let id = WorkerId::new("full");
+        let response = handle_worker_drain(&ctx, &id, false).await;
+        assert_eq!(response.status, "error");
+        assert_eq!(response.new_status.as_deref(), Some("drained"));
+        assert!(response.message.unwrap().contains("could not be saved"));
+        assert!(!ctx.pool.get(&id).await.unwrap().reserve_slots(1).await);
+    }
+
+    #[tokio::test]
     async fn test_handle_worker_drain_not_found() {
         let pool = WorkerPool::new();
         let ctx = make_test_context(pool);

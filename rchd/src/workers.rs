@@ -4385,6 +4385,18 @@ impl WorkerPool {
             .is_some_and(|store| store.pinned_only(id.as_str()))
         {
             state.pinned_only.store(true, Ordering::Release);
+        } else if durable
+            .as_ref()
+            .is_some_and(|store| store.drained(id.as_str()))
+        {
+            // Draining, not drained: startup counts the builds it took over
+            // only after this, and a drained worker refuses their connections.
+            // The next cleanup pass ends the drain once no slot is in use.
+            state
+                .lifecycle
+                .write()
+                .await
+                .set_admin(AdminIntent::Draining);
         }
         if self.monitor_connections {
             state.require_connection_probe();
@@ -5121,13 +5133,22 @@ pub async fn handle_worker_drain(
                     expires_unix_ms: None,
                 };
             }
-            if let Some(store) = durable.as_deref_mut()
-                && let Err(error) = store.set_pinned_only(worker_id.as_str(), false)
-            {
-                return refuse(format!("Cannot clear pinned-only routing: {error}"));
-            }
+            let saved = durable
+                .as_deref_mut()
+                .map_or(Ok(()), |store| store.set_drained(worker_id.as_str()));
             worker.drain().await;
             let new_status = worker.status().await;
+            if let Err(error) = saved {
+                // Stop new builds all the same, as a disable does, but do not
+                // promise that this drain survives a restart.
+                return WorkerStateResponse {
+                    new_status: Some(worker_status_label(new_status).to_string()),
+                    ..refuse(format!(
+                        "Worker is {} in this daemon; the drain could not be saved and ends with a restart: {error}",
+                        worker_status_label(new_status),
+                    ))
+                };
+            }
             WorkerStateResponse {
                 status: "ok".to_string(),
                 worker_id: worker_id.to_string(),
@@ -5264,6 +5285,7 @@ pub async fn handle_worker_enable(
             // owned a build. Enable must still clear its durable routing.
             let known_intent = durable.as_ref().is_some_and(|store| {
                 store.pinned_only(worker_id.as_str())
+                    || store.drained(worker_id.as_str())
                     || store.effective_disable(worker_id.as_str()).is_some()
             });
             if historical_slots.is_none() && !known_intent {
@@ -5479,6 +5501,7 @@ pub async fn handle_worker_disable(
             };
             let known_intent = durable.as_ref().is_some_and(|store| {
                 store.pinned_only(worker_id.as_str())
+                    || store.drained(worker_id.as_str())
                     || store.effective_disable(worker_id.as_str()).is_some()
             });
             if historical_slots.is_none() && !known_intent {

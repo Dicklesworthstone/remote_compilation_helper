@@ -1635,9 +1635,10 @@ Each invocation measures a fresh compile. Use 'rch workers compare' for stored S
     /// By default a drained worker completes active builds but refuses new ones,
     /// including jobs that request it by name (RCH_WORKER=<id>): those are
     /// refused, not queued. Use this before maintenance or when you want to
-    /// gracefully stop a worker. Use 'rch workers enable' to resume normal operation.
+    /// gracefully stop a worker. The drain also holds after a daemon restart.
+    /// Use 'rch workers enable' to resume normal operation.
     #[command(after_help = r#"EXAMPLES:
-    rch workers drain css     # Drain worker 'css' (completes active builds)
+    rch workers drain css    # Drain worker 'css' (completes active builds)
 
 The worker will transition: HEALTHY → DRAINING → DRAINED (when jobs finish)
 Use 'rch workers list' to monitor the drain progress.
