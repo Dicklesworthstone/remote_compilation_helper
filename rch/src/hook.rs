@@ -51,11 +51,10 @@ use rch_common::{
     IncidentSource, OutputVisibility, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
     RepoUpdaterAdapterCommand, RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest,
     RepoUpdaterOutputFormat, RequestedWorkerFacts, RequestedWorkerOutcome, RequestedWorkerStatus,
-    RequiredRuntime, SelectedMode, SelectedWorker, SelectionBlocker, SelectionDiagnostics,
-    SelectionReason, SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig,
-    WorkerConfig, WorkerId, build_dependency_closure_plan_with_policy, build_invocation,
-    classify_command, default_socket_path, evaluate_requested_worker, mock,
-    normalize_project_path_with_policy,
+    RequiredRuntime, SelectedMode, SelectedWorker, SelectionBlocker, SelectionReason,
+    SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig, WorkerConfig, WorkerId,
+    build_dependency_closure_plan_with_policy, build_invocation, classify_command,
+    default_socket_path, evaluate_requested_worker, mock, normalize_project_path_with_policy,
     path_topology::PathTopologyPolicy,
     redaction::{redact_path, redact_secrets},
     ui::{
@@ -1433,9 +1432,9 @@ async fn await_restart_admission(
 
 fn requested_worker_outcome(
     requested: &WorkerId,
-    diagnostics: Option<&SelectionDiagnostics>,
+    response: &SelectionResponse,
 ) -> RequestedWorkerOutcome {
-    let Some(diagnostics) = diagnostics else {
+    let Some(diagnostics) = response.diagnostics.as_ref() else {
         return RequestedWorkerOutcome::requested();
     };
     let Some(worker) = diagnostics
@@ -1450,10 +1449,11 @@ fn requested_worker_outcome(
         });
     };
 
-    evaluate_requested_worker(&RequestedWorkerFacts::from_diagnostic(
-        requested.to_string(),
-        worker,
-    ))
+    evaluate_requested_worker(&RequestedWorkerFacts {
+        queue_wait_ended: matches!(&response.reason,
+            SelectionReason::SelectionError(tag) if tag == "queue_timeout"),
+        ..RequestedWorkerFacts::from_diagnostic(requested.to_string(), worker)
+    })
 }
 
 /// A structured requested-worker refusal: the human summary line plus the stable
@@ -1481,7 +1481,7 @@ fn requested_worker_refusal(
 
     let outcomes = requested_workers
         .iter()
-        .map(|worker| requested_worker_outcome(worker, response.diagnostics.as_ref()))
+        .map(|worker| requested_worker_outcome(worker, response))
         .collect::<Vec<_>>();
     let preferred_status = match response.reason {
         SelectionReason::AllWorkersBusy => Some(RequestedWorkerStatus::NoFreeSlots),
@@ -1715,6 +1715,21 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         ""
     };
     SelectionBlocker::describe(&blockers).map(|causes| format!("{lead}: {causes}{advice}"))
+}
+
+/// Why a build got no worker: `reason`, then what stopped each worker, then how
+/// to wait longer if the queue wait ran out.
+fn no_worker_reason(
+    reason: String,
+    response: &SelectionResponse,
+    pinned: bool,
+    job_mode: bool,
+) -> String {
+    let advice = daemon_ipc::longer_wait_advice(&response.reason, job_mode).map(str::to_owned);
+    [selection_blockers(response, pinned), advice]
+        .into_iter()
+        .flatten()
+        .fold(reason, |reason, more| format!("{reason}; {more}"))
 }
 
 fn exit_with_local_fallback(
@@ -2861,19 +2876,25 @@ async fn try_retry_on_bigger_worker(
             fault.failed_worker,
             workers.join(", ")
         ));
-        if let Some(response) = ask(&queue_for, queue_cores, true).await?
-            && (response.worker.is_some() || selection_cancelled_before_start(&response))
-        {
-            let worker_id = response
-                .worker
-                .as_ref()
-                .map(|w| w.id.clone())
-                .unwrap_or_else(|| queue_for[0].clone());
-            budget.attempt = next_attempt;
-            return Ok(RetryWorkerSelection::Selected {
-                response: Box::new(response),
-                worker_id,
-            });
+        if let Some(response) = ask(&queue_for, queue_cores, true).await? {
+            if response.worker.is_some() || selection_cancelled_before_start(&response) {
+                let worker_id = response
+                    .worker
+                    .as_ref()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| queue_for[0].clone());
+                budget.attempt = next_attempt;
+                return Ok(RetryWorkerSelection::Selected {
+                    response: Box::new(response),
+                    worker_id,
+                });
+            }
+            // The build now ends with the refusal before this wait, which says
+            // nothing about the wait or how to make it longer (bd-3v3k1).
+            reporter.summary_critical(&format!(
+                "[RCH] this build got no worker from the queue: {}",
+                no_worker_reason(response.reason.to_string(), &response, false, job_mode)
+            ));
         }
     }
     Ok(if busy_workers.is_empty() {
@@ -7181,16 +7202,11 @@ pub async fn run_exec(
             }
             let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
                 .with_history(&wrapper_id, &attempts);
-            let blockers = selection_blockers(&response, requested_refusal.is_some());
-            let mut reason = requested_refusal
+            let pinned = requested_refusal.is_some();
+            let reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
-            if let Some(blockers) = blockers {
-                reason = format!("{reason}; {blockers}");
-            }
-            if let Some(advice) = daemon_ipc::longer_wait_advice(&response.reason, job) {
-                reason = format!("{reason}; {advice}");
-            }
+            let mut reason = no_worker_reason(reason, &response, pinned, job);
             // Issue #63(c): an explicit --job admission with no admissible
             // worker refuses instead of silently compiling locally on the
             // orchestrator. Preserve the admission retry class through this prefix.
@@ -10398,7 +10414,9 @@ pub(crate) async fn guarded_go_build_for_test(
 #[cfg(test)]
 mod requested_worker_retry_tests {
     use super::*;
-    use rch_common::{WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision};
+    use rch_common::{
+        SelectionDiagnostics, WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision,
+    };
 
     fn diagnostic(
         id: &str,
@@ -10566,6 +10584,40 @@ mod requested_worker_retry_tests {
             SelectionReason::AllWorkersUnreachable.to_string()
         );
         assert!(!details.contains_key("blockers"));
+    }
+
+    /// On hetzner2, 9 of 10 pinned builds refused as busy had waited their full
+    /// time and were told to queue (bd-3v3k1).
+    #[test]
+    fn a_pinned_build_that_waited_is_not_told_to_queue() {
+        let summary = |reason| {
+            let busy = vec![diagnostic("busy", Some(4), 4, 0, "slots.insufficient")];
+            requested_worker_refusal(&[WorkerId::new("busy")], &response(reason, busy))
+                .unwrap()
+                .summary
+        };
+        let waited = summary(SelectionReason::SelectionError("queue_timeout".to_owned()));
+        let at_once = summary(SelectionReason::AllWorkersBusy);
+        for refusal in [&waited, &at_once] {
+            assert!(refusal.contains("no_free_slots"), "{refusal}");
+            assert!(refusal.contains("drop the worker request"), "{refusal}");
+        }
+        assert!(!waited.contains("RCH_QUEUE_WHEN_BUSY"), "{waited}");
+        assert!(at_once.contains("RCH_QUEUE_WHEN_BUSY=1"), "{at_once}");
+    }
+
+    #[test]
+    fn a_wait_in_vain_names_the_workers_that_blocked_it() {
+        let reply = response(
+            SelectionReason::SelectionError("queue_timeout".to_owned()),
+            vec![diagnostic("busy", Some(4), 4, 0, "slots.insufficient")],
+        );
+        for pinned in [true, false] {
+            assert_eq!(
+                no_worker_reason("why".to_owned(), &reply, pinned, true),
+                "why; blocked when the queue wait ended: slots.insufficient (busy)"
+            );
+        }
     }
 
     /// Fifteen workers lacked one Rust target, and the refusal only counted

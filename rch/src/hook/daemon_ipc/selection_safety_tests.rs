@@ -2,6 +2,7 @@
 //! Socket peers script replies; they do not simulate actual worker execution.
 
 use super::*;
+use rch_common::SelectionDiagnostics;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;

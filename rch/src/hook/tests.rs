@@ -12320,7 +12320,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         full: &'static [&'static str],
         /// Id, used and total slots.
         others: &'static [(&'static str, u32, u32)],
-        /// Request, then answer: "busy", "refused" or the placed worker.
+        /// Request, then answer: "busy", "refused", "timeout" (of the queue
+        /// wait) or the placed worker.
         exchanges: &'static [(&'static str, &'static str)],
         /// Worker and attempt number, or `None` when the retry gives up.
         placed: Option<(&'static str, u32)>,
@@ -12472,7 +12473,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             )
         },
         Case {
-            exchanges: &[("refused-a cores=4 wait", "refused")],
+            exchanges: &[("refused-a cores=4 wait", "timeout")],
             ..only_worker("only worker stays full", no_room())
         },
         Case {
@@ -12968,7 +12969,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 let body = if asked == "status" {
                     status.to_string()
                 } else {
-                    let placed = !matches!(*answer, "busy" | "refused");
+                    let placed = !matches!(*answer, "busy" | "refused" | "timeout");
                     serde_json::to_string(&SelectionResponse {
                         worker: placed.then(|| rch_common::SelectedWorker {
                             id: WorkerId::new(*answer),
@@ -12991,6 +12992,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             "refused" => SelectionReason::NoAdmissibleWorkers(
                                 "insufficient_total_slots=1".into(),
                             ),
+                            "timeout" => SelectionReason::SelectionError("queue_timeout".into()),
                             _ => SelectionReason::Success,
                         },
                         diagnostics: None,
@@ -13125,10 +13127,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             (RetryWorkerSelection::Exhausted, None) => {
-                assert!(
-                    case.exchanges.last().is_none_or(|last| last.1 == "refused"),
-                    "{name}"
-                );
+                let last = case.exchanges.last().map_or("refused", |last| last.1);
+                assert!(matches!(last, "refused" | "timeout"), "{name}: {last}");
                 assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             _ => panic!("{name}: unexpected retry outcome"),
@@ -13141,7 +13141,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
 const SAY_RETRIES: &str = "RCH_TEST_SAY_RETRIES";
 
 /// bd-6xt5v: before each wait after a refusal, the client says which worker
-/// refused the build and which ones it waits for.
+/// refused the build and which ones it waits for. If nobody takes the build,
+/// it says how that wait ended and how to wait longer (bd-3v3k1).
 #[cfg(unix)]
 #[test]
 fn a_build_that_waits_after_a_refusal_says_so() {
@@ -13152,6 +13153,8 @@ fn a_build_that_waits_after_a_refusal_says_so() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
         .env(SAY_RETRIES, "1")
+        .env_remove("RCH_DAEMON_RESPONSE_TIMEOUT_SECS")
+        .env_remove("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS")
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
@@ -13168,6 +13171,17 @@ fn a_build_that_waits_after_a_refusal_says_so() {
             "{message}\n{queued}"
         );
     }
+    // One of the cases waits in vain.
+    let ended: Vec<_> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix("[RCH] this build got no worker from the queue: "))
+        .collect();
+    assert_eq!(ended.len(), 1, "{said}");
+    assert!(
+        ended[0].starts_with("selection error: queue_timeout; ")
+            && ended[0].contains("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600"),
+        "{ended:?}"
+    );
 }
 
 #[test]
