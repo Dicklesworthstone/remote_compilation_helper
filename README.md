@@ -67,6 +67,7 @@ rch exec --require-remote -- cargo check --workspace
 | Why two builds land on different workers | [How the daemon chooses a worker](#how-the-daemon-chooses-a-worker) |
 | What survives a disconnected terminal | [Same-identity job recovery](#same-identity-job-recovery) |
 | Did my program fail, or did the output go missing? | [Interpret the receipt](#did-the-command-fail-or-did-its-output-fail-to-arrive) and [check the original job](#reading-a-terminal-job-report) |
+| Did this job publish the report on disk? | [Save the digest](#saving-a-report-digest), [look it up by job](#looking-up-a-published-digest) or [check the current file](#checking-a-single-delivered-job-result) |
 | When a warm worker can skip a compiler invocation | [Worker-local Rust dependency caching](#worker-local-rust-dependency-caching) |
 | What a cache cleanup would actually touch | [Inspecting a RABS store](#inspecting-a-rabs-store) |
 | How to test a small edit in a busy checkout | [Clean Git overlays for shared working trees](#clean-git-overlays-for-shared-working-trees) |
@@ -2312,6 +2313,49 @@ directories are never overwritten. This prepares the worker's directories;
 local result publication still merges into its destination, so use a unique
 `--result-dest` root when the caller also needs a clean result tree.
 
+#### Saving a report digest
+
+Suppose one job publishes `reports/test.json` and the next returns an empty
+`reports/` directory. Both deliveries can succeed, and the first report can
+still be on disk. To see whether a particular run of `./verify.sh` published
+the file, request its BLAKE3 digest in the job receipt.
+
+```bash
+receipt=$(mktemp) || exit 1
+rc=0
+rch --json exec --job --result-dir reports \
+  --result-digest reports/test.json -- ./verify.sh >> "$receipt" || rc=$?
+printf 'RCH exit %s, receipt path %s\n' "$rc" "$receipt"
+jq -e '{outcome, remote_exit_code, result_digests}' "$receipt"
+```
+
+Keep the receipt even if the program fails. A test runner that exits 17
+can still publish a useful report. Check [execution and delivery](#did-the-command-fail-or-did-its-output-fail-to-arrive)
+separately. When `result_digests.status` is `available`, look up the file by
+`relative_path` in `result_digests.files`.
+
+| `historical` | What the job published |
+|---|---|
+| `published` | The file was included. `blake3` holds its lowercase hexadecimal digest. |
+| `absent` | The completed directory omitted this file, even if a copy remains locally. |
+| `unavailable` | The journal cannot establish whether the file was included. Check `reason`. |
+
+If the whole `result_digests` object is missing or its status is `unavailable`,
+the receipt cannot answer the question. An incremental job can publish bytes
+it received in the source upload. Use [fresh result directories](#starting-a-job-with-fresh-result-directories)
+when the worker must start with an empty directory.
+
+Use `--result-digest` on a Unix dispatcher with JSON or TOON output. It
+requires remote execution and conflicts with `--detach`. Repeat it for
+up to 64 distinct files (16 KiB of paths in total). Give each file's exact
+path, including the declared directory, even with `--result-dest`. RCH
+collects the full directories and includes only the selected files in
+`result_digests`. See the [path and receipt limits](docs/extending/integration-hooks.md#saving-selected-file-digests-with-a-job-receipt).
+
+Compare the saved `blake3` value with the output of `b3sum reports/test.json`
+from the destination root. The saved digest remains useful after the
+dispatcher retires its journal.
+
 #### Native Apple jobs
 
 Native Apple commands can use job mode too: direct `xcodebuild` and `xcrun`
@@ -2553,7 +2597,7 @@ although no build of your project is active there. It starts once the other one
 ends. If the wait runs out first, the refusal says that "a build started from
 another machine uses this project's source folder on this worker".
 
-When you already have the wrapper ID, `rch jobs show` reads that dispatcher's
+With just the wrapper ID, `rch jobs show` reads that dispatcher's
 local journal directly. It opens one file even if the directory holds thousands
 of past attempts. It checks the wrapper identity and journal version, observes
 the owner's process identity, and returns immediately without polling either
@@ -2606,6 +2650,44 @@ cannot distinguish retention from a wrong dispatcher or an ID never seen
 there. It establishes nothing about execution or output delivery. Keep the
 saved receipt and check the outputs. Do not retry, forget, release or change
 daemons on the strength of a lookup miss.
+
+#### Looking up a published digest
+
+While the original dispatcher retains the journal, you can ask about any
+file under a declared result directory. This example uses the
+[saved JSON receipt](#saving-a-report-digest) to ask whether the same job
+also published `reports/coverage.json`. One wrapper can span several attempts.
+Use the worker and exact decimal build ID from the original admission.
+
+```bash
+wrapper=$(jq -er '.admission.local_wrapper_id | strings' "$receipt") &&
+build=$(jq -er '.admission.remote_build_id | strings' "$receipt") &&
+worker=$(jq -er '.admission.worker_id | strings' "$receipt") &&
+fingerprint=$(jq -er '.admission.caller_command_fingerprint | strings' "$receipt") &&
+rch --json jobs show "$wrapper" --result-digest reports/coverage.json \
+  --expect-build-id "$build" --expect-worker "$worker" \
+  --expect-command-fingerprint "$fingerprint"
+```
+
+Exit 0 means the admission matched and the dispatcher could read the
+selected history. Read `data.result_digests` using the same fields as the
+execution receipt. An `absent` file is a valid answer. Later local edits
+leave this answer unchanged. Use [`--verify-result`](#checking-a-single-delivered-job-result)
+separately to compare the file on disk.
+
+If the output pipe closed before you saved the receipt, use an independent
+record of that invocation's wrapper, build ID and worker. Supply the command
+fingerprint whenever you have it. Without the expected build ID and worker,
+`jobs show --result-digest` exits 1 and reports `data.observed_admission`
+when available. A matching command line or a recent jobs listing cannot
+establish which attempt you submitted.
+
+An identity mismatch or busy, missing, damaged or unacknowledged history
+also leaves the digest unknown. Check `error.context.reason` and
+`data.guidance` on `RCH-E335`. The lookup reads local history without
+contacting the daemon or worker, recovering the job or extending retention.
+Use `jobs recover` only for confirmed pending delivery of the same wrapper.
+Never rerun a job just to recreate a missing receipt.
 
 #### Checking a single delivered job result
 
@@ -3160,6 +3242,8 @@ Each entry has a `name` and an `enabled` flag. Both client profiles support
 `client-project-id` and `client-rchignore`. Only Unix clients currently enable
 `client-source-transfer`, `client-force-invalidation`, `client-remote-execution`
 and `client-result-delivery`. Forced invalidation also requires a POSIX worker.
+`job-result-digests-v1` covers [selected digests in job receipts](#saving-a-report-digest).
+`job-result-digest-lookup-v1` covers [lookup by saved admission](#looking-up-a-published-digest).
 `client-artifact-manifest` is disabled on both profiles. These flags describe
 the installed binary. Use `rch admit` to check availability for a particular
 command. Discovery works without a worker or daemon.
