@@ -1528,8 +1528,18 @@ fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes
     let original = check("--json", &known, "matched");
     let output = fixture.root.path().join("checkout/reports/test.json");
     fs::write(&output, b"edited").unwrap();
-    let rounded = (30_154_070_756_951_249_u64 as f64).to_string();
+    // A legacy numeric TOON value can reach consumers as either the
+    // represented integer or the shortest round-tripping decimal. Both
+    // describe the same float and neither identifies this admission.
+    let legacy: Value = serde_json::from_str(
+        &toon_rust::toon_to_json("remote_build_id: 30154070756951249\n").unwrap(),
+    )
+    .unwrap();
+    let number = legacy["remote_build_id"].as_f64().unwrap();
+    let rounded = format!("{number:.0}");
+    let shortest = number.to_string();
     assert_eq!(rounded, "30154070756951248");
+    assert_eq!(shortest, "30154070756951250");
     for format in ["--json", "--format=toon"] {
         let full = fs::OpenOptions::new()
             .write(true)
@@ -1551,6 +1561,7 @@ fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes
         let wrong_fp = format!("blake3:{}", "0".repeat(64));
         for mismatch in [
             &["--expect-build-id", &rounded, known[1]][..],
+            &["--expect-build-id", &shortest, known[1]],
             &["--expect-build-id=030154070756951249", known[1]],
             &[known[0], "--expect-worker=worker-b"],
             &[

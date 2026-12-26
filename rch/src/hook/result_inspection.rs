@@ -1528,15 +1528,10 @@ mod tests {
                 job.publish(&format!("result:{scope}")).await.unwrap();
             }
             finish(&mut job, false);
-            // Preserve the staged evidence outside its original location.
-            // Neither normal recovery replay nor any subsequent query may
-            // depend on still being able to enumerate the staging tree.
+            // Ordinary publication retires these stages after sealing.
+            // Require that boundary before testing either reader.
             let stages = [job.stage(0), job.stage(1)];
-            for stage in &stages {
-                let held = stage.with_extension("retained");
-                assert!(!held.try_exists().unwrap());
-                fs::rename(stage, held).unwrap();
-            }
+            assert!(stages.iter().all(|stage| !stage.try_exists().unwrap()));
             let decoded = load_recipe(&job.writer).unwrap();
             assert_eq!(decoded.phases.len(), 2);
             for (index, scope) in ["reports", "other"].iter().enumerate() {
