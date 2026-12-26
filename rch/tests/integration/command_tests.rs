@@ -2234,6 +2234,9 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     let managed = spawn_cargo(true);
     let unmanaged_pid = format!("pid={} ", unmanaged.0.id());
     let managed_pid = format!("pid={} ", managed.0.id());
+    // Under a worker's TMPDIR the path would be too long for any socket, and
+    // that is another error than a missing one.
+    let sockets = rch_common::testing::short_socket_dir();
     let cli = |machine: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
@@ -2243,7 +2246,7 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
             .env("XDG_CONFIG_HOME", temp.path().join("xdg-config"))
             .env("RCH_CONFIG_DIR", &config_dir)
             .env("RCH_STATE_HOME", &state_dir)
-            .env("RCH_SOCKET_PATH", temp.path().join("absent.sock"))
+            .env("RCH_SOCKET_PATH", sockets.path().join("absent.sock"))
             .env("RCH_LOG_LEVEL", "warn")
             .env_remove("RUST_LOG")
             .env_remove("RCH_LOG_FILE")
@@ -2306,7 +2309,6 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     }
     // A reachable service with a malformed response must preserve the same
     // warning. These sockets test protocol errors, not a healthy real daemon.
-    let sockets = rch_common::testing::short_socket_dir();
     for (index, body) in ["not-json", "{\"daemon\":"].into_iter().enumerate() {
         let socket = sockets.path().join(format!("invalid-{index}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
