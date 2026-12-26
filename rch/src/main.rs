@@ -3738,8 +3738,33 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         schema["else"]["if"] = json!({"properties":{"error":{"properties":{
             "code":{"const":ErrorCode::BuildJobResultUnverified.code_string()}
         },"required":["code"]}}});
+        let failed_inspection = json!({"allOf":[inspection,{
+            "properties":{"current":{"not":{"const":"unchanged"}}}
+        }]});
+        #[cfg(unix)]
+        let failed_inspection = {
+            let lookup = hook::digest_lookup_schema();
+            schema["then"]["properties"]["data"]["allOf"] = json!([{
+                "if":{"anyOf":[{"required":["observed_admission"]},{"required":["result_digests"]}]},
+                "then":{"allOf":[lookup,{
+                    "required":["result_digests","observed_admission"],
+                    "properties":{
+                        "reason":{"const":"matched"},
+                        "observed_admission":{"type":"object","properties":{
+                            "terminal_acknowledged":{"const":true}
+                        }},
+                        "result_digests":{"properties":{"status":{"const":"available"}}}
+                    }
+                }]}
+            }]);
+            json!({"oneOf":[failed_inspection,{"allOf":[lookup,{
+                "required":["observed_admission"],
+                "not":{"required":["result_digests"]},
+                "properties":{"reason":{"not":{"const":"matched"}}}
+            }]}]})
+        };
         schema["else"]["then"] = json!({"required":["data"],"properties":{
-            "data":{"allOf":[inspection,{"properties":{"current":{"not":{"const":"unchanged"}}}}]}
+            "data":failed_inspection
         }});
     }
     if path == "jobs" || path.starts_with("jobs ") {
@@ -4446,6 +4471,11 @@ fn build_capabilities_output() -> CapabilitiesOutput {
             FeatureCapability {
                 name: "job-result-digests-v1".to_string(),
                 description: "rch exec --job --result-dir DIR --result-digest DIR/FILE returns selected publication evidence in JSON or TOON".to_string(),
+                enabled: cfg!(unix),
+            },
+            FeatureCapability {
+                name: "job-result-digest-lookup-v1".to_string(),
+                description: "rch jobs show ID --result-digest DIR/FILE compares a saved admission against retained local publication evidence".to_string(),
                 enabled: cfg!(unix),
             },
             FeatureCapability {

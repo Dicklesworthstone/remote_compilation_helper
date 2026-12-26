@@ -9016,13 +9016,22 @@ use remote_result::{
     retryable_runtime_signal, set_machine_output, signal_name, worker_failed_the_command,
 };
 use transfer_orchestration::recovery::result_inspection;
+pub(crate) use transfer_orchestration::recovery::result_inspection::inspect_digests;
 
 pub(crate) fn result_digest_schema() -> serde_json::Value {
+    inspection_schema::<result_inspection::DigestReceipt>()
+}
+
+pub(crate) fn digest_lookup_schema() -> serde_json::Value {
+    inspection_schema::<result_inspection::DigestLookup>()
+}
+
+fn inspection_schema<T: schemars::JsonSchema>() -> serde_json::Value {
     let generator = schemars::generate::SchemaSettings::draft07()
         .for_serialize()
         .with(|s| s.inline_subschemas = true)
         .into_generator();
-    serde_json::json!(generator.into_root_schema_for::<result_inspection::DigestReceipt>())
+    serde_json::json!(generator.into_root_schema_for::<T>())
 }
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster

@@ -28,6 +28,21 @@ pub enum JobsAction {
         /// This reads local evidence only and never replays the job.
         #[arg(long, value_name = "PATH")]
         verify_result: Option<std::path::PathBuf>,
+        /// Read only the original publication digests for these exact paths
+        /// from retained local history. Repeat for up to 64 distinct files.
+        /// Without an independently saved build ID and worker, show only
+        /// the observed identity and exit 1. Never runs or recovers a job.
+        #[arg(long, value_name = "DIR/FILE", conflicts_with = "verify_result")]
+        result_digest: Vec<std::path::PathBuf>,
+        /// Exact decimal admission.remote_build_id string saved by the caller.
+        #[arg(long, value_name = "ID", requires = "result_digest")]
+        expect_build_id: Option<String>,
+        /// Exact admission.worker_id saved for that same attempt.
+        #[arg(long, value_name = "WORKER", requires = "result_digest")]
+        expect_worker: Option<String>,
+        /// Also compare the saved admission.caller_command_fingerprint when known.
+        #[arg(long, value_name = "BLAKE3", requires = "result_digest")]
+        expect_command_fingerprint: Option<String>,
     },
     /// Follow the original wrapper/result, without starting another build
     ///
@@ -1441,6 +1456,31 @@ fn emit_job_history(ctx: &OutputContext, command: &str, data: &Value) -> Result<
 }
 
 #[cfg(unix)]
+fn emit_result_inspection(
+    ctx: &OutputContext,
+    report: &impl serde::Serialize,
+    success: bool,
+    reason: &str,
+    guidance: &str,
+) -> Result<()> {
+    let mut envelope = rch_common::ApiResponse::ok("jobs show", report);
+    if !success {
+        envelope.success = false;
+        envelope.error = Some(
+            rch_common::ApiError::from_code(rch_common::ErrorCode::BuildJobResultUnverified)
+                .with_context("reason", reason)
+                .with_details(guidance),
+        );
+    }
+    emit_envelope(ctx, &envelope)?;
+    if !success {
+        // The single diagnostic envelope already includes the observation.
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
     use crate::hook::DurableLeaseWriter;
     let Some(action) = action else {
@@ -1479,26 +1519,36 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         JobsAction::Show {
             wrapper_id,
             verify_result,
+            result_digest,
+            expect_build_id,
+            expect_worker,
+            expect_command_fingerprint,
         } => {
+            if !result_digest.is_empty() {
+                let report = crate::hook::inspect_digests(
+                    &wrapper_id,
+                    &result_digest,
+                    expect_build_id.as_deref(),
+                    expect_worker.as_deref(),
+                    expect_command_fingerprint.as_deref(),
+                );
+                return emit_result_inspection(
+                    ctx,
+                    &report,
+                    report.matched(),
+                    report.reason,
+                    report.guidance,
+                );
+            }
             if let Some(path) = verify_result {
                 let report = crate::hook::inspect_result(&wrapper_id, &path);
-                let mut envelope = rch_common::ApiResponse::ok("jobs show", &report);
-                if !report.verified() {
-                    envelope.success = false;
-                    envelope.error = Some(
-                        rch_common::ApiError::from_code(
-                            rch_common::ErrorCode::BuildJobResultUnverified,
-                        )
-                        .with_context("reason", report.reason)
-                        .with_details(report.guidance),
-                    );
-                }
-                emit_envelope(ctx, &envelope)?;
-                if !envelope.success {
-                    // The single diagnostic envelope already includes both observations.
-                    std::process::exit(1);
-                }
-                return Ok(());
+                return emit_result_inspection(
+                    ctx,
+                    &report,
+                    report.verified(),
+                    report.reason,
+                    report.guidance,
+                );
             }
             let (_, lease) = DurableLeaseWriter::load_snapshot(&wrapper_id)?;
             // Report the recorded identity even for an unfinished attempt.

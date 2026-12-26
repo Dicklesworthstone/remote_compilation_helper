@@ -252,6 +252,49 @@ plus 512 per file and the JSON-escaped lengths of both path and root for each
 file. Oversized requests fail before selection. Evidence that exceeds the
 limit at runtime is unavailable as a whole.
 
+### Looking up a digest after losing stdout
+
+If you saved the whole receipt, use it directly. After checking the admission
+and delivery as above, compare the selected hash with `b3sum reports/test.json`
+at the actual destination. A later edit can change the bytes there.
+
+If a later reader lost its copy, use the original dispatcher's retained history.
+Check for `job-result-digest-lookup-v1` in `rch --format=json capabilities`.
+For example, a supervisor that saved the original receipt before forwarding
+it to a pipe can read the expected identity from that private copy.
+
+```bash
+wrapper=$(jq -er '.admission.local_wrapper_id' saved.json) &&
+build=$(jq -er '.admission.remote_build_id | strings' saved.json) &&
+worker=$(jq -er '.admission.worker_id' saved.json) &&
+fingerprint=$(jq -er '.admission.caller_command_fingerprint' saved.json) &&
+rch --format=json jobs show "$wrapper" \
+  --expect-build-id "$build" --expect-worker "$worker" \
+  --expect-command-fingerprint "$fingerprint" \
+  --result-digest reports/test.json
+```
+
+Keep the build ID as a decimal string throughout. Converting a number such as
+`30154070756951249` through floating point can select the wrong attempt.
+An independent trusted admission record for the original invocation also
+works. Supply the fingerprint whenever the record includes it.
+
+Exit 0 means the saved identity matched and the selected history was read.
+Check `data.result_digests` exactly as for `exec`, including each file,
+delivery and payload status. A delivered program exit of 102 differs from a
+collection failure after exit 102. The lookup never reads today's output
+files. Use `--verify-result` separately to compare current contents.
+
+If the original pipe failed before anyone saved an identity, a matching
+command, path or recent jobs listing cannot establish which attempt ran.
+With only the wrapper, the same selector returns exit 1 and
+`data.observed_admission` when available. Reconcile this observation with an
+independent record before claiming a match. Without the wrapper, stop.
+Missing, busy, pending, unsupported or contradictory history yields no
+digest. Inspection never contacts a daemon or worker, starts a command,
+recovers a job or extends retention. Use `jobs recover` only for confirmed
+pending delivery of that same wrapper.
+
 ## Reading RCH's state
 
 ### JSON and TOON output

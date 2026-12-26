@@ -1364,8 +1364,17 @@ fn jobs_validator(fixture: &Fixture, action: Option<&str>) -> jsonschema::Valida
 /// Independent v1 wire fixture for the actual CLI reader. Use the original
 /// field order for the binding and pin both checkpoints over the exact bytes.
 fn published_report_fixture() -> Fixture {
-    use std::os::unix::fs::MetadataExt;
     let mut fixture = Fixture::new(true);
+    publish_report(
+        &mut fixture,
+        30_154_070_756_951_249,
+        "0123456789abcdef0123456789abcdef",
+    );
+    fixture
+}
+
+fn publish_report(fixture: &mut Fixture, build: u64, identity: &str) {
+    use std::os::unix::fs::MetadataExt;
     let checkout = fixture.root.path().join("checkout");
     let relative = "reports/test.json";
     let contents = b"private report contents";
@@ -1384,8 +1393,6 @@ fn published_report_fixture() -> Fixture {
         ..WorkerConfig::default()
     };
     let wrapper = &fixture.lease.identity.local_wrapper_id;
-    let build = 30_154_070_756_951_249_u64;
-    let identity = "0123456789abcdef0123456789abcdef";
     let triple = "x86_64-unknown-linux-gnu";
     let authority = json!({
         "version":1,"wrapper_id":wrapper,"build_id":build,"worker":worker,"identity":identity,
@@ -1398,8 +1405,8 @@ fn published_report_fixture() -> Fixture {
     let binding = blake3::hash(&serde_json::to_vec(&authority).unwrap())
         .to_hex()
         .to_string();
-    let name = ".rch-publication-0123456789abcdef0123456789abcdef.journal";
-    let log = dir.join(name);
+    let name = format!(".rch-publication-{identity}.journal");
+    let log = dir.join(&name);
     let mut bytes = Vec::new();
     let mut head = [0_u8; 32];
     let mut checkpoint = |sequence: u64, event: Value| {
@@ -1454,7 +1461,200 @@ fn published_report_fixture() -> Fixture {
     fixture.lease.exit_code = Some(17);
     fixture.lease.acknowledge_terminal(2);
     write_lease(&fixture.lease_path, &fixture.lease);
-    fixture
+}
+
+#[test]
+fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes() {
+    let fixture = published_report_fixture();
+    let validator = jobs_validator(&fixture, Some("show"));
+    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+    let wrapper = &fixture.lease.identity.local_wrapper_id;
+    let expected_hash = blake3::hash(b"private report contents")
+        .to_hex()
+        .to_string();
+    let fingerprint = format!("blake3:{}", blake3::hash(b"payload"));
+    let known = [
+        "--expect-build-id=30154070756951249",
+        "--expect-worker=worker-a",
+    ];
+    let command = |format: &str| {
+        let mut cmd = fixture.jobs_command_with_format(format);
+        cmd.args([
+            "show",
+            wrapper,
+            "--result-digest=reports/test.json",
+            "--result-digest=reports/no",
+        ]);
+        cmd
+    };
+    let check = |format: &str, expected: &[&str], reason: &str| {
+        let output = command(format).args(expected).output().unwrap();
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        let mut doc: Value = if format == "--format=toon" {
+            serde_json::from_str(&toon_rust::toon_to_json(text).unwrap()).unwrap()
+        } else {
+            serde_json::from_str(text).unwrap()
+        };
+        rch_common::testing::normalize_toon_integral_floats(&mut doc);
+        let matched = reason == "matched";
+        assert_eq!(output.status.code(), Some(i32::from(!matched)), "{doc}");
+        assert_eq!(doc["success"], matched, "{doc}");
+        assert_eq!(doc["data"]["reason"], reason, "{doc}");
+        assert!(!text.contains("private") && !text.contains("checkout"));
+        assert!(!text.contains(".journal") && !text.contains("current_blake3"));
+        validator.validate(&doc).unwrap();
+        if matched {
+            let files = &doc["data"]["result_digests"]["files"];
+            assert_eq!(files.as_array().unwrap().len(), 2);
+            assert_eq!(files[0]["historical"], "absent");
+            assert_eq!(files[1]["relative_path"], "reports/test.json");
+            assert_eq!(files[1]["blake3"], expected_hash);
+            assert_eq!(
+                doc["data"]["result_digests"]["remote_build_id"],
+                "30154070756951249"
+            );
+            let mut wrong = doc.clone();
+            wrong["data"]["observed_admission"]["terminal_acknowledged"] = json!(false);
+            assert!(!validator.is_valid(&wrong));
+        } else {
+            assert_eq!(doc["error"]["code"], "RCH-E335");
+            assert_eq!(doc["error"]["context"]["reason"], reason);
+            assert!(doc["data"].get("result_digests").is_none());
+            assert!(!text.contains(&expected_hash) && !text.contains("reports/test.json"));
+        }
+        doc["data"].clone()
+    };
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let original = check("--json", &known, "matched");
+    let output = fixture.root.path().join("checkout/reports/test.json");
+    fs::write(&output, b"edited").unwrap();
+    let rounded = (30_154_070_756_951_249_u64 as f64).to_string();
+    assert_eq!(rounded, "30154070756951248");
+    for format in ["--json", "--format=toon"] {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let broken = command(format).args(known).stdout(full).output().unwrap();
+        assert_eq!(broken.status.code(), Some(1), "{broken:?}");
+        let saved = [
+            known[0],
+            known[1],
+            "--expect-command-fingerprint",
+            &fingerprint,
+        ];
+        assert_eq!(check(format, &saved, "matched"), original);
+        for incomplete in [&known[..0], &known[..1], &known[1..]] {
+            let seen = check(format, incomplete, "identity_required");
+            assert_eq!(seen["observed_admission"], original["observed_admission"]);
+        }
+        let wrong_fp = format!("blake3:{}", "0".repeat(64));
+        for mismatch in [
+            &["--expect-build-id", &rounded, known[1]][..],
+            &["--expect-build-id=030154070756951249", known[1]],
+            &[known[0], "--expect-worker=worker-b"],
+            &[
+                known[0],
+                known[1],
+                "--expect-command-fingerprint",
+                &wrong_fp,
+            ],
+        ] {
+            check(format, mismatch, "identity_mismatch");
+        }
+    }
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+    assert_eq!(fs::read(output).unwrap(), b"edited");
+    let gate = JobJournalGate::try_acquire(&fixture.lease_path)
+        .unwrap()
+        .unwrap();
+    check("--json", &known, "history_busy");
+    drop(gate);
+    let mut pending = fixture.lease.clone();
+    pending.terminal_acknowledged = false;
+    write_lease(&fixture.lease_path, &pending);
+    check("--json", &known, "unacknowledged");
+    let mut wrong_owner = fixture.lease.clone();
+    wrong_owner.identity.local_wrapper_id = JobIdentity::new_local().local_wrapper_id;
+    write_lease(&fixture.lease_path, &wrong_owner);
+    check("--json", &known, "invalid_history");
+    let mut corrupt = fixture.lease.clone();
+    corrupt.recovery.as_mut().unwrap()["phases"][0]["remote"] = json!("/mismatch");
+    write_lease(&fixture.lease_path, &corrupt);
+    check("--json", &known, "invalid_history");
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let lock = fixture.lease_path.with_extension("recovery.lock");
+    fs::rename(&lock, lock.with_extension("retained")).unwrap();
+    check("--json", &known, "history_missing");
+    assert!(!lock.exists());
+    assert!(daemon().is_empty());
+}
+
+#[test]
+fn result_digest_lookup_cannot_discover_a_job_from_a_path_or_a_similar_command() {
+    let mut fixture = published_report_fixture();
+    let original = fixture.lease.clone();
+    let old = &original.identity.local_wrapper_id;
+    fixture.lease.identity = JobIdentity::new_local();
+    fixture.lease_path = fixture
+        .lease_path
+        .with_file_name(format!("{}.json", fixture.lease.identity.local_wrapper_id));
+    publish_report(
+        &mut fixture,
+        30_154_070_756_951_250,
+        "fedcba9876543210fedcba9876543210",
+    );
+    let newer = &fixture.lease.identity.local_wrapper_id;
+    assert_eq!(
+        original.command_fingerprint,
+        fixture.lease.command_fingerprint
+    );
+    assert_ne!(old, newer);
+    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+    // A disconnected consumer has only the path. Do not feed either
+    // oracle ID to this invocation, even though both are known to the test.
+    let selector = "--result-digest=reports/test.json";
+    let lost = fixture
+        .jobs_command()
+        .args(["show", selector])
+        .output()
+        .unwrap();
+    assert!(!lost.status.success());
+    let text = output_text(&lost);
+    assert!(!text.contains(old) && !text.contains(newer));
+    assert!(text.contains("WRAPPER") || text.contains("wrapper"));
+    let only_wrapper = fixture
+        .jobs_command()
+        .args(["show", old, selector])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&only_wrapper.stdout).unwrap();
+    assert_eq!(doc["data"]["reason"], "identity_required");
+    assert_eq!(doc["data"]["observed_admission"]["local_wrapper_id"], *old);
+    assert!(!output_text(&only_wrapper).contains(newer));
+    assert!(doc["data"].get("result_digests").is_none());
+    for args in [
+        &[selector, "--verify-result=reports/test.json"][..],
+        &["--expect-worker=worker-a"],
+        &["--expect-build-id=30154070756951249"],
+        &["--expect-command-fingerprint=unknown"],
+    ] {
+        let output = fixture.command("show", None).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!output_text(&output).contains("result_digests"));
+    }
+    let missing = JobIdentity::new_local().local_wrapper_id;
+    let unknown = fixture
+        .jobs_command()
+        .args(["show", &missing, selector])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(doc["data"]["reason"], "history_missing");
+    assert!(doc["data"]["observed_admission"].is_null());
+    assert!(!output_text(&unknown).contains(old));
+    assert!(!output_text(&unknown).contains(newer));
+    assert!(daemon().is_empty());
 }
 
 #[test]

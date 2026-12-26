@@ -89,21 +89,47 @@ const MAX_DIGEST_BYTES: usize = 96 * 1024;
 const METADATA_RESERVE: usize = 4096;
 const ITEM_RESERVE: usize = 512;
 
+fn literal(path: &Path) -> bool {
+    !path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|c| b"*?[]{}".contains(c))
+}
+
+fn digest_paths(paths: &[PathBuf]) -> Result<Vec<&Path>> {
+    ensure!(
+        (1..=MAX_PATHS).contains(&paths.len()),
+        "--result-digest requires 1 to 64 files"
+    );
+    let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    let selected = selected_paths(&refs).context(
+        "--result-digest requires distinct normalized file paths up to 4096 bytes each and 16 KiB total",
+    )?;
+    let mut previous = None;
+    for path in selected {
+        ensure!(
+            literal(path),
+            "--result-digest does not accept glob patterns"
+        );
+        // Path ordering groups children immediately after their parent.
+        ensure!(
+            previous.is_none_or(|parent: &Path| !path.starts_with(parent)),
+            "--result-digest cannot name both a file and its descendant"
+        );
+        previous = Some(path);
+    }
+    Ok(refs)
+}
+
 /// Bound the compact JSON representation before admission. Paths are
 /// printable ASCII with no backslashes, so only double quotes expand.
 /// Reserve space for both the selected name and its declared scope.
 pub(in crate::hook) fn validate_digest_request(dirs: &[PathBuf], paths: &[PathBuf]) -> Result<()> {
     ensure!(
-        (1..=MAX_PATHS).contains(&dirs.len()) && (1..=MAX_PATHS).contains(&paths.len()),
-        "--result-digest requires 1 to 64 declared directories and 1 to 64 files"
+        (1..=MAX_PATHS).contains(&dirs.len()),
+        "--result-digest requires 1 to 64 declared directories"
     );
-    let literal = |path: &Path| {
-        !path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|c| b"*?[]{}".contains(c))
-    };
     for (i, dir) in dirs.iter().enumerate() {
         ensure!(
             dir.as_os_str().len() <= 4096
@@ -117,27 +143,12 @@ pub(in crate::hook) fn validate_digest_request(dirs: &[PathBuf], paths: &[PathBu
             "--result-digest requires distinct, non-overlapping, literal normalized result directories"
         );
     }
-    let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-    let selected = selected_paths(&refs).context(
-        "--result-digest requires distinct normalized file paths up to 4096 bytes each and 16 KiB total",
-    )?;
     let encoded = |path: &Path| {
         let bytes = path.as_os_str().as_encoded_bytes();
         bytes.len() + bytes.iter().filter(|&&c| c == b'"').count()
     };
     let mut remaining = MAX_DIGEST_BYTES - METADATA_RESERVE;
-    let mut previous = None;
-    for path in selected {
-        ensure!(
-            literal(path),
-            "--result-digest does not accept glob patterns"
-        );
-        // Path ordering groups children immediately after their parent.
-        ensure!(
-            previous.is_none_or(|parent: &Path| !path.starts_with(parent)),
-            "--result-digest cannot name both a file and its descendant"
-        );
-        previous = Some(path);
+    for path in digest_paths(paths)? {
         let dir = dirs
             .iter()
             .find(|dir| path.starts_with(dir) && path != dir.as_path())
@@ -158,6 +169,15 @@ pub(in crate::hook) enum DigestReceipt {
         version: u8,
         reason: Unavailable,
     },
+}
+
+fn available(selected: Digests) -> Result<DigestReceipt, Unavailable> {
+    let result = DigestReceipt::Available(selected);
+    let bytes = serde_json::to_vec(&result).map_err(|_| Unavailable::InvalidHistory)?;
+    if bytes.len() > MAX_DIGEST_BYTES {
+        return Err(Unavailable::HistoryLimit);
+    }
+    Ok(result)
 }
 
 /// Only a terminal, acknowledged attempt may expose membership. Losing a
@@ -202,12 +222,7 @@ pub(in crate::hook) fn receipt(
         {
             return Err(Unavailable::InvalidHistory);
         }
-        let result = DigestReceipt::Available(selected);
-        let bytes = serde_json::to_vec(&result).map_err(|_| Unavailable::InvalidHistory)?;
-        if bytes.len() > MAX_DIGEST_BYTES {
-            return Err(Unavailable::HistoryLimit);
-        }
-        Ok(result)
+        available(selected)
     };
     Some(read().unwrap_or_else(|reason| DigestReceipt::Unavailable { version: 1, reason }))
 }
@@ -365,58 +380,197 @@ pub(super) fn inspect_at(lease_path: &Path, wrapper: &str, relative: &Path) -> R
             }
         }
     };
+    let (state, reason, guidance) = diagnostic(reason);
+    report.refuse(state, reason, guidance);
+    report
+}
+
+fn diagnostic(reason: Unavailable) -> (Historical, &'static str, &'static str) {
     match reason {
-        Unavailable::InvalidRequest => {}
-        Unavailable::HistoryBusy => report.refuse(
+        Unavailable::InvalidRequest => (
+            Historical::Invalid,
+            "invalid_request",
+            "Use the original wrapper ID and a normalized file path including its declared result directory.",
+        ),
+        Unavailable::HistoryBusy => (
             Historical::Unavailable,
             "history_busy",
             "Retry this check when the original wrapper releases its journal.",
         ),
-        Unavailable::HistoryMissing => report.refuse(
+        Unavailable::HistoryMissing => (
             Historical::Unavailable,
             "history_missing",
             "Check the original dispatcher and saved receipt. Missing history leaves publication unknown.",
         ),
-        Unavailable::HistoryLimit => report.refuse(
+        Unavailable::HistoryLimit => (
             Historical::Unavailable,
             "history_limit",
             "History exceeds the inspection budget. Consult the saved receipt.",
         ),
-        Unavailable::InvalidHistory => report.refuse(
+        Unavailable::InvalidHistory => (
             Historical::Invalid,
             "invalid_history",
             "Preserve the journal and check the original dispatcher's version, ownership and delivery evidence.",
         ),
-        Unavailable::UnboundHistory => report.refuse(
+        Unavailable::UnboundHistory => (
             Historical::Unavailable,
             "unbound_history",
             "Use the original receipt. This lease lacks bound job evidence.",
         ),
-        Unavailable::Unacknowledged => report.refuse(
+        Unavailable::Unacknowledged => (
             Historical::Pending,
             "unacknowledged",
-            "Observe the same wrapper with jobs show or attach before verifying delivery.",
+            "Check the same wrapper with jobs show. Only use jobs recover on that wrapper for confirmed pending delivery.",
         ),
-        Unavailable::UndeclaredPath => report.refuse(
+        Unavailable::UndeclaredPath => (
             Historical::Unavailable,
             "undeclared_path",
             "Choose a file under a result directory declared by this job.",
         ),
-        Unavailable::DeliveryFailed => report.refuse(
+        Unavailable::DeliveryFailed => (
             Historical::Unavailable,
             "delivery_failed",
             "The requested directory was unavailable. Check the original delivery receipt.",
         ),
-        Unavailable::IncompletePhase => report.refuse(
+        Unavailable::IncompletePhase => (
             Historical::Pending,
             "incomplete_phase",
             "Inspect the original job's delivery status. Its file set is incomplete.",
         ),
-        Unavailable::NoJournal => report.refuse(
+        Unavailable::NoJournal => (
             Historical::Unavailable,
             "no_journal",
             "Use the saved receipt. Inline progress cannot prove file publication.",
         ),
+    }
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct ObservedAdmission {
+    local_wrapper_id: String,
+    #[schemars(regex(pattern = "^[1-9][0-9]*$"))]
+    remote_build_id: String,
+    worker_id: String,
+    #[schemars(regex(pattern = "^blake3:[0-9a-f]{64}$"))]
+    caller_command_fingerprint: String,
+    terminal_acknowledged: bool,
+}
+
+/// Observing an admission cannot establish that it was the caller's attempt.
+/// A lost stdout stream need not have contained even the wrapper ID.
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct DigestLookup {
+    observed_admission: Option<ObservedAdmission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_digests: Option<DigestReceipt>,
+    pub(crate) reason: &'static str,
+    pub(crate) guidance: &'static str,
+}
+
+impl DigestLookup {
+    pub(crate) fn matched(&self) -> bool {
+        self.result_digests.is_some()
+    }
+}
+
+pub(crate) fn inspect_digests(
+    wrapper: &str,
+    paths: &[PathBuf],
+    build: Option<&str>,
+    worker: Option<&str>,
+    fingerprint: Option<&str>,
+) -> DigestLookup {
+    inspect_digests_at(
+        &durable_lease_path(wrapper),
+        wrapper,
+        paths,
+        build,
+        worker,
+        fingerprint,
+    )
+}
+
+fn inspect_digests_at(
+    path: &Path,
+    wrapper: &str,
+    paths: &[PathBuf],
+    build: Option<&str>,
+    worker: Option<&str>,
+    fingerprint: Option<&str>,
+) -> DigestLookup {
+    let mut report = DigestLookup {
+        observed_admission: None,
+        result_digests: None,
+        reason: "identity_required",
+        guidance: "Reconcile the observed identity with an independent record. Supply the original --expect-build-id and --expect-worker. Never resubmit to recreate a receipt.",
+    };
+    let mut read = || -> Result<()> {
+        ensure!(canonical_wrapper(wrapper), Unavailable::InvalidRequest);
+        let refs = digest_paths(paths).map_err(|_| Unavailable::InvalidRequest)?;
+        let owner = recovery_owner::acquire_inspection(&absolute_lease_path(path.to_owned())?)?;
+        // Compare the bounded lease before replaying any publication. Pass
+        // that exact snapshot into project under the same existing gate.
+        let (_, bytes) = owner.inspection_snapshot()?;
+        let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
+        ensure!(
+            lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION
+                && lease_bytes_fully_modeled(&bytes, &lease),
+            Unavailable::UnboundHistory
+        );
+        let id = lease
+            .identity
+            .remote_build_id
+            .filter(|id| (1..(1_u64 << 63)).contains(id))
+            .ok_or(Unavailable::UnboundHistory)?;
+        let worker_id = lease
+            .worker_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+            .ok_or(Unavailable::UnboundHistory)?;
+        ensure!(
+            worker_id.len() <= METADATA_RESERVE,
+            Unavailable::HistoryLimit
+        );
+        publication_journal::validate_hash(
+            lease
+                .command_fingerprint
+                .strip_prefix("blake3:")
+                .ok_or(Unavailable::UnboundHistory)?,
+        )?;
+        let observed = ObservedAdmission {
+            local_wrapper_id: wrapper.to_owned(),
+            remote_build_id: id.to_string(),
+            worker_id: worker_id.to_owned(),
+            caller_command_fingerprint: lease.command_fingerprint.clone(),
+            terminal_acknowledged: lease.terminal_acknowledged,
+        };
+        let conflict = build.is_some_and(|s| s != observed.remote_build_id)
+            || worker.is_some_and(|s| s != observed.worker_id)
+            || fingerprint.is_some_and(|s| s != observed.caller_command_fingerprint);
+        report.observed_admission = Some(observed);
+        if conflict {
+            report.reason = "identity_mismatch";
+            report.guidance = "The saved admission conflicts with this wrapper. Preserve both records and reconcile them separately. Do not retry the job.";
+            return Ok(());
+        }
+        if build.is_none() || worker.is_none() {
+            return Ok(());
+        }
+        let selected = project(&owner, wrapper, Some(&lease), &refs)?.digests;
+        for file in &selected.files {
+            if let Membership::Unavailable { reason } = &file.outcome
+                && *reason != Unavailable::DeliveryFailed
+            {
+                return Err((*reason).into());
+            }
+        }
+        report.result_digests = Some(available(selected)?);
+        report.reason = "matched";
+        report.guidance = "Check delivery, payload status and every historical file outcome. Use --verify-result separately to compare current bytes.";
+        Ok(())
+    };
+    if let Err(error) = read() {
+        (_, report.reason, report.guidance) = diagnostic(Unavailable::from_error(error));
     }
     report
 }
@@ -907,6 +1061,89 @@ mod tests {
             assert!(short.json_compact(&true).is_err());
         }
         expected
+    }
+
+    #[test]
+    fn result_digest_lookup_repeats_saved_receipt_even_after_exit_102_and_local_edits() {
+        for failed in [false, true] {
+            let mut job = owned_job_with_exit(102, true);
+            let lease_path = job.writer.path.clone();
+            let relative = "reports/test";
+            let local = job.recipe.phases[0].local.join(relative);
+            let mut paths = vec![PathBuf::from(relative)];
+            if failed {
+                let mut missing = job.recipe.phases[0].clone();
+                missing.name = "result:missing".into();
+                missing.result_dir = Some("missing".into());
+                missing.missing_result = Some(
+                    serde_json::from_value(json!({
+                        "directory":"missing","remote_root":missing.remote,"command_exit":102
+                    }))
+                    .unwrap(),
+                );
+                job.recipe.phases.push(missing);
+                paths.push("missing/report".into());
+            }
+            job.recipe.phases[0]
+                .published
+                .insert(relative.into(), blake3::hash(b"seed").to_hex().to_string());
+            job.ensure_publication_journal(0).unwrap();
+            job.seal_publication(0).unwrap();
+            job.recipe.phases[0].complete = true;
+            finish(&mut job, failed);
+            let outcome = if failed {
+                "collection_error"
+            } else {
+                "completed"
+            };
+            // Save a full receipt through both actual encoders before the
+            // short-write check. All expected IDs come from that copy.
+            let saved = check_formats(&terminal_result(
+                &envelope(&job, outcome),
+                failed.then_some(102),
+                &job.writer,
+                &paths,
+            ));
+            drop(job);
+            let admission = &saved["admission"];
+            let wrapper = admission["local_wrapper_id"].as_str().unwrap();
+            let lookup = |build| {
+                inspect_digests_at(
+                    &lease_path,
+                    wrapper,
+                    &paths,
+                    build,
+                    admission["worker_id"].as_str(),
+                    admission["caller_command_fingerprint"].as_str(),
+                )
+            };
+            let before = snapshot(lease_path.parent().unwrap());
+            fs::create_dir_all(local.parent().unwrap()).unwrap();
+            fs::write(&local, b"later job").unwrap();
+            let stale = lookup(Some("40"));
+            assert!(!stale.matched());
+            assert_eq!(stale.reason, "identity_mismatch");
+            let result = lookup(admission["remote_build_id"].as_str());
+            assert!(result.matched(), "{}", result.reason);
+            let data = check_formats(&result);
+            assert_eq!(data["result_digests"], saved["result_digests"]);
+            let facts = &data["result_digests"];
+            assert_eq!(facts["payload_exit_code"], 102);
+            assert_eq!(facts["wrapper_exit_code"], 102);
+            assert_eq!(
+                facts["delivery"],
+                if failed {
+                    "collection_error"
+                } else {
+                    "delivered"
+                }
+            );
+            if failed {
+                assert_eq!(facts["files"][0]["reason"], "delivery_failed");
+            }
+            assert_eq!(query(&lease_path, relative)["current"], "changed");
+            assert_eq!(snapshot(lease_path.parent().unwrap()), before);
+        }
     }
 
     #[test]
