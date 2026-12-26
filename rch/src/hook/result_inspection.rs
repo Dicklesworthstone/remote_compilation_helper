@@ -1528,6 +1528,31 @@ mod tests {
                 job.publish(&format!("result:{scope}")).await.unwrap();
             }
             finish(&mut job, false);
+            // Preserve the staged evidence outside its original location.
+            // Neither normal recovery replay nor any subsequent query may
+            // depend on still being able to enumerate the staging tree.
+            let stages = [job.stage(0), job.stage(1)];
+            for stage in &stages {
+                let held = stage.with_extension("retained");
+                assert!(!held.try_exists().unwrap());
+                fs::rename(stage, held).unwrap();
+            }
+            let decoded = load_recipe(&job.writer).unwrap();
+            assert_eq!(decoded.phases.len(), 2);
+            for (index, scope) in ["reports", "other"].iter().enumerate() {
+                let expected: BTreeMap<_, _> = names
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, name)| published(*i) && Path::new(name).starts_with(scope))
+                    .map(|(i, name)| {
+                        (
+                            PathBuf::from(name),
+                            blake3::hash(payloads[i]).to_hex().to_string(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(decoded.phases[index].published, expected);
+            }
             drop(job);
 
             for tree in 0..27 {
@@ -1577,6 +1602,7 @@ mod tests {
                     }
                 }
             }
+            assert!(stages.iter().all(|stage| !stage.try_exists().unwrap()));
         }
         assert_eq!(queries, 648);
         assert_eq!(current_members, [108, 108, 108]);
