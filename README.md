@@ -3452,6 +3452,13 @@ remote_base = "/data/tmp/rch"
 # retrieval_staging_dir = "/mnt/controller-storage/rch-retrieval"
 # Free-space reserve in addition to the selected uncompressed outputs.
 # retrieval_min_free_bytes = 67108864
+# Folder for the source archive of an isolated build (`--clean-overlay`), which is as large as the
+# checked-out commit. Absolute; unset uses TMPDIR (after v2.1.52). Don't share it between machines
+# unless a file lock taken on one holds on the others: one could remove another's archive.
+# upload_staging_dir = "/mnt/controller-storage/rch-upload"
+# Free bytes this archive must leave there. If it does not fit, the build is refused with exit
+# code 103 and its command does not start (after v2.1.52).
+# upload_min_free_bytes = 10737418240
 # Optional per-attempt source-sync cap. When unset, the default is payload-aware:
 # 30 seconds plus four seconds per MiB, capped at one hour.
 # sync_timeout_ms = 120000

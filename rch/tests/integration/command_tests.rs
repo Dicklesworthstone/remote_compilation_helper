@@ -133,6 +133,12 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         ("transfer.max_transfer_time_ms", "900000", "(none)"),
         ("transfer.ssh_control_persist_secs", "60", "(none)"),
         ("transfer.ssh_server_alive_interval_secs", "0", "(none)"),
+        (
+            "transfer.upload_staging_dir",
+            stage.to_str().unwrap(),
+            "(none)",
+        ),
+        ("transfer.upload_min_free_bytes", "4096", "0"),
     ];
     for (key, value, _) in settings {
         run(&["set", key, value], true);
@@ -144,6 +150,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
     assert_eq!(show["transfer"]["max_transfer_time_ms"], 900_000);
     assert_eq!(show["transfer"]["ssh_control_persist_secs"], 60);
     assert_eq!(show["transfer"]["ssh_server_alive_interval_secs"], 0);
+    assert_eq!(show["transfer"]["upload_staging_dir"], settings[0].1);
+    assert_eq!(show["transfer"]["upload_min_free_bytes"], 4096);
     assert_eq!(show["transfer"]["compression_level"], 7);
     for (key, value, default) in settings {
         let get = run(&["get", "--sources", key], true);
@@ -184,6 +192,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         (settings[2].0, "900s"),
         ("transfer.ssh_control_persist_secs", "forever"),
         ("transfer.ssh_server_alive_interval_secs", "1.5"),
+        ("transfer.upload_staging_dir", "relative"),
+        ("transfer.upload_min_free_bytes", "4 GB"),
     ] {
         run(&["set", key, invalid], false);
         assert_eq!(std::fs::read(&path).unwrap(), saved);

@@ -632,7 +632,7 @@ fn validate_selected_source_symlinks(
 }
 
 fn hash_clean_overlay_selection(
-    archive_file: tempfile::NamedTempFile,
+    archive: impl std::io::Read,
     local_root: &Path,
     overlay_files: &[PathBuf],
     overlay_directories: &[PathBuf],
@@ -646,7 +646,7 @@ fn hash_clean_overlay_selection(
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Read as _;
 
-    let mut archive = tar::Archive::new(archive_file.reopen()?);
+    let mut archive = tar::Archive::new(archive);
     let mut files = BTreeMap::new();
     let mut directories = BTreeSet::new();
     let mut declarations = WorkspaceDeclarations::new();
@@ -905,13 +905,6 @@ async fn capture_clean_overlay_manifest(
         .iter()
         .map(|submodule| (submodule.path.clone(), submodule.base_commit.clone()))
         .collect::<Vec<_>>();
-    let archive = TransferPipeline::create_selected_git_archive(
-        Path::new(&local_root),
-        spec.base_commit(),
-        &selected_submodules,
-        &spec.overlay_deletions,
-    )
-    .await?;
     let hash_root = spec.overlay_root().to_path_buf();
     let declaration_paths = if entry.is_primary && pipeline.dependency_runtime().is_some() {
         rch_common::node_workspace::declaration_paths(
@@ -923,17 +916,23 @@ async fn capture_clean_overlay_manifest(
     } else {
         std::collections::BTreeSet::new()
     };
-    let (files, directories, byte_count, declarations) = tokio::task::spawn_blocking(move || {
-        hash_clean_overlay_selection(
-            archive,
-            &hash_root,
-            &paths,
-            &overlay_directories,
-            &declaration_paths,
+    let (files, directories, byte_count, declarations) =
+        TransferPipeline::read_selected_git_archive(
+            Path::new(&local_root),
+            spec.base_commit(),
+            &selected_submodules,
+            &spec.overlay_deletions,
+            move |archive| {
+                hash_clean_overlay_selection(
+                    archive,
+                    &hash_root,
+                    &paths,
+                    &overlay_directories,
+                    &declaration_paths,
+                )
+            },
         )
-    })
-    .await
-    .context("join clean-overlay source-content hashing")??;
+        .await?;
     spec.verify_overlay_unchanged()?;
     spec.verify_archive_attributes(Path::new(&local_root))
         .await?;
@@ -5258,7 +5257,7 @@ exit "$status"
             .await
             .unwrap();
         let (files, directories, byte_count, declarations) = hash_clean_overlay_selection(
-            archive,
+            archive.reopen().unwrap(),
             &root,
             &[
                 PathBuf::from("src/lib.rs"),

@@ -4464,6 +4464,14 @@ pub struct TransferConfig {
     /// uncompressed output bytes. The preflight never deletes retained data.
     #[serde(default)]
     pub retrieval_min_free_bytes: u64,
+    /// Folder for the source archive that an isolated build (`--clean-overlay`)
+    /// uploads. Unset uses TMPDIR. Must be absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_staging_dir: Option<PathBuf>,
+    /// Free bytes that such an archive must leave in its folder. A build whose
+    /// archive does not fit is refused before anything is sent.
+    #[serde(default)]
+    pub upload_min_free_bytes: u64,
     /// zstd compression level (1-19).
     #[serde(default = "default_compression")]
     pub compression_level: u32,
@@ -4623,6 +4631,8 @@ impl Default for TransferConfig {
         Self {
             retrieval_staging_dir: None,
             retrieval_min_free_bytes: 0,
+            upload_staging_dir: None,
+            upload_min_free_bytes: 0,
             compression_level: 3,
             exclude_patterns: default_excludes(),
             cargo_retrieval_exclude_dirs: Vec::new(),

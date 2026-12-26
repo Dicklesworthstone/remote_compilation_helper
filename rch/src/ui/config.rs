@@ -584,6 +584,8 @@ mod tests {
                 ssh_server_alive_interval_secs: Some(0),
                 retrieval_staging_dir: None,
                 retrieval_min_free_bytes: 0,
+                upload_staging_dir: None,
+                upload_min_free_bytes: 0,
                 compression_level: 6,
                 exclude_patterns: vec!["target".to_string(), "node_modules".to_string()],
                 cargo_retrieval_exclude_dirs: vec!["debug/.wrapper-shims".to_string()],

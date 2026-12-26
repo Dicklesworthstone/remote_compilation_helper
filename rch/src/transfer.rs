@@ -3895,11 +3895,12 @@ fn clean_overlay_archive_owner(name: &str) -> Option<Option<u32>> {
 /// Remove this user's clean-overlay archives and private overlay copies whose
 /// owning process has exited, and untagged archives older than a day. Symlinks,
 /// other directories and other users' files are left alone, and so is anything
-/// whose pid is alive (including a reused one). Returns the archives and their
-/// bytes removed.
+/// whose pid is alive (including a reused one) and any archive its client still
+/// holds locked: that client can run on another machine that shares the folder,
+/// where the pid says nothing. Returns the archives and their bytes removed.
 #[cfg(unix)]
 fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime) -> (usize, u64) {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
@@ -3944,7 +3945,17 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
                     .is_ok_and(|age| age >= LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE)
             }),
         };
-        if orphaned && std::fs::remove_file(entry.path()).is_ok() {
+        if !orphaned {
+            continue;
+        }
+        let Ok(archive) = std::fs::File::options()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(entry.path())
+        else {
+            continue;
+        };
+        if archive.try_lock().is_ok() && std::fs::remove_file(entry.path()).is_ok() {
             files += 1;
             bytes += metadata.len();
         }
@@ -3952,10 +3963,19 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
     (files, bytes)
 }
 
+/// Sweep the folder this client writes to, and the temp folder: overlay copies
+/// always go there, and so did archives before `transfer.upload_staging_dir`.
 #[cfg(unix)]
-async fn reclaim_orphaned_clean_overlay_archives() {
-    let swept = tokio::task::spawn_blocking(|| {
-        sweep_orphaned_clean_overlay_archives(&std::env::temp_dir(), std::time::SystemTime::now())
+async fn reclaim_orphaned_clean_overlay_archives(dir: &Path) {
+    let mut dirs = vec![std::env::temp_dir()];
+    if dirs[0] != dir {
+        dirs.push(dir.to_path_buf());
+    }
+    let swept = tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now();
+        dirs.iter()
+            .map(|dir| sweep_orphaned_clean_overlay_archives(dir, now))
+            .fold((0, 0), |sum, swept| (sum.0 + swept.0, sum.1 + swept.1))
     })
     .await;
     if let Ok((files, bytes)) = swept
@@ -3966,6 +3986,138 @@ async fn reclaim_orphaned_clean_overlay_archives() {
             bytes, "reclaimed clean-overlay archives left by exited rch clients"
         );
     }
+}
+
+/// The folder of an upload archive and the free bytes that must stay there.
+#[cfg(unix)]
+struct UploadRoom {
+    dir: PathBuf,
+    min_free: u64,
+}
+
+#[cfg(unix)]
+impl UploadRoom {
+    /// Fails like a full disk does if `needed` more bytes would reach into the reserve.
+    fn check(&self, needed: u64) -> std::io::Result<()> {
+        let stats = rustix::fs::statvfs(&self.dir)?;
+        let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+        if free >= needed.saturating_add(self.min_free) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "it needs {} more, {} are free and transfer.upload_min_free_bytes keeps {}",
+                crate::status_types::format_bytes(needed),
+                crate::status_types::format_bytes(free),
+                crate::status_types::format_bytes(self.min_free),
+            ),
+        ))
+    }
+}
+
+/// How much of an upload archive is written between two looks at the free space.
+#[cfg(unix)]
+const UPLOAD_ROOM_STEP: u64 = 64 * 1024 * 1024;
+
+/// An upload archive that ends with an error when the room runs out. One look
+/// before the start is not enough: several builds write to the folder at once.
+/// It owns the file, so nothing is written past these looks.
+#[cfg(unix)]
+struct StagedUpload {
+    archive: tempfile::NamedTempFile,
+    room: UploadRoom,
+    /// What the estimate says is still to come.
+    remaining: u64,
+    unchecked: u64,
+}
+
+#[cfg(unix)]
+impl std::io::Write for StagedUpload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.unchecked >= UPLOAD_ROOM_STEP {
+            self.room.check(self.remaining)?;
+            self.unchecked = 0;
+        }
+        let written = self.archive.write(bytes)?;
+        self.unchecked += written as u64;
+        self.remaining = self.remaining.saturating_sub(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.archive.flush()
+    }
+}
+
+/// Estimated size of the tar archive of one commit without these paths; 0 if
+/// git cannot list it. `git archive` then says what is wrong with the commit.
+#[cfg(unix)]
+async fn git_archive_bytes(git_root: &Path, commit: &str, deletions: &[PathBuf]) -> u64 {
+    let mut list = Command::new("git");
+    configure_clean_git_command(&mut list);
+    let listed = list
+        .current_dir(git_root)
+        .args(["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", commit])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await;
+    listed
+        .ok()
+        .filter(|listed| listed.status.success())
+        .and_then(|listed| git_listing_archive_bytes(&listed.stdout, deletions))
+        .unwrap_or(0)
+}
+
+/// Sum up `git ls-tree -r -t -l -z` ("mode type object size<TAB>path") the way
+/// tar stores it: a header and whole 512-byte blocks for every entry.
+#[cfg(unix)]
+fn git_listing_archive_bytes(listing: &[u8], deletions: &[PathBuf]) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const BLOCK: u64 = 512;
+    let deletions: BTreeSet<&Path> = deletions.iter().map(PathBuf::as_path).collect();
+    // The commit id in front, the end mark, and padding to a 10 KiB record.
+    let mut bytes = (2 + 2 + 20) * BLOCK;
+    for entry in listing.split(|byte| *byte == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|byte| *byte == b'\t')?;
+        let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+        let mut folders = Path::new(std::ffi::OsStr::from_bytes(path)).ancestors();
+        if !deletions.is_empty() && folders.any(|folder| deletions.contains(folder)) {
+            continue;
+        }
+        let size = std::str::from_utf8(meta).ok()?.split_whitespace().nth(3)?;
+        // Folders and submodules have no size ("-").
+        let size: u64 = if size == "-" { 0 } else { size.parse().ok()? };
+        // A path too long for the header gets an entry of its own.
+        let name = if path.len() > 100 { 2 * BLOCK } else { 0 };
+        bytes = bytes.checked_add(BLOCK + name + size.checked_next_multiple_of(BLOCK)?)?;
+    }
+    Some(bytes)
+}
+
+/// No room on this machine is the same with every worker, so the build is
+/// refused as not started instead of failing like a broken transfer.
+#[cfg(unix)]
+fn refuse_without_upload_room(error: anyhow::Error, dir: &Path) -> anyhow::Error {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+
+    let full = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| matches!(error.kind(), StorageFull | QuotaExceeded));
+    if !full {
+        return error;
+    }
+    TransferError::TransferSkipped {
+        reason: format!(
+            "no room for the source archive in {}: {error:#}; \
+             set transfer.upload_staging_dir to a folder with more room or free some there",
+            dir.display()
+        ),
+    }
+    .into()
 }
 
 /// Isolate Git reads used to construct a clean-overlay receipt from ambient
@@ -9190,63 +9342,214 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         cmd
     }
 
+    /// Run `git archive` for one commit and hand its output to `read`. What `read` returns counts
+    /// only if git reports success: an archive that breaks off between two entries reads like a
+    /// complete one.
     #[cfg(unix)]
-    async fn create_git_archive(
+    fn with_git_archive<T>(
         git_root: &Path,
         base_commit: &str,
-    ) -> Result<tempfile::NamedTempFile> {
+        read: impl FnOnce(&mut std::process::ChildStdout) -> Result<T>,
+    ) -> Result<T> {
+        use std::io::Read as _;
+        use std::os::unix::process::ExitStatusExt as _;
+
         if !matches!(base_commit.len(), 40 | 64)
             || !base_commit.chars().all(|ch| ch.is_ascii_hexdigit())
         {
             anyhow::bail!("clean-overlay base must be a full hexadecimal commit object ID");
         }
 
-        reclaim_orphaned_clean_overlay_archives().await;
-        // Materialize the immutable archive once locally. Retrying the network
-        // transfer then uses the exact same byte sequence and lets rsync resume
-        // the stable remote partial file with --append-verify.
-        let archive_file = tempfile::Builder::new()
-            .prefix(&clean_overlay_archive_prefix(""))
-            .suffix(".tar")
-            .tempfile()
-            .context("create clean-overlay archive file")?;
         let mut archive = Command::new("git");
         configure_clean_git_command(&mut archive);
         archive
             .current_dir(git_root)
             .arg("archive")
             .arg("--format=tar")
-            .arg("--output")
-            .arg(archive_file.path())
             .arg(base_commit)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let archive_output = archive
-            .output()
-            .await
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = archive
+            .into_std()
+            .spawn()
             .with_context(|| format!("run git archive for {base_commit}"))?;
-        if !archive_output.status.success() {
+        let mut stdout = child.stdout.take().context("open git archive output")?;
+        let mut stderr = child.stderr.take().context("open git archive messages")?;
+        let git = &mut child;
+        // The output moves into the closure, so git ends even if `read` panics.
+        let (outcome, messages) = std::thread::scope(move |scope| {
+            let messages = scope.spawn(move || {
+                let mut text = Vec::new();
+                let _ = stderr.read_to_end(&mut text);
+                text
+            });
+            let outcome = read(&mut stdout).and_then(|value| {
+                // A tar reader stops at the end mark; git still writes its padding.
+                std::io::copy(&mut stdout, &mut std::io::sink())?;
+                Ok(value)
+            });
+            if outcome.is_err() {
+                let _ = git.kill();
+            }
+            // Before the join: if `git` is a wrapper script, the real git survives the kill, and
+            // only the closed pipe ends it and its messages.
+            drop(stdout);
+            (outcome, messages.join().unwrap_or_default())
+        });
+        let status = child.wait().context("wait for git archive")?;
+        let stopped_here = outcome.is_err() && status.signal() == Some(9);
+        if !status.success() && !stopped_here {
             anyhow::bail!(
                 "git archive failed for {base_commit}: {}",
-                String::from_utf8_lossy(&archive_output.stderr).trim()
+                String::from_utf8_lossy(&messages).trim()
             );
         }
-        Ok(archive_file)
+        outcome
     }
 
-    /// Compose archives from the selected commit of every initialized
-    /// submodule. Reading the object databases preserves pinned bytes even
-    /// when a worktree is dirty or checked out at a different revision.
-    /// The one completed archive is then reused unchanged by transport retries.
+    /// Read the selected archive without storing it. A source receipt reads every byte for each of
+    /// its checks, before the upload and after it, and used to write the whole repository into the
+    /// temp folder every time (bd-ovst2).
     #[cfg(unix)]
+    pub(crate) async fn read_selected_git_archive<T: Send + 'static>(
+        git_root: &Path,
+        base_commit: &str,
+        submodules: &[(PathBuf, String)],
+        deletions: &[PathBuf],
+        read: impl FnOnce(&mut std::io::PipeReader) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (git_root, base_commit) = (git_root.to_path_buf(), base_commit.to_owned());
+        let (submodules, deletions) = (submodules.to_vec(), deletions.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let (mut archive, mut out) = std::io::pipe().context("open a pipe for git archive")?;
+            // Both ends move, so neither side waits for one that has ended or panicked.
+            std::thread::scope(move |scope| {
+                let written = scope.spawn(move || {
+                    Self::write_selected_git_archive(
+                        &git_root,
+                        &base_commit,
+                        &submodules,
+                        &deletions,
+                        &mut out,
+                    )
+                });
+                let outcome = read(&mut archive);
+                std::io::copy(&mut archive, &mut std::io::sink())?;
+                // First what went wrong with the archive: a broken one also reads badly.
+                written
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("writing the git archive panicked")))?;
+                outcome
+            })
+        })
+        .await
+        .context("read selected Git archive")?
+    }
+
+    /// Write the archive this pipeline uploads. It is written once: transport retries then send
+    /// the exact same bytes, and rsync resumes the partial remote file with `--append-verify`.
+    /// It can be several GiB, so it goes where the configuration says and leaves the configured
+    /// reserve free (bd-ovst2).
+    #[cfg(unix)]
+    async fn stage_git_archive(
+        &self,
+        git_root: &Path,
+        base_commit: &str,
+        submodules: &[(PathBuf, String)],
+        deletions: &[PathBuf],
+    ) -> Result<tempfile::NamedTempFile> {
+        let configured = self.transfer_config.upload_staging_dir.clone();
+        if let Some(dir) = configured.as_ref().filter(|dir| !dir.is_absolute()) {
+            return Err(TransferError::TransferSkipped {
+                reason: format!(
+                    "transfer.upload_staging_dir must be absolute, not {}",
+                    dir.display()
+                ),
+            }
+            .into());
+        }
+        let dir = configured.unwrap_or_else(std::env::temp_dir);
+        let room = UploadRoom {
+            dir: dir.clone(),
+            min_free: self.transfer_config.upload_min_free_bytes,
+        };
+        reclaim_orphaned_clean_overlay_archives(&dir).await;
+        let mut bytes = git_archive_bytes(git_root, base_commit, deletions).await;
+        for (path, commit) in submodules {
+            let part = git_archive_bytes(&git_root.join(path), commit, &[]).await;
+            bytes = bytes.saturating_add(part);
+        }
+        let stage = async {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create the upload folder {}", dir.display()))?;
+            room.check(bytes)?;
+            let archive = tempfile::Builder::new()
+                .prefix(&clean_overlay_archive_prefix(""))
+                .suffix(".tar")
+                .tempfile_in(&dir)
+                .context("create clean-overlay archive file")?;
+            // Tells the sweep of another machine that this client lives. Some network mounts keep
+            // locks to one machine; the README says not to share such a folder.
+            let _ = archive.as_file().lock();
+            let mut out = StagedUpload {
+                archive,
+                room,
+                remaining: bytes,
+                unchecked: 0,
+            };
+            let (git_root, base_commit) = (git_root.to_path_buf(), base_commit.to_owned());
+            let (submodules, deletions) = (submodules.to_vec(), deletions.to_vec());
+            tokio::task::spawn_blocking(move || {
+                Self::write_selected_git_archive(
+                    &git_root,
+                    &base_commit,
+                    &submodules,
+                    &deletions,
+                    &mut out,
+                )?;
+                Ok::<_, anyhow::Error>(out.archive)
+            })
+            .await
+            .context("write selected Git archive")?
+        };
+        stage
+            .await
+            .map_err(|error| refuse_without_upload_room(error, &dir))
+    }
+
+    /// The selected archive as a file, for tests that look into it.
+    #[cfg(all(test, unix))]
     pub(crate) async fn create_selected_git_archive(
         git_root: &Path,
         base_commit: &str,
         submodules: &[(PathBuf, String)],
         deletions: &[PathBuf],
     ) -> Result<tempfile::NamedTempFile> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        Self::write_selected_git_archive(
+            git_root,
+            base_commit,
+            submodules,
+            deletions,
+            file.as_file_mut(),
+        )?;
+        Ok(file)
+    }
+
+    /// Write one archive of the selected commit and of the pinned commit of every initialized
+    /// submodule. Reading the object databases preserves pinned bytes even
+    /// when a worktree is dirty or checked out at a different revision.
+    #[cfg(unix)]
+    fn write_selected_git_archive(
+        git_root: &Path,
+        base_commit: &str,
+        submodules: &[(PathBuf, String)],
+        deletions: &[PathBuf],
+        out: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        use std::io::Write as _;
+
         validate_clean_overlay_deletions(deletions)?;
         for deletion in deletions {
             anyhow::ensure!(
@@ -9256,12 +9559,14 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 "clean-overlay deletion overlaps a selected submodule"
             );
         }
-        let base = Self::create_git_archive(git_root, base_commit).await?;
         if submodules.is_empty() && deletions.is_empty() {
-            return Ok(base);
+            return Self::with_git_archive(git_root, base_commit, |archive| {
+                let mut out = std::io::BufWriter::with_capacity(1 << 17, out);
+                std::io::copy(archive, &mut out)?;
+                Ok(out.flush()?)
+            });
         }
-        let deletions = deletions.to_vec();
-        let mut archives = vec![(PathBuf::new(), base)];
+        let mut sources = vec![(PathBuf::new(), git_root.to_path_buf(), base_commit)];
         for (path, commit) in submodules {
             anyhow::ensure!(
                 !path.as_os_str().is_empty()
@@ -9270,104 +9575,90 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                         .all(|part| matches!(part, std::path::Component::Normal(_))),
                 "submodule archive prefix must be repository-relative"
             );
-            archives.push((
-                path.clone(),
-                Self::create_git_archive(&git_root.join(path), commit).await?,
-            ));
+            sources.push((path.clone(), git_root.join(path), commit));
         }
-        tokio::task::spawn_blocking(move || {
-            use std::io::Write as _;
-
-            let mut combined = tempfile::Builder::new()
-                .prefix(&clean_overlay_archive_prefix("submodules-"))
-                .suffix(".tar")
-                .tempfile()
-                .context("create composed Git archive")?;
-            {
-                let mut builder =
-                    tar::Builder::new(std::io::BufWriter::new(combined.as_file_mut()));
-                let mut prefixes = std::collections::BTreeMap::new();
-                let mut entry_kinds = std::collections::BTreeMap::new();
-                let mut deleted_files = std::collections::BTreeSet::new();
-                for (prefix, source) in archives {
-                    let mut archive = tar::Archive::new(source.reopen()?);
-                    for entry in archive.entries()? {
-                        let mut entry = entry?;
-                        let entry_type = entry.header().entry_type();
-                        // Git's global PAX header records the individual
-                        // commit. The execution receipt binds all commits;
-                        // propagating each global header would leave only the
-                        // last repository's comment on the combined archive.
-                        if entry_type.is_pax_global_extensions() {
-                            continue;
-                        }
-                        anyhow::ensure!(
-                            entry_type.is_file() || entry_type.is_dir() || entry_type.is_symlink(),
-                            "unsupported Git archive entry type"
-                        );
-                        let relative = entry.path()?.into_owned();
-                        anyhow::ensure!(
-                            relative
-                                .components()
-                                .all(|part| matches!(part, std::path::Component::Normal(_))),
-                            "Git archive entry escapes its selected repository"
-                        );
-                        let path = prefix.join(relative);
-                        let mut component_path = PathBuf::new();
-                        for component in path.components() {
-                            component_path.push(component.as_os_str());
-                            if let Some(existing) = prefixes.insert(
-                                component_path.to_string_lossy().to_ascii_lowercase(),
-                                component_path.clone(),
-                            ) {
-                                anyhow::ensure!(
-                                    existing == component_path,
-                                    "selected Git archives contain case-aliased paths"
-                                );
-                            }
-                        }
-                        if let Some(was_directory) =
-                            entry_kinds.insert(path.clone(), entry_type.is_dir())
-                        {
+        let mut builder = tar::Builder::new(std::io::BufWriter::new(out));
+        let mut prefixes = std::collections::BTreeMap::new();
+        let mut entry_kinds = std::collections::BTreeMap::new();
+        let mut deleted_files = std::collections::BTreeSet::new();
+        for (prefix, root, commit) in sources {
+            Self::with_git_archive(&root, commit, |source| {
+                let mut archive = tar::Archive::new(source);
+                for entry in archive.entries()? {
+                    let mut entry = entry?;
+                    let entry_type = entry.header().entry_type();
+                    // Git's global PAX header records the individual
+                    // commit. The execution receipt binds all commits;
+                    // propagating each global header would leave only the
+                    // last repository's comment on the combined archive.
+                    if entry_type.is_pax_global_extensions() {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        entry_type.is_file() || entry_type.is_dir() || entry_type.is_symlink(),
+                        "unsupported Git archive entry type"
+                    );
+                    let relative = entry.path()?.into_owned();
+                    anyhow::ensure!(
+                        relative
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_))),
+                        "Git archive entry escapes its selected repository"
+                    );
+                    let path = prefix.join(relative);
+                    let mut component_path = PathBuf::new();
+                    for component in path.components() {
+                        component_path.push(component.as_os_str());
+                        if let Some(existing) = prefixes.insert(
+                            component_path.to_string_lossy().to_ascii_lowercase(),
+                            component_path.clone(),
+                        ) {
                             anyhow::ensure!(
-                                was_directory && entry_type.is_dir(),
-                                "selected Git archives contain overlapping files"
+                                existing == component_path,
+                                "selected Git archives contain case-aliased paths"
                             );
-                        }
-                        if let Some(index) = clean_overlay_deletion_index(&deletions, &path) {
-                            anyhow::ensure!(
-                                entry_type.is_file() || entry_type.is_dir(),
-                                "clean-overlay deletion cannot remove a selected symlink"
-                            );
-                            if entry_type.is_file() {
-                                deleted_files.insert(index);
-                            }
-                            continue;
-                        }
-                        let mut header = entry.header().clone();
-                        header.set_size(entry.size());
-                        if entry_type.is_symlink() {
-                            let target = entry
-                                .link_name()?
-                                .context("Git archive symlink is missing its target")?
-                                .into_owned();
-                            builder.append_link(&mut header, path, target)?;
-                        } else {
-                            builder.append_data(&mut header, path, &mut entry)?;
                         }
                     }
+                    if let Some(was_directory) =
+                        entry_kinds.insert(path.clone(), entry_type.is_dir())
+                    {
+                        anyhow::ensure!(
+                            was_directory && entry_type.is_dir(),
+                            "selected Git archives contain overlapping files"
+                        );
+                    }
+                    if let Some(index) = clean_overlay_deletion_index(deletions, &path) {
+                        anyhow::ensure!(
+                            entry_type.is_file() || entry_type.is_dir(),
+                            "clean-overlay deletion cannot remove a selected symlink"
+                        );
+                        if entry_type.is_file() {
+                            deleted_files.insert(index);
+                        }
+                        continue;
+                    }
+                    let mut header = entry.header().clone();
+                    header.set_size(entry.size());
+                    if entry_type.is_symlink() {
+                        let target = entry
+                            .link_name()?
+                            .context("Git archive symlink is missing its target")?
+                            .into_owned();
+                        builder.append_link(&mut header, path, target)?;
+                    } else {
+                        builder.append_data(&mut header, path, &mut entry)?;
+                    }
                 }
-                anyhow::ensure!(
-                    deleted_files.len() == deletions.len(),
-                    "clean-overlay deletion does not name a tracked file or subtree in its selected archive"
-                );
-                builder.finish()?;
-                builder.get_mut().flush()?;
-            }
-            Ok(combined)
-        })
-        .await
-        .context("compose selected Git archives")?
+                Ok(())
+            })?;
+        }
+        anyhow::ensure!(
+            deleted_files.len() == deletions.len(),
+            "clean-overlay deletion does not name a tracked file or subtree in its selected archive"
+        );
+        builder.finish()?;
+        builder.get_mut().flush()?;
+        Ok(())
     }
 
     /// Unpack the uploaded Git base into its own source root, run `publish` (the archive cache's
@@ -9414,8 +9705,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 }],
             });
         }
-        let archive_file =
-            Self::create_selected_git_archive(git_root, base_commit, submodules, deletions).await?;
+        let archive_file = self
+            .stage_git_archive(git_root, base_commit, submodules, deletions)
+            .await?;
         let archive_path = archive_file.path().to_path_buf();
         let payload_bytes = archive_file
             .as_file()
@@ -13493,7 +13785,11 @@ mod tests {
             write("rch-clean-overlay-NEWdef.tar"),
             write(&format!("rch-clean-overlay-{dead}-m4N5o6.tar.partial")),
             write(&format!("other-{dead}-p7Q8r9.tar")),
+            write(&format!("rch-clean-overlay-{dead}-e1F2g3.tar")),
         ];
+        // The last one belongs to a client on another machine.
+        let uploading = std::fs::File::open(&kept[5]).unwrap();
+        uploading.lock().unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
         std::fs::File::options()
             .write(true)
@@ -21649,6 +21945,306 @@ Number of files transferred: 42
             std::fs::read_link(root.join("source-link")).unwrap(),
             Path::new("keep.txt")
         );
+    }
+
+    #[cfg(unix)]
+    async fn fixture_git(root: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        configure_clean_git_command(&mut command);
+        let output = command
+            .current_dir(root)
+            .args(["-c", "user.name=Fixture"])
+            .args(["-c", "user.email=fixture@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// bd-ovst2: a 5 GB archive went to the system temp folder without a look
+    /// at the room there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_archive_goes_to_the_configured_folder_or_is_refused_without_room() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let directory = tempfile::tempdir().unwrap();
+        let base = archive_upload_disk_git_fixture(directory.path()).await;
+        let sent = directory.path().join("sent-path");
+        let mut pipeline = source_upload_disk_fixture(
+            directory.path(),
+            &format!(
+                "while [ \"$#\" -gt 2 ]; do shift; done\nprintf %s \"$1\" > {}\nexit 11",
+                escape(sent.to_string_lossy()),
+            ),
+        );
+        let stage = directory.path().join("not there/yet");
+        pipeline.transfer_config.upload_staging_dir = Some(stage.clone());
+        let worker = estimate_test_worker();
+        let left = || std::fs::read_dir(&stage).unwrap().count();
+        pipeline
+            .materialize_git_archive(&worker, directory.path(), &base, &[], &[])
+            .await
+            .unwrap_err();
+        let path = std::fs::read_to_string(&sent).unwrap();
+        assert_eq!(Path::new(&path).parent(), Some(stage.as_path()), "{path}");
+        assert_eq!(left(), 0, "the archive goes when its upload has ended");
+
+        // The next client also clears what a killed one left in that folder.
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let orphan = format!("rch-clean-overlay-{}-a1B2c3.tar", exited.id());
+        std::fs::write(stage.join(orphan), b"archive").unwrap();
+        std::fs::rename(&sent, directory.path().join("first-sent-path")).unwrap();
+        pipeline.transfer_config.upload_min_free_bytes = u64::MAX;
+        let error = pipeline
+            .materialize_git_archive(&worker, directory.path(), &base, &[], &[])
+            .await
+            .unwrap_err()
+            .context("clean-overlay base transfer failed before remote Cargo execution");
+        let refusal = |error: anyhow::Error| match error.downcast_ref::<TransferError>() {
+            Some(TransferError::TransferSkipped { reason }) => reason.clone(),
+            _ => panic!("no room here is a refusal: {error:#}"),
+        };
+        let reason = refusal(error);
+        for part in [
+            stage.to_str().unwrap(),
+            "it needs 13.0 KB more",
+            "transfer.upload_min_free_bytes keeps",
+            "set transfer.upload_staging_dir",
+        ] {
+            assert!(reason.contains(part), "{part} is missing: {reason}");
+        }
+        assert_eq!(left(), 0);
+
+        // Taken literally this would be a folder named "~" in the project.
+        pipeline.transfer_config.upload_staging_dir = Some(PathBuf::from("~/rch-upload"));
+        pipeline.transfer_config.upload_min_free_bytes = 0;
+        let error = pipeline
+            .materialize_git_archive(&worker, directory.path(), &base, &[], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(error),
+            "transfer.upload_staging_dir must be absolute, not ~/rch-upload"
+        );
+        assert!(!sent.exists(), "nothing is sent");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_archive_estimate_and_receipt_match_the_uploaded_bytes() {
+        let _guard = test_guard!();
+        let (root, _) = clean_overlay_deletion_archive_fixture().await;
+        let deep = format!("{}/{}/{}", "a".repeat(90), "b".repeat(90), "c".repeat(90));
+        for (name, size) in [
+            ("empty", 0),
+            ("one-block", 512),
+            ("two-blocks", 513),
+            ("larger-than-a-pipe", 300_000),
+            (deep.as_str(), 7),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![b'x'; size]).unwrap();
+        }
+        fixture_git(&root, &["add", "--all"]).await;
+        fixture_git(&root, &["commit", "--quiet", "-m", "sizes"]).await;
+        let head = fixture_git(&root, &["rev-parse", "HEAD"]).await;
+
+        let module = root.join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("lib.rs"), vec![b'y'; 20_000]).unwrap();
+        fixture_git(&module, &["init", "--quiet"]).await;
+        fixture_git(&module, &["add", "--all"]).await;
+        fixture_git(&module, &["commit", "--quiet", "-m", "module"]).await;
+        let pinned = fixture_git(&module, &["rev-parse", "HEAD"]).await;
+
+        assert_eq!(git_archive_bytes(&root, &"0".repeat(40), &[]).await, 0);
+        let ends = 24 * 512;
+        for (listing, bytes) in [
+            ("", Some(ends)),
+            ("040000 tree 1a       -\tsrc\0", Some(ends + 512)),
+            ("100644 blob 1a     513\tsrc/a b\0", Some(ends + 3 * 512)),
+            ("100644 blob 1a 5180000000\tx\0", Some(ends + 5_180_000_768)),
+            ("040000 tree 1a       -\tgone\0", Some(ends)),
+            ("100644 blob 1a     513\tgone/a b\0", Some(ends)),
+            ("100644 blob 1a       0\tgone.rs\0", Some(ends + 512)),
+            ("100644 blob 1a\tx\0", None),
+        ] {
+            assert_eq!(
+                git_listing_archive_bytes(listing.as_bytes(), &[PathBuf::from("gone")]),
+                bytes,
+                "{listing:?}"
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut pipeline = source_upload_disk_fixture(directory.path(), "exit 11");
+        pipeline.transfer_config.upload_staging_dir = Some(directory.path().join("stage"));
+        for (modules, deletions) in [
+            (vec![], vec![]),
+            (vec![], vec![PathBuf::from("src/old")]),
+            (vec![(PathBuf::from("module"), pinned)], vec![]),
+        ] {
+            let uploaded = pipeline
+                .stage_git_archive(&root, &head, &modules, &deletions)
+                .await
+                .unwrap();
+            // Another machine that shares the folder sees that it is in use.
+            assert!(uploaded.reopen().unwrap().try_lock().is_err());
+            let real = uploaded.as_file().metadata().unwrap().len();
+            let mut estimate = git_archive_bytes(&root, &head, &deletions).await;
+            for (path, commit) in &modules {
+                estimate += git_archive_bytes(&root.join(path), commit, &[]).await;
+            }
+            // Too much by at most the ends of each part, one block for the link
+            // and two for the folder whose long name tar could split.
+            let spare = ends * (1 + modules.len() as u64) + 512 + 1024;
+            assert!(
+                (real..=real + spare).contains(&estimate),
+                "estimated {estimate}, wrote {real}"
+            );
+            let read = TransferPipeline::read_selected_git_archive(
+                &root,
+                &head,
+                &modules,
+                &deletions,
+                |archive| {
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(archive, &mut bytes)?;
+                    Ok(bytes)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(read == std::fs::read(uploaded.path()).unwrap());
+            // A reader that gives up early gets its own error back.
+            let stopped = TransferPipeline::read_selected_git_archive(
+                &root,
+                &head,
+                &modules,
+                &deletions,
+                |_| -> Result<()> { anyhow::bail!("over the limit") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stopped.to_string(), "over the limit");
+        }
+    }
+
+    /// Without git's exit status the receipt of a damaged repository would list
+    /// only the files before the damage.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_archive_that_git_breaks_off_is_not_taken_for_a_whole_one() {
+        let _guard = test_guard!();
+        let (root, _) = clean_overlay_deletion_archive_fixture().await;
+        // git writes blocks of 10 KiB. Two for the commit id, one for this
+        // file's header and its 57 fill three of them, so all of it is out
+        // before git meets the damage in the next file.
+        std::fs::write(root.join("!first"), vec![b'x'; 57 * 512]).unwrap();
+        fixture_git(&root, &["add", "--all"]).await;
+        fixture_git(&root, &["commit", "--quiet", "-m", "first"]).await;
+        let head = fixture_git(&root, &["rev-parse", "HEAD"]).await;
+        let blob = fixture_git(&root, &["rev-parse", "HEAD:keep.txt"]).await;
+        let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        std::fs::rename(object, root.join("saved-object")).unwrap();
+        for deletions in [vec![], vec![PathBuf::from("src/old")]] {
+            let (seen, read_well) = std::sync::mpsc::channel();
+            let error = TransferPipeline::read_selected_git_archive(
+                &root,
+                &head,
+                &[],
+                &deletions,
+                move |archive| {
+                    let mut files = Vec::new();
+                    for entry in tar::Archive::new(archive).entries()? {
+                        let entry = entry?;
+                        if entry.header().entry_type().is_file() {
+                            files.push(entry.path()?.into_owned());
+                        }
+                    }
+                    Ok(seen.send(files)?)
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                read_well.try_recv(),
+                Ok(vec![PathBuf::from("!first")]),
+                "the cut archive must look whole"
+            );
+            assert!(
+                error.to_string().contains("git archive failed"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disk_that_fills_up_during_the_archive_is_a_refusal() {
+        use std::io::{Error, ErrorKind, Write as _};
+
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        // Another build took the room after the first look.
+        let mut out = StagedUpload {
+            archive: tempfile::NamedTempFile::new_in(directory.path()).unwrap(),
+            room: UploadRoom {
+                dir: directory.path().to_owned(),
+                min_free: 0,
+            },
+            remaining: u64::MAX,
+            unchecked: UPLOAD_ROOM_STEP - 1,
+        };
+        out.write_all(b"x").unwrap();
+        assert_eq!(out.remaining, u64::MAX - 1);
+        assert_eq!(
+            out.write_all(b"y").unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        out.remaining = 1;
+        out.write_all(b"y").unwrap();
+        assert_eq!(out.unchecked, 1, "the next look comes a step later");
+
+        let refused = |error: anyhow::Error| {
+            let error = refuse_without_upload_room(error, directory.path());
+            matches!(
+                error.downcast_ref::<TransferError>(),
+                Some(TransferError::TransferSkipped { .. })
+            )
+        };
+        for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            assert!(refused(anyhow::Error::new(Error::from(kind)).context("x")));
+        }
+        assert!(!refused(Error::from(ErrorKind::PermissionDenied).into()));
+        assert!(!refused(anyhow::anyhow!("git archive failed")));
+
+        #[cfg(target_os = "linux")]
+        {
+            let (root, head) = clean_overlay_deletion_archive_fixture().await;
+            for deletions in [vec![], vec![PathBuf::from("src/old")]] {
+                let mut full = std::fs::File::options()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap();
+                assert!(refused(
+                    TransferPipeline::write_selected_git_archive(
+                        &root,
+                        &head,
+                        &[],
+                        &deletions,
+                        &mut full,
+                    )
+                    .unwrap_err()
+                ));
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -33151,9 +33747,10 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         ] {
             std::fs::write(root.path().join(path), bytes).expect("working-tree dirt");
         }
-        let immutable = TransferPipeline::create_git_archive(root.path(), base.trim())
-            .await
-            .expect("actual immutable Git archive");
+        let immutable =
+            TransferPipeline::create_selected_git_archive(root.path(), base.trim(), &[], &[])
+                .await
+                .expect("actual immutable Git archive");
         tar::Archive::new(std::fs::File::open(immutable.path()).expect("open base archive"))
             .unpack(destination.path())
             .expect("extract base archive");
