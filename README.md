@@ -2284,14 +2284,17 @@ locally before contacting the worker again.
 
 If you can give up **all outstanding reports** for that attempt, run
 `rch --json jobs recover WRAPPER_ID --abandon-lost-results`. This decision
-is irreversible. It requires a stopped wrapper and a missing destination
-whose parent is still on the recorded device, or a changed device number
-with the same directory inode, owner and safe permissions. RCH confirms
-the worker's completion, records delivery failure (exit 102), and releases
-the worker claim. It keeps staged evidence and leaves published files alone.
-The terminal report and `jobs show` identify the reason in
-`abandoned_result_destination` as `missing` or `device_changed`. If
-settlement is interrupted, use ordinary `rch jobs recover WRAPPER_ID`
+is irreversible. The wrapper must have stopped. RCH accepts a missing
+destination whose parent is still on the recorded device, or a changed
+device number with the same directory inode, owner and safe permissions.
+It confirms worker completion, releases the claim, keeps staged evidence
+and leaves published files alone.
+
+Successful settlement exits **0**. The [terminal report](#reading-a-terminal-job-report)
+records **102** in `data.exit_code` because delivery failed. Both the report
+and `rch --json jobs show WRAPPER_ID` give the reason in
+`data.abandoned_result_destination` as `missing` or `device_changed`.
+If settlement is interrupted, use ordinary `rch jobs recover WRAPPER_ID`
 to finish a recorded decision.
 
 #### Starting a job with fresh result directories
