@@ -9,7 +9,7 @@
 import init, { hook } from "../../engine/pkg/hook.js";
 
 export interface Reply {
-  /** Exactly what `rch hook` prints: one JSON line, or "" to let the command run as typed. */
+  /** Exactly what `rch-hook` prints: one JSON line, or "" to let the command run as typed. */
   stdout: string;
   /** "unmodelled": the command mentions RCH_REQUIRE_REMOTE and needs the installed policy check. */
   outcome: "allow" | "rewrite" | "rewrite-ask" | "unmodelled";
@@ -257,7 +257,7 @@ export function stdin(command: string, extra: Extra) {
     if (p.startsWith("tool_input.")) return { cls: "carry", note: "carried over" };
     return p === "tool_input" ? {} : { cls: "quiet" };
   });
-  return `<div class="xh-pane xh-in"><p class="xh-bar"><span class="micro">stdin</span><span>Claude Code → rch hook</span></p><pre class="xj"><code>${draw(ls)}</code></pre></div>`;
+  return `<div class="xh-pane xh-in"><p class="xh-bar"><span class="micro">stdin</span><span>Claude Code → rch-hook</span></p><pre class="xj"><code>${draw(ls)}</code></pre></div>`;
 }
 
 /** rch's side: what it prints, and what that makes Claude Code do. */
@@ -289,7 +289,7 @@ export function stdout(command: string, r: Reply) {
   const err = r.stderr.length
     ? `<div class="xh-err"><p class="micro">stderr · with RCH_VISIBILITY=summary</p>${r.stderr.map((l) => `<code>${esc(l)}</code>`).join("")}</div>`
     : "";
-  return `<div class="xh-pane xh-out ${r.stdout ? "has-line" : "is-empty"}"><p class="xh-bar"><span class="micro">stdout</span><span>rch hook → Claude Code</span></p>${body}${err}</div>`;
+  return `<div class="xh-pane xh-out ${r.stdout ? "has-line" : "is-empty"}"><p class="xh-bar"><span class="micro">stdout</span><span>rch-hook → Claude Code</span></p>${body}${err}</div>`;
 }
 
 /** The verdict and the command Claude Code ends up running. */

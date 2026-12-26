@@ -1,4 +1,4 @@
-//! hook.wasm: the reply Claude Code receives from `rch hook` for one PreToolUse event.
+//! hook.wasm: the reply Claude Code receives from `rch-hook` for one PreToolUse event.
 //!
 //! The package also carries `classify` and `keywords` (it is the classifier plus this module), so a
 //! page that shows both loads one file. `protocol` is rch-common/src/protocol.rs, the PreToolUse wire
@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(serde::Serialize)]
 struct HookReply<'a> {
-    /// Exactly what `rch hook` writes to stdout: one JSON line, or "" (allow unchanged).
+    /// Exactly what `rch-hook` writes to stdout: one JSON line, or "" (allow unchanged).
     stdout: String,
     /// "allow" (stdout empty), "rewrite" (command replaced and approved),
     /// "rewrite-ask" (command replaced; the user's permission rules still decide) or
@@ -25,7 +25,7 @@ struct HookReply<'a> {
     classification: Option<&'a patterns::Classification>,
 }
 
-/// What `rch hook` answers Claude Code for one PreToolUse event, with RCH's default configuration.
+/// What `rch-hook` answers Claude Code for one PreToolUse event, with RCH's default configuration.
 ///
 /// `input` is the event exactly as Claude Code sends it on stdin, e.g.
 /// `{"tool_name":"Bash","tool_input":{"command":"cargo test","timeout":600000}}`.

@@ -747,7 +747,17 @@ rch status --workers --jobs
 
 Installations that include `rch-hook` use that small synchronous executable for
 PreToolUse. It shares the CLI's classifier, project configuration, configured
-job rules, and strict remote policy; build commands still rewrite to `rch exec`.
+job rules, and strict remote policy. To inspect a decision without running
+the build, pipe a Bash event to `rch-hook` or to `rch` without arguments.
+
+```bash
+printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"cargo build","timeout":600000}}' | rch-hook
+```
+
+With default settings, `hookSpecificOutput.updatedInput` contains
+`"command":"rch exec -- cargo build"` and the original timeout. Empty stdout
+leaves the command unchanged. Use `rch hook test` for the built-in sample.
+
 Running `rch hook install` upgrades ordinary legacy `rch` hook entries while
 preserving custom arguments and other tools' hooks. An installation without an
 executable sibling `rch-hook` continues to use `rch`.

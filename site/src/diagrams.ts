@@ -104,7 +104,7 @@ function hookEngine() {
   if (hookReady) return;
   initHook({ module: readFileSync(F.enginePackages.hook.wasm) });
   const wrong = XH.PRESETS.map((p) => XH.disagrees(p, XH.reply(p.command, p.extra, F.confidenceThreshold))).filter(Boolean);
-  if (wrong.length) throw new Error(`diagrams: the exchange figure no longer matches rch hook (${wrong.join("; ")}); update src/figures/exchange.ts`);
+  if (wrong.length) throw new Error(`diagrams: the exchange figure no longer matches rch-hook (${wrong.join("; ")}); update src/figures/exchange.ts`);
   hookReady = true;
 }
 
@@ -120,7 +120,7 @@ export function exchange() {
         .join("")}</div>`,
   ).join("");
   return `<div class="rx xh"><div class="rx-picks" data-needs-js>${groups}</div>
-<div class="rx-main"><div class="xh-top" data-verdict>${XH.verdict(first.command, r, first.why)}</div><div class="xh-io"><div class="xh-side" data-in data-outcome="${r.outcome}">${XH.stdin(first.command, first.extra)}</div><div class="xh-pipe" aria-hidden="true"><span>rch hook</span></div><div class="xh-side" data-reply>${XH.stdout(first.command, r)}</div></div>${timeLine(XH.timingLine("000", "4,444"))}</div><p class="sr" role="status" data-status></p></div>`;
+<div class="rx-main"><div class="xh-top" data-verdict>${XH.verdict(first.command, r, first.why)}</div><div class="xh-io"><div class="xh-side" data-in data-outcome="${r.outcome}">${XH.stdin(first.command, first.extra)}</div><div class="xh-pipe" aria-hidden="true"><span>rch-hook</span></div><div class="xh-side" data-reply>${XH.stdout(first.command, r)}</div></div>${timeLine(XH.timingLine("000", "4,444"))}</div><p class="sr" role="status" data-status></p></div>`;
 }
 
 /* ---------- 01 Where each command goes ---------- */

@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(serde::Serialize)]
 struct Answer {
-    /// What the hook acts on: `classify_shell_line`, the function `rch hook` calls.
+    /// The verdict from `classify_shell_line`, the function `rch-hook` calls.
     hook: patterns::Classification,
     /// The per-tier trace `rch diagnose` prints: `classify_shell_line_detailed`.
     details: patterns::ClassificationDetails,

@@ -321,11 +321,14 @@ All workers should show `OK`
 ### 3. Hook Integration
 
 ```bash
-# Test hook protocol
-echo '{"tool":"Bash","input":{"command":"cargo build"}}' | rch hook test
+# Send one PreToolUse event without executing the build.
+printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"cargo build","timeout":600000}}' | rch
 ```
 
-Should show classification result
+With default settings, `hookSpecificOutput.updatedInput.command` is
+`rch exec -- cargo build` and `updatedInput.timeout` is `600000`. Repeat
+with `rch-hook` when that executable is installed. Empty stdout leaves the
+command unchanged. The separate `rch hook test` command uses its own sample.
 
 ### 4. End-to-End Test
 

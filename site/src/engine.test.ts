@@ -118,7 +118,12 @@ describe("hook: what Claude Code receives", () => {
       return stdout ? JSON.parse(stdout) : null;
     };
     const job = "cargo mutants --workspace";
-    for (const command of ["git status", job, "cargo test", "cargo test 2>&1 | tail -40", 'bash -c "cargo check"', "cargo build | xargs echo", "  cargo fmt && cargo test  "]) {
+    for (const command of [
+      "git status", job, "cargo test", "cargo test 2>&1 | tail -40", 'bash -c "cargo check"', "cargo build | xargs echo", "  cargo fmt && cargo test  ",
+      // These distinguish the whole shell line from the first build in it.
+      "cargo test; echo done", "cargo test || true", "\n\n  cargo build\n", "\ncd app\n\ncargo build\n",
+      "cd app\ncargo build > log 2>&1\ntail -3 log", "cargo build | sh; cargo test",
+    ]) {
       const request = event(command, { timeout: 12345, run_in_background: false });
       const demo = reply(request);
       expect(installed(request, demo.stderr), command).toEqual(demo.stdout ? JSON.parse(demo.stdout) : null);
