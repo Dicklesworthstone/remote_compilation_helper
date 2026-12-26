@@ -786,18 +786,24 @@ For Codex CLI, run `rch agents install-hook codex --dry-run`, then
 `rch agents install-hook codex`. RCH reads both `config.toml` and `hooks.json`
 under an absolute `CODEX_HOME` or the default `~/.codex`. It registers a Bash
 `PreToolUse` command, migrates an unambiguous old `pre_tool_use` entry and
-leaves project and managed settings alone. The older scalar form was ignored
-by Codex CLI 0.179.0. `rch agents status codex` checks user settings only.
+leaves project and managed settings alone. Codex CLI 0.179.0 and 0.180.0
+ignore the scalar form. `rch agents status codex` checks user settings only.
 **Configured (trust unverified)** means you still need to check the command,
 its source, and its enablement in [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks)
 from the intended project. RCH never approves the hook on your behalf.
 
+If Claude Code, Codex or Gemini settings contain duplicate RCH commands,
+installation and removal stop with `RCH-E004`. Review the registrations and
+keep one before retrying. Dry runs use the same checks. Invalid Codex TOML
+returns `RCH-E003`. These errors omit the file contents.
+
 Run `rch agents status codex --verify` in that project to ask Codex CLI
-0.179.0 which user hooks it sees. This starts one local
+0.179.0 or 0.180.0 which user hooks it sees. This starts one local
 [app-server](https://learn.chatgpt.com/docs/app-server) session with a
 two-second budget and a 256 KiB reply limit. RCH does not run or approve
 the hook. Codex may initialize its own local state and logs at startup.
-With `--json` or `--format=toon`, `data.verification.matched_count` is zero
+With `--json` or `--format=toon`, `data.verification.client_version` identifies
+the client that answered. `data.verification.matched_count` is zero
 when the client found no matching command and null when discovery is unknown,
 including on timeout or an unsupported version. Each match reports its
 source, scope, enablement and authorization separately. Even an enabled,
@@ -4175,12 +4181,25 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
 | Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE` or `rch exec --require-remote` | Refuse local fallback. Takes precedence over `RCH_FORCE_REMOTE`. Use the per-call flag to override local settings such as `force_local` and `cargo_run_local`. |
 | Force remote | `RCH_FORCE_REMOTE` | Bypass the local-time and speedup checks for eligible commands. Classification, admission and local fallback policy still apply. |
-| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. It also keeps its place while that worker is out of memory or its disk stalls, unless that has already lasted longer than ten minutes and longer than the build may wait. It does not wait like this for a worker without the free disk space it needs, and for a full `/tmp` only in the first ten minutes. |
+| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. At startup the daemon reads `[queue] max_depth` (default 100, `0` for no limit). A build that finds the queue full holds no place. It asks again every 10 to 15 seconds while its wait budget allows. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
 | Source-sync timeout | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout in milliseconds (1000..=3600000). Unset uses the payload-aware default. This does not change remote Cargo or artifact-return timeouts. |
 | Test-runner default | `RCH_REMOTE_TEST_THREADS` | `slots` (default), `off`, or a positive count capped by the current attempt's admitted CPU slots. Applies to remote Unix libtest/nextest execution, including runners launched inside jobs. |
+
+A full queue can turn a build away even when some workers have free slots.
+The refusal names the limit in effect when the daemon made that decision.
+If a worker needs a larger disk reservation and the retry finds the queue
+full, the client reports both causes. The daemon logs the first full-queue
+refusal immediately and groups subsequent refusals into at most one warning
+per minute.
+
+A build that must run remotely also waits when another build of its project
+holds the only eligible worker. It keeps its place while that worker is out
+of memory or its disk stalls, unless the problem has lasted longer than both
+ten minutes and the build's wait limit. A shortage of free disk space does
+not qualify for this wait. A full `/tmp` qualifies for the first ten minutes.
 
 For example, `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=1500 rch exec -- cargo test`
 gives the client 1,500 seconds to receive a selection response. With queueing
@@ -4819,9 +4838,15 @@ admission. This reduces Git process startup work without consulting dirty
 checkout contents or introducing a timestamp-based source cache.
 
 On Unix workers, pooled Cargo builds use a stable source path paired with a
-versioned target cache. Jobs sharing that pair wait until the preceding job
-has finished execution, artifact retrieval, and source retirement. Different
-pairs remain independent. Source timestamps are refreshed beyond cached
+versioned target cache. After a successful clean-overlay build, the daemon
+prefers the same eligible worker for that pool, even from another folder of
+the repository. It restores that preference from recent build history after
+a restart. An ordinary build or a different pool has its own preference.
+
+While a job holds the pair, another job for that pool can run on a different
+worker. On the same worker it waits for execution, artifact retrieval, and
+source retirement to finish, even if CPU slots are free. Different pairs
+remain independent. Source timestamps are refreshed beyond cached
 artifacts so changed archive or overlay contents cannot appear older than a
 previous build; registry and Git dependency caches remain reusable.
 These paired builds also retain immutable Git archives in a private directory

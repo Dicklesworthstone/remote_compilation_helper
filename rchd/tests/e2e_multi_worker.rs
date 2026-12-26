@@ -172,7 +172,7 @@ fn parse_selection_response(body: &str) -> Option<serde_json::Value> {
 }
 
 /// Require a successful selection instead of silently losing failed samples.
-fn selected_worker(response: &str) -> rch_common::SelectedWorker {
+fn admitted_selection(response: &str) -> rch_common::SelectionResponse {
     assert!(
         response.starts_with("HTTP/1.0 200 OK\r\n"),
         "Unexpected selection HTTP response: {response}"
@@ -189,7 +189,13 @@ fn selected_worker(response: &str) -> rch_common::SelectedWorker {
         selection.worker.is_some(),
         "Expected an admitted worker for every sample: {body}"
     );
-    selection.worker.expect("validated worker selection")
+    selection
+}
+
+fn selected_worker(response: &str) -> rch_common::SelectedWorker {
+    admitted_selection(response)
+        .worker
+        .expect("validated worker selection")
 }
 
 // ============================================================================
@@ -360,97 +366,95 @@ fn test_worker_prioritization() {
 // Cached Project Locality Tests
 // ============================================================================
 
-/// Test that repeat builds for the same project prefer the same worker.
+/// A reservation alone cannot warm a target. Drive the same execution and
+/// completion transitions that feed both live placement and durable history.
 #[test]
 #[serial]
 fn test_cached_project_locality() {
+    use rch_common::SelectionReason::{AffinityPinned, Success};
+    use rch_common::pooled_target_key::overlay_build_identity;
+
     let _guard = rch_common::test_guard!();
     let harness = create_multi_worker_harness("cached_project_locality").unwrap();
-    harness
-        .logger
-        .info("[e2e::multi_worker] TEST START: test_cached_project_locality");
-
-    // Create multiple workers with equal priority and slots
-    let worker1 = create_worker("worker-1", "localhost", 4, 100);
-    let worker2 = create_worker("worker-2", "localhost", 4, 100);
-    let worker3 = create_worker("worker-3", "localhost", 4, 100);
     let workers = WorkersFixture::empty()
-        .add_worker(worker1)
-        .add_worker(worker2)
-        .add_worker(worker3);
-
+        .add_worker(create_worker("first", "localhost", 4, 100))
+        .add_worker(create_worker("second", "localhost", 4, 100));
     let socket_path = setup_daemon_with_workers(&harness, &workers).unwrap();
-
-    harness
-        .logger
-        .info("[e2e::multi_worker] WORKERS: 3 workers with equal priority and slots");
-
-    // Start daemon
-    start_daemon_with_socket(&harness, &socket_path, &[]).unwrap();
-    harness
-        .wait_for_socket(&socket_path, Duration::from_secs(10))
-        .unwrap();
-
-    // Make first selection for a project
-    let response = send_socket_request(
-        &socket_path,
-        "GET /select-worker?project=sticky-project&cores=1",
-    )
-    .unwrap();
-
-    let first_worker = extract_json_body(&response)
-        .and_then(parse_selection_response)
-        .and_then(|json| {
-            json.get("worker")
-                .and_then(|w| w.get("id"))
-                .and_then(|id| id.as_str())
-                .map(|s| s.to_string())
-        });
-
-    harness.logger.info(format!(
-        "[e2e::multi_worker] First selection: {:?}",
-        first_worker
-    ));
-
-    // Make repeated selections for the same project
-    let mut same_worker_count = 0;
-    let num_repeats = 5;
-
-    for _ in 0..num_repeats {
-        let response = send_socket_request(
+    let history = harness.test_dir().join("history.jsonl");
+    let start = || {
+        start_daemon_with_socket(
+            &harness,
             &socket_path,
-            "GET /select-worker?project=sticky-project&cores=1",
+            &["--history-file", history.to_str().unwrap()],
         )
         .unwrap();
+        harness
+            .wait_for_socket(&socket_path, Duration::from_secs(10))
+            .unwrap();
+    };
+    let request = |line: &str| send_socket_request(&socket_path, line).unwrap();
+    let select = |project: &str, options: &str| {
+        let response = request(&format!(
+            "GET /select-worker?project={project}&cores=1&command=cargo%20check{options}"
+        ));
+        let selection = admitted_selection(&response);
+        assert_eq!(selection.build_id.is_none(), options == "&dry_run=true");
+        selection
+    };
+    let complete = |selection: rch_common::SelectionResponse| {
+        let build_id = selection.build_id.expect("live reservation");
+        let worker_id = selection.worker.unwrap().id;
+        let heartbeat = serde_json::json!({
+            "build_id": build_id, "worker_id": worker_id, "phase": "execute",
+        });
+        let response = request(&format!("POST /build-heartbeat\n{heartbeat}"));
+        let ack: serde_json::Value =
+            serde_json::from_str(extract_json_body(&response).unwrap()).unwrap();
+        assert_eq!(ack["status"], "ok", "{response}");
+        let response = request(&format!(
+            "POST /release-worker?worker={worker_id}&build_id={build_id}&slots=1&exit_code=0"
+        ));
+        assert!(response.starts_with("HTTP/1.0 200 OK"), "{response}");
+    };
+    let overlay = |project: &str, pool: Option<&str>, nonce: u8| {
+        overlay_build_identity(project, pool, &blake3::hash(&[nonce]))
+    };
+    let preview = |project: &str, reason| {
+        let selection = select(project, "&dry_run=true");
+        assert_eq!(selection.reason, reason, "{project}: {selection:?}");
+        selection.worker.unwrap().id
+    };
 
-        if let Some(body) = extract_json_body(&response)
-            && let Some(json) = parse_selection_response(body)
-            && let Some(worker_id) = json
-                .get("worker")
-                .and_then(|w| w.get("id"))
-                .and_then(|id| id.as_str())
-            && first_worker.as_deref() == Some(worker_id)
-        {
-            same_worker_count += 1;
+    start();
+    let dev = Some("repo-dev");
+    preview(&overlay("app", dev, 0), Success);
+    complete(select(&overlay("app", dev, 1), "&worker=second"));
+    preview("app", Success);
+    complete(select("app", "&worker=first"));
+
+    // Equal workers can win by chance. Require the reason as well as the ID.
+    for restarted in [false, true] {
+        if restarted {
+            harness.stop_process("daemon").unwrap();
+            start();
         }
+        assert_eq!(preview("app", AffinityPinned).as_str(), "first");
+        for folder in ["app", "app-core"] {
+            let id = preview(&overlay(folder, dev, 2), AffinityPinned);
+            assert_eq!(id.as_str(), "second", "restarted={restarted}");
+        }
+        preview(&overlay("app", Some("repo-release"), 3), Success);
+        preview(&overlay("app", None, 4), Success);
     }
 
-    harness.logger.info(format!(
-        "[e2e::multi_worker] Same worker selected: {}/{}",
-        same_worker_count, num_repeats
-    ));
-
-    // The project should stick to the same worker (cache locality)
-    // Note: This depends on the CacheAffinity strategy being enabled
-    // If not enabled, at least verify the behavior is deterministic
-    harness.logger.info(format!(
-        "[e2e::multi_worker] Cache locality rate: {}%",
-        (same_worker_count * 100) / num_repeats
-    ));
-
-    harness
-        .logger
-        .info("[e2e::multi_worker] TEST PASS: test_cached_project_locality");
+    // The warm worker still has three free slots, but only one source pair.
+    let held = select(&overlay("app", dev, 5), "");
+    assert_eq!(held.reason, AffinityPinned);
+    assert_eq!(held.worker.as_ref().unwrap().id.as_str(), "second");
+    let next = overlay("app-core", dev, 6);
+    assert_eq!(preview(&next, Success).as_str(), "first");
+    complete(held);
+    assert_eq!(preview(&next, AffinityPinned).as_str(), "second");
     harness.mark_passed();
 }
 

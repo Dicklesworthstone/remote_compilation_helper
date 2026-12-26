@@ -861,6 +861,7 @@ async fn readmit_with_full_disk_budget<'a>(
     allowed_workers: &'a [WorkerId],
     wait_for_worker: bool,
     ask: impl AsyncFn(&[WorkerId], bool) -> anyhow::Result<Option<SelectionResponse>>,
+    report: impl Fn(&str),
 ) -> anyhow::Result<Option<(SelectionResponse, &'a [WorkerId])>> {
     for (workers, wait) in [(same_worker, false), (allowed_workers, wait_for_worker)] {
         let Some(response) = ask(workers, wait).await? else {
@@ -868,6 +869,11 @@ async fn readmit_with_full_disk_budget<'a>(
         };
         if response.worker.is_some() || selection_cancelled_before_start(&response) {
             return Ok(Some((response, workers)));
+        }
+        // The caller retains the original worker refusal. Also explain why
+        // the request for a larger disk reservation could not wait.
+        if wait && let Some(reason) = selection_blockers(&response, !workers.is_empty()) {
+            report(&reason);
         }
         // The restart was already waited for, and it refuses every worker.
         if is_restart_barrier_refusal(&response) {
@@ -1450,8 +1456,9 @@ fn requested_worker_outcome(
     };
 
     evaluate_requested_worker(&RequestedWorkerFacts {
-        queue_wait_ended: matches!(&response.reason,
-            SelectionReason::SelectionError(tag) if tag == "queue_timeout"),
+        queue_wait_ended: diagnostics.full_queue_limit.is_some()
+            || matches!(&response.reason,
+                SelectionReason::SelectionError(tag) if tag == "queue_timeout"),
         ..RequestedWorkerFacts::from_diagnostic(requested.to_string(), worker)
     })
 }
@@ -7778,9 +7785,18 @@ pub async fn run_exec(
                 )
                 .await
             };
-            if let Some((next_response, workers)) =
-                readmit_with_full_disk_budget(same_worker, &preferred_workers, wait_for_worker, ask)
-                    .await?
+            if let Some((next_response, workers)) = readmit_with_full_disk_budget(
+                same_worker,
+                &preferred_workers,
+                wait_for_worker,
+                ask,
+                |reason| {
+                    reporter.summary_critical(&format!(
+                        "[RCH] retry with the full disk budget: {reason}"
+                    ));
+                },
+            )
+            .await?
             {
                 current_query_preferred = workers.to_vec();
                 response = next_response;
@@ -10640,6 +10656,16 @@ mod requested_worker_retry_tests {
         }
         assert!(!waited.contains("RCH_QUEUE_WHEN_BUSY"), "{waited}");
         assert!(at_once.contains("RCH_QUEUE_WHEN_BUSY=1"), "{at_once}");
+
+        let busy = diagnostic("busy", Some(4), 4, 0, "slots.insufficient");
+        let mut reply = response(SelectionReason::AllWorkersBusy, vec![busy]);
+        reply.diagnostics.as_mut().unwrap().full_queue_limit = Some(17);
+        let refusal = requested_worker_refusal(&[WorkerId::new("busy")], &reply).unwrap();
+        let reason = no_worker_reason(refusal.summary, &reply, true, false);
+        assert_eq!(refusal.retryable, Some(true));
+        assert!(reason.contains("no_free_slots"), "{reason}");
+        assert!(reason.contains("`[queue] max_depth` is 17"), "{reason}");
+        assert!(!reason.contains("RCH_QUEUE_WHEN_BUSY"), "{reason}");
     }
 
     #[test]

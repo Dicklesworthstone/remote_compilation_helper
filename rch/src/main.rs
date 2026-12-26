@@ -2082,7 +2082,7 @@ enum AgentsAction {
     Status {
         /// Agent to check (e.g., claude-code, gemini-cli)
         agent: Option<String>,
-        /// Query local hook discovery for this project (Codex 0.179.0, two seconds)
+        /// Query local hook discovery for this project (Codex 0.179.0 or 0.180.0, two seconds)
         #[arg(long, requires = "agent")]
         verify: bool,
     },
@@ -4505,7 +4505,7 @@ fn build_capabilities_output() -> CapabilitiesOutput {
             },
             FeatureCapability {
                 name: "codex-user-hook-registration".to_string(),
-                description: "Codex Bash PreToolUse settings. Use rch agents status codex --verify for local discovery on Codex 0.179.0. Review trust in /hooks."
+                description: "Codex Bash PreToolUse settings. Use rch agents status codex --verify for local discovery on Codex 0.179.0 or 0.180.0. Review trust in /hooks."
                     .to_string(),
                 enabled: true,
             },

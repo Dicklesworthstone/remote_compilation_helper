@@ -14,7 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, timeout_at};
 
-const CLIENT_VERSION: &str = "0.179.0";
+// Each exact version has a live hooks/list contract test in integration/hook_tests.rs.
+const CLIENT_VERSIONS: &[&str] = &["0.179.0", "0.180.0"];
 const BUDGET: Duration = Duration::from_secs(2);
 const MAX_REPLY: u64 = 256 * 1024;
 const REVIEW: &str = "Review the Bash command and its source in Codex /hooks at this project.";
@@ -68,7 +69,7 @@ impl HookDiscovery {
         }
     }
 
-    fn observed(matches: Vec<Observation>) -> Self {
+    fn observed(matches: Vec<Observation>, client_version: &'static str) -> Self {
         let (discovery, reason) = match matches.len() {
             0 => (
                 Discovery::Absent,
@@ -82,7 +83,7 @@ impl HookDiscovery {
             matched_count: Some(matches.len()),
             matches,
             execution: Execution::Unknown,
-            client_version: Some(CLIENT_VERSION),
+            client_version: Some(client_version),
             reason,
             next_step: REVIEW,
         }
@@ -251,7 +252,7 @@ async fn exchange(
         .write_all(format!("{init}\n").as_bytes())
         .await
         .map_err(|_| INVALID)?;
-    let mut initialized = false;
+    let mut client_version = None;
     let mut report = None;
     let mut buf = Vec::new();
     let mut received = 0;
@@ -275,20 +276,19 @@ async fn exchange(
         match (reply.id, reply.method, reply.result) {
             // Host notifications can include private paths. Never relay them.
             (None, Some(_), None) => continue,
-            (Some(1), None, Some(result)) if !initialized && result.data.is_none() => {
+            (Some(1), None, Some(result)) if client_version.is_none() && result.data.is_none() => {
                 let agent = result.user_agent.as_deref().ok_or(INVALID)?;
                 let version = agent
                     .strip_prefix("rch_discovery/")
                     .and_then(|s| s.split_once(' '))
                     .filter(|(token, _)| token.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-                    .and_then(|(token, _)| super::detect::extract_version(token));
-                if version.as_deref() != Some(CLIENT_VERSION) {
-                    return Err("Unsupported Codex client version");
-                }
+                    .and_then(|(token, _)| super::detect::extract_version(token))
+                    .and_then(|version| CLIENT_VERSIONS.iter().copied().find(|&v| v == version))
+                    .ok_or("Unsupported Codex client version")?;
                 if result.codex_home.as_deref() != Some(home) {
                     return Err(INVALID);
                 }
-                initialized = true;
+                client_version = Some(version);
                 let ready = json!({"jsonrpc":"2.0","method":"initialized","params":{}});
                 let list =
                     json!({"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{"cwds":[cwd]}});
@@ -300,8 +300,10 @@ async fn exchange(
                     .await
                     .map_err(|_| INVALID)?;
             }
-            (Some(2), None, Some(result)) if initialized && report.is_none() => {
-                report = Some(evaluate(result, home, cwd, expected)?);
+            (Some(2), None, Some(result)) if report.is_none() => {
+                let version = client_version.ok_or(INVALID)?;
+                let matches = evaluate(result, home, cwd, expected)?;
+                report = Some(HookDiscovery::observed(matches, version));
                 // Closing the actual pipe lets app-server exit. Keep draining
                 // stdout so a second reply cannot contradict the first.
                 drop(child.stdin.take());
@@ -340,7 +342,7 @@ fn evaluate(
     home: &Path,
     cwd: &Path,
     expected: &[CodexRegistration],
-) -> ProbeResult<HookDiscovery> {
+) -> ProbeResult<Vec<Observation>> {
     let [row] = result.data.as_deref().ok_or(INVALID)? else {
         return Err(INVALID);
     };
@@ -416,7 +418,7 @@ fn evaluate(
             return Err("Codex reported a discovery warning");
         }
     }
-    Ok(HookDiscovery::observed(matches))
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -451,12 +453,13 @@ mod tests {
         cwd: &Path,
         expected: &[CodexRegistration],
     ) -> ProbeResult<HookDiscovery> {
-        evaluate(
+        let matches = evaluate(
             serde_json::from_value(result).map_err(|_| INVALID)?,
             home,
             cwd,
             expected,
-        )
+        )?;
+        Ok(HookDiscovery::observed(matches, "0.179.0"))
     }
 
     #[test]
@@ -588,15 +591,46 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn dialog(home: &Path) -> String {
-        let init =
-            json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
+    fn dialog(home: &Path, agent: &str) -> String {
+        let init = json!({"id":1,"result":{"codexHome":home,"userAgent":agent}});
         let list = json!({"id":2,"result":listing(home, vec![])});
         format!(
             "read -r request\nprintf '%s\\n' {}\nread -r ready\nread -r list\nprintf '%s\\n' {}",
             shell_words::quote(&init.to_string()),
             shell_words::quote(&list.to_string())
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_reports_only_the_exact_client_version_that_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        for version in ["0.179.0", "0.180.0"] {
+            let agent = format!("rch_discovery/{version} (test)");
+            let executable = fixture_program(home, &dialog(home, &agent));
+            let result = run_probe(&executable, home, home, Instant::now() + BUDGET)
+                .await
+                .unwrap();
+            assert_eq!(result.client_version, Some(version));
+            assert_eq!(result.matched_count, Some(0));
+        }
+        for agent in [
+            "rch_discovery/0.181.0 (test)",
+            "rch_discovery/0.180.1 (test)",
+            "rch_discovery/0.180.0-extra (test)",
+            "rch_discovery/0.179.0.1 (test)",
+            "rch_discovery/0.180.0",
+            "other/0.180.0 (test)",
+        ] {
+            let executable = fixture_program(home, &dialog(home, agent));
+            let result = run_probe(&executable, home, home, Instant::now() + BUDGET).await;
+            assert_eq!(
+                result.unwrap_err(),
+                "Unsupported Codex client version",
+                "{agent}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -620,7 +654,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         registrations(home, 1);
-        let valid = dialog(home);
+        let valid = dialog(home, "rch_discovery/0.179.0 (test)");
         let run = |program| run_probe(program, home, home, Instant::now() + BUDGET);
         let program = fixture_program(home, &valid);
         assert_eq!(run(&program).await.unwrap().discovery, Discovery::Absent);
@@ -649,7 +683,7 @@ mod tests {
         let mut wrong_home = init.clone();
         wrong_home["result"]["codexHome"] = json!(home.join("other"));
         let mut unsupported = init.clone();
-        unsupported["result"]["userAgent"] = json!("rch_discovery/0.180.0 (test)");
+        unsupported["result"]["userAgent"] = json!("rch_discovery/0.181.0 (test)");
         let duplicate = list
             .to_string()
             .replacen("\"data\":", "\"data\":[],\"data\":", 1);
@@ -682,7 +716,10 @@ mod tests {
         let home = dir.path();
         for prefix in [
             "read -r request\nprintf '{'".to_owned(),
-            format!("{}\nexec 1>&-", dialog(home)),
+            format!(
+                "{}\nexec 1>&-",
+                dialog(home, "rch_discovery/0.180.0 (test)")
+            ),
         ] {
             let script = format!("printf '%s' \"$$\" > probe.pid\n{prefix}\nexec sleep 20");
             let executable = fixture_program(home, &script);

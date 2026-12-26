@@ -9,7 +9,7 @@ use crate::alerts::AlertInfo;
 use crate::events::EventBus;
 use crate::headroom::MemoryOf;
 use crate::history::{
-    ActiveBuildAdmission, BuildHistory, QueueSelectionContract, QueuedWaiterClaim,
+    ActiveBuildAdmission, BuildHistory, QueueRefusal, QueueSelectionContract, QueuedWaiterClaim,
 };
 use crate::metrics;
 use crate::metrics::budget::{self, BudgetStatusResponse};
@@ -3785,6 +3785,32 @@ async fn handle_select_worker_request_with_convergence(
     Ok(response)
 }
 
+/// A lost reservation race can leave us without worker diagnostics. The
+/// queue still made a definite decision, even if a waiter has since left.
+async fn report_full_queue(
+    ctx: &DaemonContext,
+    request: &SelectionRequest,
+    convergence_scope: Option<&SelectionConvergenceScope>,
+    response: &mut SelectionResponse,
+    limit: usize,
+) -> Result<()> {
+    if response.diagnostics.is_none() {
+        // A pin absent from the inventory means "unknown worker" to clients.
+        // Take only the read-only inventory. Even if a worker has since
+        // become available, this request has no reservation.
+        response.diagnostics =
+            handle_select_worker_dry_run_with_options(ctx, request, convergence_scope, &[])
+                .await
+                .diagnostics;
+    }
+    let diagnostics = response
+        .diagnostics
+        .as_mut()
+        .context("missing worker inventory for queue refusal")?;
+    diagnostics.full_queue_limit = Some(limit);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_select_worker_request_inner(
     ctx: &DaemonContext,
@@ -4434,7 +4460,9 @@ async fn handle_select_worker_request_inner(
     } else {
         arrived.elapsed()
     };
-    let queued_result = resumed.or_else(|| {
+    let queued_result = if let Some(resumed) = resumed {
+        Ok(resumed)
+    } else {
         ctx.history.enqueue_selection_build(
             request.project.clone(),
             command.clone(),
@@ -4447,30 +4475,28 @@ async fn handle_select_worker_request_inner(
             },
             waited,
         )
-    });
+    };
     drop(admission);
-    let Some((queued, waiter)) = queued_result else {
-        if ctx.history.ownership_failed() {
+    let (queued, waiter) = match queued_result {
+        Ok(queued) => queued,
+        Err(QueueRefusal::Full(limit)) => {
+            report_full_queue(ctx, &request, convergence_scope, &mut initial, limit).await?;
+            return Ok((initial, Some("queue_full")));
+        }
+        Err(QueueRefusal::Cancelled) => return Ok((cancelled_selection(), None)),
+        Err(QueueRefusal::InvalidOwner) => {
+            anyhow::bail!("invalid wrapper or wrapper already owns a queued selection or build")
+        }
+        Err(QueueRefusal::InvalidPredecessor) => {
+            anyhow::bail!("queued retry does not match the previous attempt")
+        }
+        Err(QueueRefusal::IdExhausted) => anyhow::bail!("queue identity space exhausted"),
+        Err(QueueRefusal::OwnershipFailed) => {
             anyhow::bail!("durable ownership uncertain; queue admission closed until restart");
         }
-        if local_wrapper_id
-            .as_deref()
-            .is_some_and(|id| ctx.history.wrapper_cancelled(id))
-        {
-            return Ok((cancelled_selection(), None));
+        Err(QueueRefusal::Persistence(error)) => {
+            return Err(error).context("could not persist queue admission");
         }
-        anyhow::ensure!(
-            !local_wrapper_id
-                .as_deref()
-                .is_some_and(|id| ctx.history.has_queued_wrapper(id)),
-            "wrapper already owns a queued selection"
-        );
-        // Queue full - fall back to the normal busy response. Free slots do not
-        // help this request, so say what does.
-        if let Some(diagnostics) = initial.diagnostics.as_mut() {
-            diagnostics.full_queue_limit = ctx.history.full_queue_limit();
-        }
-        return Ok((initial, Some("queue_full")));
     };
 
     if !resume_queued {
@@ -13495,6 +13521,36 @@ mod tests {
         // This one did not ask to wait, so the queue did not turn it away.
         assert_eq!(ask(false).await, (SelectionReason::AllWorkersBusy, None));
         assert_eq!(ctx.history.queue_depth(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_survives_a_reservation_race_without_worker_diagnostics() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("available", 4)).await;
+        let worker = pool.get(&WorkerId::new("available")).await.unwrap();
+        let ctx = make_test_context(pool);
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "racing",
+            "estimated_cores": 3,
+        }))
+        .unwrap();
+        let mut reply = SelectionResponse {
+            worker: None,
+            reason: SelectionReason::AllWorkersBusy,
+            build_id: None,
+            diagnostics: None,
+        };
+        report_full_queue(&ctx, &request, None, &mut reply, 7)
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert_eq!(wire["reason"], "all_workers_busy");
+        assert_eq!(wire["diagnostics"]["estimated_cores"], 3);
+        assert_eq!(wire["diagnostics"]["full_queue_limit"], 7);
+        assert_eq!(wire["diagnostics"]["workers"][0]["worker_id"], "available");
+        assert!(reply.worker.is_none() && reply.build_id.is_none());
+        assert_eq!(worker.available_slots().await, 4);
+        assert_eq!(ctx.history.queue_depth(), 0);
     }
 
     /// bd-jiozr: with 282 waiters, 96 of 100 selections failed and took most of

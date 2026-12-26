@@ -615,6 +615,19 @@ pub struct QueuedWaiterClaim {
     nonce: u64,
 }
 
+/// The decision made while the queue and its owners were locked. A later
+/// depth check cannot distinguish a full queue from a rejected owner.
+#[derive(Debug)]
+pub enum QueueRefusal {
+    Full(usize),
+    Cancelled,
+    InvalidOwner,
+    InvalidPredecessor,
+    IdExhausted,
+    OwnershipFailed,
+    Persistence(std::io::Error),
+}
+
 /// One worker reserved for a starving queued waiter (bd-decdd). While the hold
 /// is live, younger requests are not placed on that worker, so it drains until
 /// the waiter's slots fit instead of being refilled by single-slot jobs.
@@ -3247,6 +3260,7 @@ impl BuildHistory {
             None,
             Duration::ZERO,
         )
+        .ok()
         .map(|(state, _)| state)
     }
 
@@ -3264,7 +3278,7 @@ impl BuildHistory {
         local_wrapper_id: Option<String>,
         contract: QueueSelectionContract,
         waited: Duration,
-    ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
+    ) -> Result<(QueuedBuildState, QueuedWaiterClaim), QueueRefusal> {
         self.enqueue_build_inner(
             project_id,
             command,
@@ -3286,15 +3300,17 @@ impl BuildHistory {
         local_wrapper_id: Option<String>,
         selection_contract: Option<QueueSelectionContract>,
         waited: Duration,
-    ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
+    ) -> Result<(QueuedBuildState, QueuedWaiterClaim), QueueRefusal> {
         let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
-        if self.ownership_failed()
-            || local_wrapper_id
-                .as_deref()
-                .is_some_and(|id| self.wrapper_cancelled(id))
+        if self.ownership_failed() {
+            return Err(QueueRefusal::OwnershipFailed);
+        }
+        if local_wrapper_id
+            .as_deref()
+            .is_some_and(|id| self.wrapper_cancelled(id))
         {
-            return None;
+            return Err(QueueRefusal::Cancelled);
         }
         let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
         if let Some(wrapper) = local_wrapper_id.as_deref()
@@ -3306,7 +3322,7 @@ impl BuildHistory {
                     .values()
                     .any(|state| state.local_wrapper_id.as_deref() == Some(wrapper)))
         {
-            return None;
+            return Err(QueueRefusal::InvalidOwner);
         }
 
         // Check queue depth limit
@@ -3325,10 +3341,10 @@ impl BuildHistory {
                     refused
                 );
             }
-            return None;
+            return Err(QueueRefusal::Full(self.max_queue_depth));
         }
 
-        let id = self.next_queue_id()?;
+        let id = self.next_queue_id().ok_or(QueueRefusal::IdExhausted)?;
         let nonce = self.next_waiter_claim.fetch_add(1, Ordering::SeqCst);
         // Only the age is earlier. The row still goes to the end of the list,
         // because recovery refuses rows that are not in the order of their ids.
@@ -3369,7 +3385,7 @@ impl BuildHistory {
             &state,
             &self.terminal.read().unwrap_or_else(|e| e.into_inner()),
         ) {
-            return None;
+            return Err(QueueRefusal::InvalidPredecessor);
         }
 
         // Do not expose queue membership before both it and its ID high-water
@@ -3379,13 +3395,14 @@ impl BuildHistory {
         drop(queue);
         pending.push_back(state.clone());
         let position = pending.len();
-        self.commit_queue(active, pending, None, None).ok()?;
+        self.commit_queue(active, pending, None, None)
+            .map_err(QueueRefusal::Persistence)?;
         debug!(
             "Build queued: id={}, position={}, project={}",
             id, position, state.project_id
         );
 
-        Some((
+        Ok((
             state,
             QueuedWaiterClaim {
                 queue_id: id,
@@ -3684,12 +3701,6 @@ impl BuildHistory {
     /// Get the current queue depth.
     pub fn queue_depth(&self) -> usize {
         self.queued.read().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// The queue limit, if the queue has reached it.
-    pub fn full_queue_limit(&self) -> Option<usize> {
-        let limit = self.max_queue_depth;
-        (limit > 0 && self.queue_depth() >= limit).then_some(limit)
     }
 
     /// Check if the queue is empty.
@@ -13273,7 +13284,7 @@ mod tests {
 
     fn enqueue_retry_attempt(
         history: &BuildHistory,
-    ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
+    ) -> Result<(QueuedBuildState, QueuedWaiterClaim), QueueRefusal> {
         history.enqueue_selection_build(
             "retry-project".into(),
             "cargo build".into(),
@@ -13297,7 +13308,10 @@ mod tests {
         let (queued, claim) = enqueue_retry_attempt(&history).unwrap();
         assert_eq!(queued.previous_attempt_id, Some(previous.id));
         assert!(
-            enqueue_retry_attempt(&history).is_none(),
+            matches!(
+                enqueue_retry_attempt(&history),
+                Err(QueueRefusal::InvalidOwner)
+            ),
             "duplicate waiter rejected"
         );
         assert!(
@@ -13465,7 +13479,10 @@ mod tests {
         let restored = BuildHistory::load_from_file(&path, 10).unwrap();
         assert!(restored.wrapper_cancelled("retrying"));
         assert!(restored.queued_build(queued.id).is_none());
-        assert!(enqueue_retry_attempt(&restored).is_none());
+        assert!(matches!(
+            enqueue_retry_attempt(&restored),
+            Err(QueueRefusal::Cancelled)
+        ));
         assert!(
             restored
                 .complete_durable(
@@ -14875,7 +14892,8 @@ mod tests {
         );
 
         // Third should fail
-        assert_eq!(history.full_queue_limit(), Some(2));
+        assert_eq!(history.queue_depth(), 2);
+        let refused = enqueue_retry_attempt(&history).unwrap_err();
         assert!(
             history
                 .enqueue_build("proj-c".into(), "build".into(), 3, 4, None)
@@ -14883,8 +14901,10 @@ mod tests {
         );
 
         // Dequeue one, then third should succeed
-        history.dequeue_build();
-        assert_eq!(history.full_queue_limit(), None);
+        history.dequeue_build().unwrap();
+        // The API may format the refusal after this slot is already free.
+        assert_eq!(history.queue_depth(), 1);
+        assert!(matches!(refused, QueueRefusal::Full(2)));
         assert!(
             history
                 .enqueue_build("proj-c".into(), "build".into(), 3, 4, None)
@@ -15002,7 +15022,7 @@ mod tests {
         }
 
         assert_eq!(history.queue_depth(), 1000);
-        assert_eq!(history.full_queue_limit(), None);
+        assert!(enqueue_retry_attempt(&history).is_ok());
     }
 
     /// bd-spkom: one line per refusal reached 586 a minute on mac-studio and

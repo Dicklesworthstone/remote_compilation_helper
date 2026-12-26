@@ -437,6 +437,9 @@ fn hook_install_refuses_invalid_or_ambiguous_policy_through_every_cli() {
                 !output.status.success(),
                 "{args:?} accepted ambiguous settings"
             );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["error"]["code"], "RCH-E004", "{args:?}");
+            assert_eq!(report["error"]["category"], "config");
             for bytes in [&output.stdout, &output.stderr] {
                 assert!(!String::from_utf8_lossy(bytes).contains("private-example"));
             }
@@ -720,6 +723,85 @@ fn codex_hook_uses_the_selected_home_and_never_promises_host_trust() {
             .contains("rch-hook")
     );
     assert!(!fixture.root.path().join("home/.codex/config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_edits_explain_invalid_user_settings_without_disclosing_commands() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let root = fixture.root.path();
+    let codex = root.join("custom-user/config.toml");
+    let gemini = root.join("gemini/.gemini/settings.json");
+    let group = "[[hooks.PreToolUse]]\nmatcher = '^Bash$'\n";
+    let handler = "[[hooks.PreToolUse.hooks]]\ntype = 'command'\ncommand = 'rch-hook'\n";
+    let duplicate = format!("{group}{handler}{handler}");
+    for (agent, path, original, code, hint) in [
+        (
+            "codex",
+            &codex,
+            duplicate.as_str(),
+            "RCH-E004",
+            "hooks.json",
+        ),
+        (
+            "codex",
+            &codex,
+            "[private-example",
+            "RCH-E003",
+            "config.toml",
+        ),
+        (
+            "gemini",
+            &gemini,
+            r#"{"hooks":{"BeforeTool":[{"matcher":"^run_shell_command$","hooks":[{"type":"command","command":"rch-hook"},{"type":"command","command":"rch-hook"}]}]}}"#,
+            "RCH-E004",
+            "settings.json",
+        ),
+        (
+            "gemini",
+            &gemini,
+            r#"{"private-example":"#,
+            "RCH-E004",
+            "JSON",
+        ),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, original).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = path.metadata().unwrap();
+        for action in ["install-hook", "uninstall-hook"] {
+            for dry_run in [true, false] {
+                let mut cmd = fixture.command();
+                cmd.env("GEMINI_CLI_HOME", root.join("gemini"))
+                    .args(["--json", "agents", action, agent]);
+                if dry_run {
+                    cmd.arg("--dry-run");
+                }
+                let output = cmd.output().unwrap();
+                assert!(!output.status.success(), "{agent} {action} {dry_run}");
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["error"]["code"], code, "{agent} {action} {dry_run}");
+                assert_eq!(report["error"]["category"], "config");
+                assert!(
+                    report["error"]["remediation"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains(hint)
+                );
+                for bytes in [&output.stdout, &output.stderr] {
+                    assert!(!String::from_utf8_lossy(bytes).contains("private-example"));
+                }
+                let after = path.metadata().unwrap();
+                assert_eq!(after.ino(), before.ino());
+                assert_eq!(after.mode(), before.mode());
+                assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+                assert_eq!(std::fs::read(path).unwrap(), original.as_bytes());
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1018,10 +1100,22 @@ printf '%s\n' {}
 #[tokio::test]
 #[ignore = "requires codex-cli 0.179.0 on PATH"]
 async fn codex_hook_client_discovers_the_installed_command_without_approval() {
+    check_codex_hook_client("0.179.0").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires codex-cli 0.180.0 on PATH"]
+async fn codex_hook_client_0_180_0_discovers_the_installed_command_without_approval() {
+    check_codex_hook_client("0.180.0").await;
+}
+
+#[cfg(unix)]
+async fn check_codex_hook_client(expected_version: &str) {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    async fn discover(fixture: &HookInstallFixture) -> Vec<Value> {
+    async fn discover(fixture: &HookInstallFixture, expected_version: &str) -> Vec<Value> {
         let cwd = fixture.root.path().canonicalize().unwrap();
         let mut child = tokio::process::Command::new("codex")
             .args(["app-server", "--listen", "stdio://"])
@@ -1050,7 +1144,12 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
             .await
             .unwrap();
         let mut initialized = false;
-        while let Some(line) = lines.next_line().await.unwrap() {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("Codex discovery ended without a complete hooks/list reply");
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["id"] == 1 {
                 assert!(!initialized);
@@ -1058,7 +1157,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
                     message["result"]["userAgent"]
                         .as_str()
                         .unwrap()
-                        .starts_with("rch_discovery/0.179.0 ")
+                        .starts_with(&format!("rch_discovery/{expected_version} "))
                 );
                 initialized = true;
                 let ready = json!({"jsonrpc":"2.0","method":"initialized","params":{}});
@@ -1074,12 +1173,12 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["cwd"], json!(cwd));
                 assert_eq!(rows[0]["errors"], json!([]));
+                assert_eq!(rows[0]["warnings"], json!([]));
                 drop(input);
                 assert!(child.wait().await.unwrap().success());
                 return rows[0]["hooks"].as_array().unwrap().clone();
             }
         }
-        panic!("Codex discovery ended without a complete hooks/list reply");
     }
 
     let fixture = HookInstallFixture::new();
@@ -1096,7 +1195,10 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
             .output()
             .unwrap();
         assert!(output.status.success());
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["verification"].clone()
+        let report = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        let verification = &report["data"]["verification"];
+        assert_eq!(verification["client_version"], expected_version);
+        verification.clone()
     };
     let command = shell_words::quote(fixture.frontend.to_str().unwrap()).into_owned();
     let old = format!(
@@ -1105,7 +1207,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     );
     std::fs::write(&config, &old).unwrap();
     let budget = std::time::Duration::from_secs(2);
-    let before = tokio::time::timeout(budget, discover(&fixture))
+    let before = tokio::time::timeout(budget, discover(&fixture, expected_version))
         .await
         .unwrap();
     assert!(before.is_empty());
@@ -1115,7 +1217,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     let install = fixture.output(&["agents", "install-hook", "codex"]);
     assert!(install.status.success());
     let installed = std::fs::read(&config).unwrap();
-    let after = tokio::time::timeout(budget, discover(&fixture))
+    let after = tokio::time::timeout(budget, discover(&fixture, expected_version))
         .await
         .unwrap();
     assert_eq!(after.len(), 1);
@@ -1141,8 +1243,14 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
          [[hooks.PreToolUse.hooks]]\ntype = 'command'\ncommand = {}\n",
         toml::Value::String(command)
     );
+    let (_, second) = nested.split_once("[[hooks.PreToolUse.hooks]]").unwrap();
     for (name, contents, count) in [
         ("old", old, 0),
+        (
+            "two-handlers",
+            format!("{nested}[[hooks.PreToolUse.hooks]]{second}"),
+            2,
+        ),
         ("single", nested.clone(), 1),
         ("double", nested.repeat(2), 2),
         ("empty", String::new(), 0),
