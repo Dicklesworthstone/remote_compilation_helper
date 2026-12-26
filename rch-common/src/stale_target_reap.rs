@@ -650,9 +650,8 @@ pub fn source_claim_gc_guard_fragment_with_registry(registry: &str) -> String {
     source_claim_gate_fragment(registry)
 }
 
-fn source_claim_gate_fragment(registry: &str) -> String {
-    const GATE: &str = r#"
-trap '' HUP;
+/// `sync` for every script that writes the claim registry under its lock.
+const REGISTRY_SYNC: &str = r#"
 sync() {
     # GNU `sync -f` waits for everything unwritten on the file system, which is
     # mostly other builds' output, while every admission on the worker waits
@@ -664,6 +663,11 @@ sync() {
     fi;
     command sync "$@";
 };
+"#;
+
+fn source_claim_gate_fragment(registry: &str) -> String {
+    const GATE: &str = r#"
+trap '' HUP;
 __gc_source_recent_activity() {
     if __gc_recent_path=$(find "$1" -mmin -"$2" -print -quit); then
         if [ -n "$__gc_recent_path" ]; then return 0; fi;
@@ -904,7 +908,7 @@ __gc_source_begin() {
 };
 "#;
     format!(
-        "__gc_source_registry={}; {}\n{SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{GATE}",
+        "__gc_source_registry={}; {}\n{SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{REGISTRY_SYNC}{GATE}",
         shell_escape::escape(registry.into()),
         crate::recovery_reserve::GC_SHELL_HELPERS,
     )
@@ -3202,7 +3206,7 @@ pub fn abandoned_gc_claims_command_with_registry(
     let registry = shell_escape::escape(registry.into());
     let apply = u8::from(apply);
     format!(
-        r#"{scratch}{capture}r={registry}; min={min_age_minutes}; apply={apply};
+        r#"{scratch}{capture}{REGISTRY_SYNC}r={registry}; min={min_age_minutes}; apply={apply}; moved=0;
 if [ ! -d "$r" ] || [ -L "$r" ]; then printf 'RCH_GC_CLAIMS none\n'; exit 0; fi;
 if [ -L "$r/metadata.lock" ]; then printf 'RCH_GC_CLAIMS unsafe-lock\n'; exit 0; fi;
 if ! command -v flock >/dev/null 2>&1; then printf 'RCH_GC_CLAIMS no-flock\n'; exit 0; fi;
@@ -3251,13 +3255,13 @@ for c in "$r"/fc-*.claim; do
     elif [ "$apply" = 1 ]; then
       dest="$r/released/$n";
       if [ ! -L "$r/released" ] && (umask 077; mkdir -p -- "$r/released") && [ ! -e "$dest" ] && [ ! -L "$dest" ] \
-        && mv -- "$c" "$dest" && sync -f "$dest" && sync -f "$r/released"; then v=released; why=abandoned;
+        && mv -- "$c" "$dest" && moved=1 && sync -f "$dest" && sync -f "$r/released"; then v=released; why=abandoned;
       else why=release-failed; fi;
     else v=would-release; why=abandoned; fi;
   fi;
   printf 'RCH_GC_CLAIM %s %s %s %s %s\n' "$v" "$why" "$age" "$n" "$p";
 done;
-sync -f "$r" 2>/dev/null || :;
+if [ "$moved" = 1 ]; then sync -f "$r" 2>/dev/null || :; fi;
 "#,
         capture = GC_SNAPSHOT_CAPTURE,
         scratch = crate::recovery_reserve::GC_SHELL_HELPERS,
@@ -8401,10 +8405,18 @@ snapshot)
     ps\ *) printf '123 sleep\n' > "$out" ;;
     *) exit 125 ;;
     esac ;;
+sync) [ "$1" = file-sync ] && printf '%s\n' "$3" >> "$RCH_TEST_SYNCED" ;;
 *) exit 125 ;;
 esac
 "#,
         );
+        // Every build on the worker waits while the claim is moved, so the move
+        // must not wait for what other builds have written.
+        tool(
+            "sync",
+            "#!/bin/sh\nprintf 'whole file system\\n' >> \"$RCH_TEST_SYNCED\"\n",
+        );
+        let synced = tmp.path().join("synced");
         let record = tmp.path().join("record");
         std::fs::write(&record, b"/fixture-owned-target\n").unwrap();
         let digest = Command::new("sha256sum").arg(&record).output().unwrap();
@@ -8428,8 +8440,10 @@ esac
                 .args(["-c", &command])
                 .env("PATH", &path)
                 .env("RCH_WKR_BIN", &worker)
+                .env("RCH_RECOVERY_RESERVE_WKR", &worker)
                 .env("RCH_GC_SCRATCH", tmp.path())
                 .env_remove("RCH_RECOVERY_GC_CLAIM")
+                .env("RCH_TEST_SYNCED", &synced)
                 .env("RCH_TEST_OS", os)
                 .env("RCH_TEST_LSOF", lsof)
                 .env("RCH_TEST_HANDLE", handle)
@@ -8468,13 +8482,25 @@ esac
             assert_eq!(run("Darwin", "complete", held, &old), keep("open-handle"));
         }
         assert!(claim.is_file());
+        assert!(!synced.exists(), "nothing was moved, so nothing to flush");
 
         assert_eq!(
             run("Darwin", "complete", free, &old),
             ("ok".into(), Some("released abandoned".into()))
         );
         assert!(!claim.exists());
-        assert!(registry.join("released").join(name).is_file());
+        let released = registry.join("released").join(name);
+        assert!(released.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&synced).unwrap(),
+            format!(
+                "{}\n{}\n{}\n",
+                released.display(),
+                registry.join("released").display(),
+                registry.display()
+            ),
+            "only the moved record and the two folders are flushed"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
