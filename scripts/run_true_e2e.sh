@@ -10,6 +10,11 @@
 #
 # Options:
 #   --filter PATTERN     Only run tests matching PATTERN
+#   --report-attribution BIN
+#                        Run just the report test from a prebuilt true_e2e binary
+#                        on this dispatcher. Requires a dedicated RCH_WORKER
+#                        and an absolute path to the candidate in RCH_E2E_RCH_BIN.
+#                        Set RCH_E2E_PACKAGED_RCH for a cross-version pair.
 #   --verbose, -v        Enable verbose output
 #   --ci                 CI mode: skip gracefully if no workers available
 #   --junit FILE         Write JUnit XML report to FILE
@@ -54,6 +59,8 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Default settings
 FILTER=""
+REPORT_TEST_BIN=""
+readonly REPORT_TEST='performance_tests::strict_remote_report_attribution'
 VERBOSE=0
 CI_MODE=0
 JUNIT_FILE=""
@@ -85,7 +92,6 @@ TOTAL_DURATION_MS=0
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[0;33m'
-readonly BLUE='\033[0;34m'
 readonly CYAN='\033[0;36m'
 readonly DIM='\033[2m'
 readonly BOLD='\033[1m'
@@ -168,6 +174,11 @@ parse_args() {
                 FILTER="${2:-}"
                 shift 2
                 ;;
+            --report-attribution)
+                REPORT_TEST_BIN="${2:-}"
+                [[ -n "$REPORT_TEST_BIN" ]] || die_config "Missing true_e2e binary"
+                shift 2
+                ;;
             --verbose|-v)
                 VERBOSE=1
                 shift
@@ -211,6 +222,18 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ -n "$REPORT_TEST_BIN" ]]; then
+        [[ -z "$FILTER" ]] || die_config "Report attribution selects its own exact test"
+        [[ -n "${RCH_WORKER:-}" && "$RCH_WORKER" != *,* ]] ||
+            die_config "Pin one dedicated Linux worker with RCH_WORKER"
+        [[ -f "$REPORT_TEST_BIN" && -x "$REPORT_TEST_BIN" ]] ||
+            die_config "Expected an executable true_e2e binary"
+        [[ "${RCH_E2E_RCH_BIN:-}" == /* && -f "$RCH_E2E_RCH_BIN" && -x "$RCH_E2E_RCH_BIN" ]] ||
+            die_config "Set RCH_E2E_RCH_BIN to the absolute path of the candidate rch"
+        REPORT_TEST_BIN="$(realpath "$REPORT_TEST_BIN")" || die_config "Cannot resolve true_e2e binary"
+        FILTER="$REPORT_TEST"
+        umask 077
+    fi
 }
 
 # ============================================================================
@@ -364,8 +387,18 @@ setup_test_environment() {
     log "INFO" "SETUP" "Setting up test environment..."
 
     # Create results directory
-    mkdir -p "$RESULTS_DIR"
-    mkdir -p "$LOG_DIR"
+    if [[ -n "$REPORT_TEST_BIN" ]]; then
+        # Keep each run's receipts private, including consecutive invocations
+        # during the same second and runs sharing a log directory.
+        mkdir -p "$PROJECT_ROOT/test-results"
+        RESULTS_DIR=$(mktemp -d "$RESULTS_DIR.XXXXXXXX")
+        local parent="${RCH_E2E_LOG_DIR:-$RESULTS_DIR}"
+        mkdir -p "$parent"
+        LOG_DIR=$(mktemp -d "$parent/logs.XXXXXXXX")
+    else
+        mkdir -p "$RESULTS_DIR"
+        mkdir -p "$LOG_DIR"
+    fi
 
     log "INFO" "SETUP" "Results directory: $RESULTS_DIR"
     log "INFO" "SETUP" "Log directory: $LOG_DIR"
@@ -401,7 +434,8 @@ run_tests() {
 
     cd "$PROJECT_ROOT"
 
-    local test_args=("--features" "true-e2e")
+    local test_cmd=(cargo test --features true-e2e)
+    local test_args=()
     test_args+=("--" "--test-threads=1")  # Run serially for E2E tests
 
     # Live-worker tests are explicitly marked `#[ignore]` so default offline runs
@@ -421,13 +455,20 @@ run_tests() {
         test_args+=("--nocapture")
     fi
 
+    if [[ -n "$REPORT_TEST_BIN" ]]; then
+        # The dispatcher owns the journals. Keep this invocation here even
+        # when Cargo builds the binaries on a different host.
+        test_cmd=("$REPORT_TEST_BIN")
+        test_args=(--ignored --exact "$REPORT_TEST" --show-output --test-threads=1)
+    fi
+
     local test_log="$LOG_DIR/tests.log"
     local test_exit_code=0
 
     START_TIME=$(date +%s%3N)
 
     # Run tests and capture output
-    if cargo test "${test_args[@]}" 2>&1 | tee "$test_log"; then
+    if "${test_cmd[@]}" "${test_args[@]}" 2>&1 | tee "$test_log"; then
         test_exit_code=0
     else
         test_exit_code=$?
@@ -438,6 +479,12 @@ run_tests() {
 
     # Parse test results from output
     parse_test_results "$test_log"
+    if [[ -n "$REPORT_TEST_BIN" && "$test_exit_code" == 0 ]] &&
+       { [[ "$TESTS_RUN" != 1 || "$TESTS_PASSED" != 1 ]] ||
+         ! grep -Fxq "test $REPORT_TEST ... ok" "$test_log"; }; then
+        log "ERROR" "TEST" "Expected exactly one successful $REPORT_TEST"
+        return 1
+    fi
 
     return $test_exit_code
 }
@@ -794,8 +841,11 @@ main() {
     # Setup
     setup_test_environment
 
-    # Pre-flight checks
-    if [[ "$SKIP_PREFLIGHT" == "0" ]]; then
+    # The report test uses the pinned worker in the dispatcher's live
+    # configuration. Probing the first host in workers_test.toml is unrelated.
+    if [[ -n "$REPORT_TEST_BIN" ]]; then
+        log "INFO" "PREFLIGHT" "Running the prebuilt report test on $RCH_WORKER"
+    elif [[ "$SKIP_PREFLIGHT" == "0" ]]; then
         if ! run_preflight_checks; then
             if [[ "$CI_MODE" == "1" ]]; then
                 log "INFO" "MAIN" "Exiting gracefully (CI mode, no workers)"
@@ -810,15 +860,16 @@ main() {
     fi
 
     # Build
-    if ! build_project; then
+    if [[ -z "$REPORT_TEST_BIN" ]] && ! build_project; then
         log "ERROR" "MAIN" "Build failed"
         exit 2
     fi
 
     # Run tests
     local test_exit=0
-    if ! run_tests; then
-        test_exit=1
+    run_tests || test_exit=$?
+    if [[ "$test_exit" != 0 && "$TESTS_FAILED" == 0 ]]; then
+        die "Test runner exited with status $test_exit without reporting a failed test"
     fi
 
     # Generate reports

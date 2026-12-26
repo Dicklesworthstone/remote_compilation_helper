@@ -1,3 +1,4 @@
 perf.data
 perf.data.old
 /.ruff_cache/
+/test-results/run_*/

@@ -1843,6 +1843,31 @@ worker can start the right command and still return an old report or split
 `two words` into two arguments. Reattaching by wrapper ID checks that the
 daemon and the caller agree about which attempt finished.
 
+#### Verify which job published a report
+
+On a dedicated Linux dispatcher and worker, run the report test from the
+checkout that matches the prebuilt `true_e2e` test binary and `rch` client.
+The runner starts the test on the dispatcher so it can read the original
+job journals. Each fixture runs its Rust program through `rch exec --job`.
+
+```bash
+RCH_WORKER=builder-1 RCH_E2E_RCH_BIN=/opt/candidate/rch \
+  scripts/run_true_e2e.sh --report-attribution /opt/candidate/true_e2e
+```
+
+The test compares [saved digests](#saving-a-report-digest) with
+[journal lookups](#looking-up-a-published-digest) and current files in
+JSON and TOON. Two jobs can both exit 17 and deliver reports to the same
+directory. A nested file from the first job may still be there when the
+second job publishes an empty directory. The test checks both wrappers
+again after a merge and checks the first after a local edit.
+
+Set `RCH_E2E_PACKAGED_RCH` to an absolute path to a separate installed
+client supporting `--fresh-result-dirs`, `--result-dest` and `--verify-result`
+to include a cross-version pair. The installed client writes the first
+reports, the candidate writes the second, and both inspect each delivery.
+The runner keeps the fixtures, receipts and logs for inspection.
+
 ### Measuring concurrent builds with rabs-replay
 
 Fifteen commands in a log can describe one agent working through a list or

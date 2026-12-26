@@ -9,6 +9,7 @@
 **/target/
 dist/
 tests/true_e2e/fixtures/**/target/
+/test-results/run_*/
 **/*.rs.bk
 Cargo.lock
 a.out
