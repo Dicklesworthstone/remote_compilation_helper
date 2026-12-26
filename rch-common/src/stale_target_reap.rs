@@ -3343,8 +3343,9 @@ pub fn parse_gc_claim_reports(stdout: &str) -> (Option<String>, Vec<GcClaimRepor
 
 /// Least age, by both root mtime and ctime, before a retained source copy may be
 /// removed automatically. The owner approved "over 3 days" (bd-psywj,
-/// 2026-12-21), so this is a constant and not a setting.
-pub const RETAINED_SOURCE_MIN_AGE_MINUTES: u64 = 3 * 24 * 60;
+/// 2026-12-21) and left a shorter limit to us on 2026-12-25 (bd-rk4tn). It is
+/// the owner's decision, so this is a constant and not a setting.
+pub const RETAINED_SOURCE_MIN_AGE_MINUTES: u64 = 12 * 60;
 
 /// No copy is started once a pass has run this long. The daemon visits workers
 /// one at a time, so a backlog on a slow disk must not hold up the others; the

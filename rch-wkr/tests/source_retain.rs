@@ -960,6 +960,47 @@ mod retirement {
         assert_eq!((sweep.seen, sweep.young), (1, 1), "{stdout}");
     }
 
+    /// bd-rk4tn: the daemon's own limit is 12 hours. The clock of the pass runs
+    /// ahead, because no program can set the change time of a folder.
+    #[test]
+    fn a_copy_goes_after_twelve_hours_and_never_while_it_is_claimed() {
+        const TWELVE_HOURS: u64 = 12 * 60 * 60;
+        let mut fleet = Fleet::new();
+        let copy = fleet.retain(&format!("project/paired-{KEY}"));
+        let claimed = fleet.retain(&format!("claimed/paired-{KEY}"));
+        fleet.claim("aa01", &claimed, "claim");
+        let clock = |ahead_secs: u64| {
+            let tools = fleet.root.join(format!("ahead-{ahead_secs}"));
+            std::fs::create_dir(&tools).unwrap();
+            let body = format!(
+                "#!/bin/sh\n[ \"$*\" = +%s ] || exec /bin/date \"$@\"\n\
+                 echo \"$(($(/bin/date +%s) + {ahead_secs}))\"\n"
+            );
+            rch_common::testing::write_program(&tools.join("date"), body, 0o755);
+            tools
+        };
+
+        let (sweep, stdout) = fleet.sweep(
+            RETAINED_SOURCE_MIN_AGE_MINUTES,
+            Some(&clock(TWELVE_HOURS - 60)),
+        );
+        assert!(copy.join("src/input").is_file(), "{stdout}");
+        assert_eq!((sweep.seen, sweep.young), (2, 2), "{stdout}");
+
+        for (ahead_secs, removed) in [(TWELVE_HOURS + 60, 1), (10 * TWELVE_HOURS, 0)] {
+            let (sweep, stdout) =
+                fleet.sweep(RETAINED_SOURCE_MIN_AGE_MINUTES, Some(&clock(ahead_secs)));
+            assert!(!copy.exists(), "{stdout}");
+            assert!(claimed.join("src/input").is_file(), "{stdout}");
+            assert_eq!(
+                (sweep.removed, sweep.claimed, sweep.young),
+                (removed, 1, 0),
+                "{stdout}"
+            );
+        }
+        fleet.assert_no_grant_left();
+    }
+
     #[test]
     fn a_stalled_disk_ends_the_pass_before_any_removal() {
         let mut fleet = Fleet::new();

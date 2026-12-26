@@ -7706,10 +7706,11 @@ fn print_retained_sources(report: &serde_json::Value, style: &ui::Theme) {
     let total_mb = report["total_kb"].as_u64().unwrap_or(0) / 1024;
     let unclaimed_mb = report["unclaimed_kb"].as_u64().unwrap_or(0) / 1024;
     println!(
-        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; --apply keeps them, rchd removes unclaimed ones after 3 days):",
+        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; --apply keeps them, rchd removes unclaimed ones after {} hours):",
         trees.len(),
         total_mb,
         unclaimed_mb,
+        rch_common::stale_target_reap::RETAINED_SOURCE_MIN_AGE_MINUTES / 60,
     );
     for tree in trees {
         println!(

@@ -4666,7 +4666,7 @@ an interrupted move without replacing an existing retained tree. The native Rust
 checked before source ownership is acquired.
 
 While the worker target reaper is enabled, `rchd` removes these siblings once
-they are more than three days old. A sibling stays, at any age, while a source
+they are more than 12 hours old. A sibling stays, at any age, while a source
 claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
