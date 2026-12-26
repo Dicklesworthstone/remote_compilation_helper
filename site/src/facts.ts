@@ -412,6 +412,8 @@ function release(): { version: string; date?: string } {
   let why: string;
   try {
     const p = Bun.spawnSync(["gh", "release", "view", "--json", "tagName,publishedAt", "-R", "Dicklesworthstone/remote_compilation_helper"], {
+      // RCH can force terminal colors even on a pipe. Keep escape sequences out of gh's JSON.
+      env: { ...process.env, NO_COLOR: "1", CLICOLOR_FORCE: "0", FORCE_COLOR: "0" },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 15_000,
