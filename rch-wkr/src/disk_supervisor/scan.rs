@@ -119,6 +119,59 @@ fn vanished(error: rustix::io::Errno) -> bool {
     )
 }
 
+/// Whether `device` is a Linux loop device whose back file is a regular file
+/// inside an output root, on a monitored filesystem. A test that mounts such an
+/// image under its TMPDIR (which lies inside the job's output root) adds no
+/// bytes beyond that file, and the walk counts the file where it finds it, so
+/// the mount is a boundary rather than unknown space (bd-lpmnt). Anything else
+/// on an unmonitored filesystem keeps failing closed: tmpfs, FUSE, another
+/// disk, or a loop device whose back file was deleted or lies outside the
+/// outputs.
+#[cfg(target_os = "linux")]
+fn loop_back_file_inside_outputs(
+    sysfs: &Path,
+    device: u64,
+    devices: &BTreeSet<u64>,
+    output_roots: &BTreeSet<Identity>,
+) -> bool {
+    const LOOP_MAJOR: u32 = 7;
+    if rustix::fs::major(device) != LOOP_MAJOR {
+        return false;
+    }
+    let record = sysfs.join(format!(
+        "dev/block/{LOOP_MAJOR}:{}/loop/backing_file",
+        rustix::fs::minor(device)
+    ));
+    let Ok(text) = fs::read_to_string(record) else {
+        return false;
+    };
+    let path = Path::new(text.strip_suffix('\n').unwrap_or(&text));
+    // The kernel names an unlinked back file "<path> (deleted)".
+    if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return false;
+    }
+    let Ok(file) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !file.file_type().is_file() || !devices.contains(&file.dev()) {
+        return false;
+    }
+    path.ancestors().skip(1).any(|folder| {
+        fs::symlink_metadata(folder)
+            .is_ok_and(|info| output_roots.contains(&(info.dev(), info.ino())))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn loop_back_file_inside_outputs(
+    _sysfs: &Path,
+    _device: u64,
+    _devices: &BTreeSet<u64>,
+    _output_roots: &BTreeSet<Identity>,
+) -> bool {
+    false
+}
+
 fn can_skip_entry_error(error: rustix::io::Errno, is_output_root: bool) -> bool {
     vanished(error)
         || (!is_output_root && matches!(error, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM))
@@ -774,6 +827,17 @@ impl Walker<'_> {
             return Ok(None);
         }
         if !self.devices.contains(&identity.0) {
+            if loop_back_file_inside_outputs(
+                Path::new("/sys"),
+                identity.0,
+                &self.devices,
+                &self.output_roots,
+            ) {
+                // A mounted loop image holds no bytes but its back file's,
+                // which this walk counts where it meets that file.
+                self.seen.insert(identity);
+                return Ok(None);
+            }
             return Err(Failure::unavailable(
                 "unmonitored filesystem inside output root",
             ));
@@ -3446,5 +3510,131 @@ mod tests {
         let value = scanner(&target, &[]);
         assert!(!fs::read(&retained).unwrap().is_empty());
         assert_eq!(value.scan().unwrap().pool_state, value.initial.pool_state);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_loop(sysfs: &Path, minor: u32, back_file: &str) -> u64 {
+        let folder = sysfs.join(format!("dev/block/7:{minor}/loop"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("backing_file"), back_file).unwrap();
+        rustix::fs::makedev(7, minor)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_loop_image_counted_inside_the_outputs_is_a_mount_boundary() {
+        let (root, target) = tree();
+        let sysfs = root.path().join("sys");
+        let image = target.join(".rch-tmp").join("disk.img");
+        fs::create_dir(target.join(".rch-tmp")).unwrap();
+        write_output(&image, 4096);
+        let outside = root.path().join("elsewhere.img");
+        write_output(&outside, 4096);
+        let info = fs::metadata(&target).unwrap();
+        let outputs = BTreeSet::from([(info.dev(), info.ino())]);
+        let devices = BTreeSet::from([info.dev()]);
+        let check = |device| loop_back_file_inside_outputs(&sysfs, device, &devices, &outputs);
+
+        let inside = fake_loop(&sysfs, 41, &format!("{}\n", image.display()));
+        assert!(check(inside));
+        // An unlinked back file is no longer anywhere the walk could count it.
+        let deleted = fake_loop(&sysfs, 42, &format!("{} (deleted)\n", image.display()));
+        assert!(!check(deleted));
+        let elsewhere = fake_loop(&sysfs, 43, &format!("{}\n", outside.display()));
+        assert!(!check(elsewhere));
+        let folder = fake_loop(
+            &sysfs,
+            44,
+            &format!("{}\n", target.join(".rch-tmp").display()),
+        );
+        assert!(!check(folder));
+        let relative = fake_loop(&sysfs, 45, ".rch-tmp/disk.img\n");
+        assert!(!check(relative));
+        // A loop device without a back file, and a device that is not a loop.
+        assert!(!check(rustix::fs::makedev(7, 46)));
+        fake_loop(&sysfs, 47, &format!("{}\n", image.display()));
+        assert!(!check(rustix::fs::makedev(8, 47)));
+        // The back file must also sit on a filesystem the guardian monitors.
+        assert!(!loop_back_file_inside_outputs(
+            &sysfs,
+            inside,
+            &BTreeSet::new(),
+            &outputs
+        ));
+    }
+
+    /// Unmounts on drop, so a failed assertion leaves no mount behind.
+    #[cfg(target_os = "linux")]
+    struct Mounted(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Mounted {
+        fn new(options: &[&str], source: &Path, point: &Path) -> Self {
+            let status = std::process::Command::new("mount")
+                .args(options)
+                .arg(source)
+                .arg(point)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mount {source:?} on {point:?}");
+            Self(point.to_owned())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    /// Run as root on a Linux worker:
+    /// `cargo test -p rch-wkr --bin rch-wkr mounted_loop_image -- --ignored`.
+    /// The tree lives in /var/tmp, outside the outputs of the job that runs the
+    /// test, so the guardian supervising that job does not meet these mounts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, mkfs.ext4 and loop devices"]
+    fn mounted_loop_image_inside_the_outputs_is_counted_and_tmpfs_still_fails() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let target = fs::canonicalize(root.path()).unwrap().join("target");
+        fs::create_dir(&target).unwrap();
+        let image = target.join("fs.img");
+        fs::File::create(&image).unwrap().set_len(64 * MIB).unwrap();
+        let formatted = std::process::Command::new("mkfs.ext4")
+            .args(["-q", "-F"])
+            .arg(&image)
+            .status()
+            .unwrap();
+        assert!(formatted.success());
+        let point = target.join("mnt");
+        fs::create_dir(&point).unwrap();
+        let empty = measure_outputs(std::slice::from_ref(&target), &target, None, 100, || {})
+            .unwrap()
+            .total;
+
+        let mounted = Mounted::new(&["-o", "loop"], &image, &point);
+        fs::write(point.join("written inside"), vec![0x5a; 4 * MIB as usize]).unwrap();
+        rustix::fs::sync();
+        let scan =
+            measure_outputs(std::slice::from_ref(&target), &target, None, 100, || {}).unwrap();
+        // The image's own blocks grew with most of what was written inside it
+        // (mkfs already allocated a few blocks the new file may land on).
+        assert!(scan.total >= empty + 3 * MIB, "{} vs {empty}", scan.total);
+        drop(mounted);
+
+        // A tmpfs holds bytes no walk of the outputs can see: still refused.
+        let _tmpfs = Mounted::new(
+            &["-t", "tmpfs", "-o", "size=8m"],
+            Path::new("tmpfs"),
+            &point,
+        );
+        let refused =
+            measure_outputs(std::slice::from_ref(&target), &target, None, 100, || {}).unwrap_err();
+        assert_eq!(refused.reason, "monitor_unavailable");
+        assert!(
+            refused.detail.contains("unmonitored filesystem"),
+            "{refused}"
+        );
     }
 }
