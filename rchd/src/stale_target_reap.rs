@@ -1643,8 +1643,11 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
-        let registry = base.join("claims-v1");
+        // Both folders are private on a worker, and the reserve insists on it;
+        // tempdir() follows the umask.
+        let registry = base.join("rch-source-authority-locks/claims-v1");
         std::fs::DirBuilder::new()
+            .recursive(true)
             .mode(0o700)
             .create(&registry)
             .unwrap();
