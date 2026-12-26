@@ -379,6 +379,11 @@ pass and its absence from the dispatcher queue does not prove remote termination
 
 A worker can retire an abandoned claim only after checking every process's working directory, root, open descriptors and command line. `incomplete-handles` means the claim remains in place. On Linux, an ordinary login often cannot inspect descriptors held by other users, including root.
 
+The daemon's periodic stale-target sweep releases such claims by itself once they
+are six hours old, on Linux and macOS workers. It logs every claim it releases,
+and every old one it has to keep with the reason. `rch gc --apply` does the same
+at once.
+
 Target GC, local staging cleanup and upload scratch pruning also need reliable
 process visibility. On Linux they use the system reader below when present.
 Without it, the worker's native census must succeed. A denied read, a broken

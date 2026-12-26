@@ -3222,6 +3222,35 @@ sync -f "$r" 2>/dev/null || :;
     )
 }
 
+/// Release abandoned GC reservations as part of the daemon's periodic sweep
+/// (bd-mxp3v). Most workers have no claim old enough to judge, and builds wait
+/// for the registry lock, so this looks for one before it takes any lock.
+#[must_use]
+pub fn abandoned_gc_claims_sweep_command() -> String {
+    abandoned_gc_claims_sweep_command_with_registry(
+        SOURCE_CLAIM_REGISTRY,
+        ABANDONED_GC_CLAIM_MIN_MINUTES,
+    )
+}
+
+/// [`abandoned_gc_claims_sweep_command`] against an explicit registry and age.
+#[must_use]
+pub fn abandoned_gc_claims_sweep_command_with_registry(
+    registry: &str,
+    min_age_minutes: u64,
+) -> String {
+    let release = with_gc_recovery_reserve(
+        registry,
+        &abandoned_gc_claims_command_with_registry(true, registry, min_age_minutes),
+    );
+    let registry = shell_escape::escape(registry.into());
+    format!(
+        "if [ -n \"$(find {registry} -maxdepth 1 -type f -name 'fc-*.claim' \
+         -mmin +{min_age_minutes} 2>/dev/null | head -n 1)\" ]; then {release}; \
+         else printf 'RCH_GC_CLAIMS none\\n'; fi"
+    )
+}
+
 /// One `RCH_GC_CLAIM` line from [`abandoned_gc_claims_command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcClaimReport {
@@ -8287,7 +8316,9 @@ esac
         let tool = |name: &str, body: &str| {
             let path = tools.join(name);
             std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Executable for everyone: on a network share the file can belong to
+            // another user, and the shell would then run the real tool instead.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
         tool("uname", "#!/bin/sh\nprintf '%s\\n' \"$RCH_TEST_OS\"\n");
