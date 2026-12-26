@@ -27060,11 +27060,21 @@ func main() {
             .expect("execute actual retained-source command")
     }
 
+    /// A folder that is gone when the guard is dropped. Kept on a worker, the
+    /// retention markers of these tests would hold the whole mirror for good
+    /// (bd-q7vsu).
+    #[cfg(target_os = "linux")]
+    fn removed_fixture() -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let path = guard.path().canonicalize().unwrap();
+        (guard, path)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn source_retention_preserves_real_files_links_and_retry_identity() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-        let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let (_guard, fixture) = removed_fixture();
         let source = fixture.join("source with ' quotes and α");
         let retained = fixture.join("retained with ' quotes and α");
         let identity = "1234567890abcdef1234567890abcdef";
@@ -27139,7 +27149,7 @@ func main() {
     #[test]
     fn source_retention_never_replaces_foreign_destinations_or_markers() {
         use std::os::unix::fs::symlink;
-        let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let (_guard, fixture) = removed_fixture();
         let identity = "1234567890abcdef1234567890abcdef";
         for (index, foreign_file) in [false, true].into_iter().enumerate() {
             let source = fixture.join(format!("source-{index}"));
@@ -27317,7 +27327,7 @@ func main() {
     #[test]
     fn owned_closure_freshness_preserves_unchanged_inputs_and_invalidates_rollback() {
         use std::os::unix::fs::MetadataExt;
-        let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let (_guard, fixture) = removed_fixture();
         let source = fixture.join("owned source with ' quotes");
         let control = PathBuf::from(format!("{}.freshness", source.display()));
         let pool = fixture.join("stable target");
@@ -27412,7 +27422,7 @@ func main() {
     #[cfg(target_os = "linux")]
     #[test]
     fn unverified_owned_attempts_force_freshness_beyond_cached_artifacts() {
-        let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let (_guard, fixture) = removed_fixture();
         let identity = "1".repeat(64);
         let first = "00000000000000000000000000000001";
         let unfinished = "00000000000000000000000000000002";

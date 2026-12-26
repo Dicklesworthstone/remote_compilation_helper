@@ -15637,10 +15637,9 @@ mod tests {
     async fn restart_lease_census_counts_large_mixed_directory_and_preserves_history() {
         const ENTRIES: usize = 65_546;
         const JOURNALS: usize = 27_529;
-        let directory = tempfile::Builder::new()
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap();
+        // Removed afterwards: kept, these files take 260 MiB on the worker
+        // after every run (bd-q7vsu).
+        let directory = tempfile::tempdir().unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut history = make_test_lease(stale, std::process::id());
@@ -15817,7 +15816,11 @@ mod tests {
     #[tokio::test]
     async fn drain_polls_reuse_settled_history_and_still_track_live_leases() {
         const SETTLED: usize = 20_000;
-        let ctx = make_test_context(WorkerPool::new());
+        // Removed afterwards: kept, these files take 80 MiB on the worker
+        // after every run (bd-q7vsu).
+        let leases = tempfile::tempdir().unwrap();
+        let mut ctx = make_test_context(WorkerPool::new());
+        ctx.client_lease_dir = leases.path().to_owned();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut history = make_test_lease(stale, std::process::id());

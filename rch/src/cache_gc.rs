@@ -900,7 +900,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn execute_only_removes_prune_entries_and_revalidates() {
-        let root = retained_fixture("staging-gc-positive-");
+        let (_guard, root) = staging_fixture("staging-gc-positive-");
         let base = root.join("staging");
         let registry = root.join("claims");
         let tree_dir = base.join("proj/hash");
@@ -977,24 +977,19 @@ mod tests {
         );
     }
 
+    /// A folder that is gone when the guard is dropped. Kept on a worker, the
+    /// markers in it would hold the whole mirror for good (bd-q7vsu).
     #[cfg(target_os = "linux")]
-    fn retained_fixture(prefix: &str) -> PathBuf {
-        let path = tempfile::Builder::new()
-            .prefix(prefix)
-            .disable_cleanup(true)
-            .tempdir()
-            .unwrap()
-            .keep()
-            .canonicalize()
-            .unwrap();
-        eprintln!("Retained cache-clean fixture: {}", path.display());
-        path
+    fn staging_fixture(prefix: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let path = guard.path().canonicalize().unwrap();
+        (guard, path)
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn future_modified_input_is_retained_even_with_zero_minimum_age() {
-        let root = retained_fixture("staging-gc-future-");
+        let (_guard, root) = staging_fixture("staging-gc-future-");
         let base = root.join("staging");
         let registry = root.join("claims");
         let tree = base.join("project/hash");
@@ -1042,7 +1037,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn staging_gc_preserves_shared_cache_even_through_a_base_alias() {
-        let root = retained_fixture("staging-gc-shared-");
+        let (_guard, root) = staging_fixture("staging-gc-shared-");
         let shared = root.join(".cache/rch");
         let alias = root.join("staging");
         let registry = root.join("claims");
@@ -1084,7 +1079,7 @@ mod tests {
     #[test]
     fn retained_source_containers_and_marked_ancestors_never_authorize_cleanup() {
         for project in ["source-content-pair-key.retained-owner", "legacy-project"] {
-            let root = retained_fixture("staging-gc-retention-");
+            let (_guard, root) = staging_fixture("staging-gc-retention-");
             let base = root.join("staging");
             let registry = root.join("claims");
             let tree = base.join(project).join("projects");
@@ -1119,7 +1114,7 @@ mod tests {
     #[test]
     fn apply_rechecks_new_source_claims_and_retention_after_preview() {
         for hold in ["claim", "marker"] {
-            let root = retained_fixture("staging-gc-new-custody-");
+            let (_guard, root) = staging_fixture("staging-gc-new-custody-");
             let base = root.join("staging");
             let registry = root.join("claims");
             let tree = base.join("project/hash");
@@ -1168,7 +1163,7 @@ mod tests {
     #[test]
     fn changed_inputs_replaced_trees_and_aliased_parents_refuse_the_old_proposal() {
         for change in ["input", "tree", "parent"] {
-            let root = retained_fixture("staging-gc-changed-");
+            let (_guard, root) = staging_fixture("staging-gc-changed-");
             let base = root.join("staging");
             let registry = root.join("claims");
             let tree = base.join("project/hash");
@@ -1214,7 +1209,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn removal_requires_the_same_physical_candidate_as_the_acquired_claim() {
-        let root = retained_fixture("staging-gc-claim-binding-");
+        let (_guard, root) = staging_fixture("staging-gc-claim-binding-");
         let base = root.join("staging");
         let tree = base.join("project/hash");
         let other = root.join("other/project/hash");
@@ -1255,7 +1250,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn preview_preserves_unknown_pending_records_and_detects_live_descriptors() {
-        let root = retained_fixture("staging-gc-observation-");
+        let (_guard, root) = staging_fixture("staging-gc-observation-");
         let base = root.join("staging");
         let registry = root.join("claims");
         let tree = base.join("project/hash");
@@ -1305,7 +1300,7 @@ mod tests {
     fn a_blocked_process_census_keeps_the_folder_and_names_the_process() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = retained_fixture("staging-gc-blocked-");
+        let (_guard, root) = staging_fixture("staging-gc-blocked-");
         let base = root.join("staging");
         let registry = root.join("claims");
         let tree = base.join("project/hash");

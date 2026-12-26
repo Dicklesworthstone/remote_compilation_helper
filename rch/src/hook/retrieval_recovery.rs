@@ -21191,7 +21191,10 @@ esac
         );
         if std::env::var_os(CHILD).is_none() {
             for lost_log in ["no", "yes"] {
-                let root = tempfile::tempdir().unwrap().keep();
+                // Removed afterwards: kept on a worker, the retained folder in
+                // it would hold the whole mirror for good (bd-q7vsu).
+                let fixture = tempfile::tempdir().unwrap();
+                let root = fixture.path().to_owned();
                 let bin = root.join("bin");
                 std::fs::create_dir(&bin).unwrap();
                 let ssh = bin.join("ssh");

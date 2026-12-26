@@ -6499,9 +6499,10 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         use std::os::unix::fs::PermissionsExt;
         // The reserve refuses a group-writable registry ancestor, which a
         // plain tempdir and create_dir_all give under umask 002 (bd-t19ig).
-        let retained = private_tempdir().keep();
+        // Removed afterwards: each reserve is 64 MiB (bd-q7vsu).
+        let fixture = private_tempdir();
         for mode in ["ok", "registry", "pending"] {
-            let root = retained.join(mode);
+            let root = fixture.path().join(mode);
             let bin = root.join("bin");
             let source = root.join("source with ' quotes");
             let registry = root.join("registry");
@@ -9930,7 +9931,9 @@ exec /bin/ln \"$@\"\n",
         ] {
             // Owner-only like production: the reserve refuses a
             // group-writable registry parent (0775 under umask 002, bd-t19ig).
-            let directory = private_tempdir().keep();
+            // Removed afterwards: the reserve alone is 64 MiB (bd-q7vsu).
+            let fixture = private_tempdir();
+            let directory = fixture.path().to_owned();
             let registry = directory.join("registry");
             let root = directory.join("source");
             std::fs::create_dir(&root).unwrap();
