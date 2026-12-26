@@ -19,8 +19,29 @@ rch status --workers
 rch status --jobs
 ```
 
-If `rch status --jobs` shows active builds while you compile, RCH is
-successfully offloading.
+These checks describe the dispatcher. Other people's builds appear in
+`status --jobs` too. For proof about one invocation, run this in Bash from
+a Cargo project. It requires a worker and checks the receipt on stdout.
+
+```bash
+set -o pipefail
+rch --json exec --require-remote -- cargo check |
+  jq -es 'select(length == 1) | .[0] | select(type == "object" and (.admission | type) == "object") |
+    select(.location == "remote" and .outcome == "completed" and
+           .remote_exit_code == 0 and .admission.terminal_acknowledged == true and
+           (.worker_id | type == "string" and length > 0) and
+           .worker_id == .admission.worker_id and
+           (.admission.remote_build_id | type == "string" and test("^[1-9][0-9]*$")) and
+           (.admission.local_wrapper_id | type == "string" and
+             test("^rchw-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))) |
+    .admission | {local_wrapper_id, remote_build_id, worker_id}'
+```
+
+The three identifiers tell you which build succeeded. A nonzero pipeline
+exit can mean that the worker ran the command and it failed. If you have
+the wrapper ID, inspect `rch jobs show <wrapper-id>` before deciding what
+to do. The [receipt guide](../../README.md#when-a-retry-is-safe) explains
+how to distinguish a refusal from an interrupted delivery.
 
 ## Watching Builds in Real Time
 
@@ -60,8 +81,9 @@ RCH tracks recent builds via the daemon status API.
 # Recent builds + active builds
 rch status --jobs
 
-# Aggregate stats (build count, success rate, average duration)
-rch status --json | jq .data.daemon.stats
+# Build counts and average duration
+rch status --json | jq -e 'select(.success == true) | .data.daemon.stats |
+  select((.total_builds | type) == "number" and (.success_count | type) == "number")'
 ```
 
 The TUI dashboard also includes a build history panel.
@@ -91,16 +113,11 @@ RCH_LOG_LEVEL=debug rch status --jobs
 RCH_LOG_LEVEL=debug rchd
 ```
 
-## Signs It's Working
+## When to Investigate
 
-- Builds are noticeably faster than local builds.
-- `rch status --jobs` shows active or recent remote builds.
-- Worker slots decrease during a compile.
-- The TUI/Web dashboards show active builds and worker utilization.
+Elapsed time alone cannot tell you where a command ran. A cold remote
+build can take longer than a local build with cached dependencies.
 
-## Signs It's Not Working
-
-- Builds take the same time as before with no slot usage.
 - `rch daemon status` reports not running.
 - `rch status --workers` shows all workers unreachable.
 - `rch hook status` says the hook is not installed.

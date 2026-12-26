@@ -62,25 +62,18 @@ rch daemon status
 # Check if daemon process is running
 pgrep -x rchd
 
-# Check socket file
-ls -la "${XDG_RUNTIME_DIR:-$HOME/.cache/rch}/rch.sock"
+# Inspect the socket used by this CLI, including any override
+socket=$(rch config get general.socket_path) && ls -ld "$socket"
 
 # Check daemon logs
 rch daemon logs -n 50
 ```
 
-**Solutions:**
-
-```bash
-# Start the daemon
-rchd
-
-# Or as a background service (Linux)
-systemctl --user start rchd
-
-# macOS with launchd
-launchctl load ~/Library/LaunchAgents/com.rch.daemon.plist
-```
+Run `rch --json status --workers` and check `error.context.socket_path`.
+`RCH-E502` with `socket_state: "missing"` means no socket exists at that
+path. `RCH-E500` can indicate a socket that refuses connections. Check the
+path and logs before starting another daemon. If the configured daemon
+is stopped, run `rch daemon start` and confirm with `rch daemon status`.
 
 ### 3. SSH Connection Failures
 
@@ -92,11 +85,15 @@ launchctl load ~/Library/LaunchAgents/com.rch.daemon.plist
 **Diagnosis:**
 
 ```bash
+# For RCH-E100 with error.context.program == "ssh", check the dispatcher first
+command -v ssh
+ssh -V
+
 # Test SSH directly
 ssh -i ~/.ssh/your_key user@worker-host "echo OK"
 
 # Check RCH's SSH configuration
-cat ~/.config/rch/workers.toml
+cat "${RCH_CONFIG_DIR:-$HOME/.config/rch}/workers.toml"
 
 # Verbose SSH test
 ssh -v -i ~/.ssh/your_key user@worker-host "echo OK"
@@ -109,7 +106,7 @@ ssh -v -i ~/.ssh/your_key user@worker-host "echo OK"
 | Wrong SSH key | Update `identity_file` in workers.toml |
 | SSH agent not running | `eval $(ssh-agent) && ssh-add` |
 | Firewall blocking | Check port 22 or custom SSH port |
-| Host key changed | `ssh-keygen -R worker-host` then reconnect |
+| Host key changed | Confirm the new fingerprint with the worker administrator before updating the saved key |
 | Known hosts not in file | rch uses `accept-new` so first connections auto-add |
 
 ### 4. Slow Sync / First Build Very Slow
@@ -127,32 +124,17 @@ ssh -v -i ~/.ssh/your_key user@worker-host "echo OK"
 **Diagnosis:**
 
 ```bash
-# See what's being synced
-RCH_VERBOSE=1 cargo build 2>&1 | grep -i sync
+# See the upload steps when you next build
+RUST_LOG=rch::source_upload=debug rch exec --require-remote -- cargo build
 
 # Check project size
 du -sh . --exclude=target --exclude=.git
 ```
 
-**Solutions:**
-
-```bash
-# Ensure exclusions are configured
-cat ~/.config/rch/config.toml | grep exclude
-
-# Add additional exclusions for your project
-# In ~/.config/rch/config.toml:
-[transfer]
-exclude_patterns = [
-    "target/",
-    ".git/",
-    "node_modules/",
-    "*.rlib",
-    "*.rmeta",
-    "vendor/",           # Add project-specific
-    "test_data/large/",  # Add project-specific
-]
-```
+Inspect the effective exclusions with
+`rch --json config show | jq -e '.data.transfer.exclude_patterns'`.
+Put project-specific exclusions in the project's `.rchignore`. Keep
+vendored dependencies, generated sources and fixtures the build reads.
 
 ### 5. Build Succeeds on Worker but Fails Locally
 
@@ -164,20 +146,19 @@ exclude_patterns = [
 **Diagnosis:**
 
 ```bash
-# Check what was synced back
-ls -la target/release/
-
-# Enable verbose mode
-RCH_VERBOSE=1 cargo build
+# For cargo build --release with the default target and host triple
+ls -la "${CARGO_TARGET_DIR:-target}/release/"
 
 # Check transfer settings
-rch config show | grep -A5 "\[transfer\]"
+rch --json config show | jq -e '.data.transfer'
 ```
 
-**Solutions:**
-- Ensure `target/` is synced back (default behavior)
-- Check for platform-specific artifacts (cross-compilation issues)
-- Verify both machines have same Rust toolchain
+RCH retrieves selected outputs. A normal `cargo test` returns reports,
+while `cargo check` and `cargo clippy` stream diagnostics without a target
+download. For `cargo build`, check the requested profile, target triple
+and output directory. A file left by an earlier build cannot establish
+which job produced it. Use [the receipt](guides/verification.md#quick-checks-2-minutes)
+to identify your build and inspect any delivery failure before retrying.
 
 ### 6. Circuit Breaker Open (Worker Unavailable)
 
@@ -209,9 +190,12 @@ routing builds to that worker until the cooldown expires.
 # Check circuit state (summary)
 rch status --workers
 
-# Detailed circuit status and failure history
-rch status --json | jq '.data.daemon.workers[] | select(.id == "my-worker")
-  | {circuit_state, consecutive_failures, recovery_in_secs, last_error, failure_history}'
+# Replace my-worker with the ID from the summary
+rch status --json | jq -e --arg worker my-worker '
+  select(.success == true) | .data.daemon.workers[] |
+  select(.id == $worker and (.circuit_state | type) == "string" and
+         (.consecutive_failures | type) == "number") |
+  {circuit_state, consecutive_failures, recovery_in_secs, last_error, failure_history}'
 
 # Recent circuit events
 rch daemon logs -n 2000 | grep -i circuit
@@ -257,7 +241,10 @@ rch diagnose --dry-run "your command here"
 
 # See the classifier's reasons
 rch --json diagnose --dry-run "your command here" |
-  jq '.data | {classification, tiers, decision}'
+  jq -e 'select(.success == true) | .data |
+    select((.classification.is_compilation | type) == "boolean" and
+           (.tiers | type) == "array" and (.decision | type) == "object") |
+    {classification, tiers, decision}'
 ```
 
 **Solutions:**
@@ -281,8 +268,9 @@ rch --json diagnose --dry-run "your command here" |
 # Check worker resources via SSH
 ssh user@worker "df -h && free -m"
 
-# Check RCH temp directory usage
-ssh user@worker "du -sh /tmp/rch/"
+# Find the remote base for isolated builds, then check it on the worker
+rch --json config show | jq -er '.data.transfer.remote_base'
+ssh user@worker "du -sh /data/tmp/rch/"  # substitute the path printed above
 ```
 
 **Solutions:**
@@ -318,11 +306,8 @@ ssh user@worker "rustc --version && rustup show"
 **Solutions:**
 
 ```bash
-# Sync toolchain to worker
-ssh user@worker "rustup default nightly-2024-01-15"
-
-# Or use rustup override in project
-echo "nightly-2024-01-15" > rust-toolchain.toml
+# From the project, preview the toolchain for the affected worker
+rch workers sync-toolchain my-worker --dry-run
 ```
 
 ---
