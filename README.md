@@ -786,18 +786,19 @@ For Codex CLI, run `rch agents install-hook codex --dry-run`, then
 `rch agents install-hook codex`. RCH reads both `config.toml` and `hooks.json`
 under an absolute `CODEX_HOME` or the default `~/.codex`. It registers a Bash
 `PreToolUse` command, migrates an unambiguous old `pre_tool_use` entry and
-leaves project and managed settings alone. The older scalar form was ignored
-by Codex CLI 0.179.0. `rch agents status codex` checks user settings only.
+leaves project and managed settings alone. Codex CLI 0.179.0 and 0.180.0
+ignore the scalar form. `rch agents status codex` checks user settings only.
 **Configured (trust unverified)** means you still need to check the command,
 its source, and its enablement in [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks)
 from the intended project. RCH never approves the hook on your behalf.
 
 Run `rch agents status codex --verify` in that project to ask Codex CLI
-0.179.0 which user hooks it sees. This starts one local
+0.179.0 or 0.180.0 which user hooks it sees. This starts one local
 [app-server](https://learn.chatgpt.com/docs/app-server) session with a
 two-second budget and a 256 KiB reply limit. RCH does not run or approve
 the hook. Codex may initialize its own local state and logs at startup.
-With `--json` or `--format=toon`, `data.verification.matched_count` is zero
+With `--json` or `--format=toon`, `data.verification.client_version` identifies
+the client that answered. `data.verification.matched_count` is zero
 when the client found no matching command and null when discovery is unknown,
 including on timeout or an unsupported version. Each match reports its
 source, scope, enablement and authorization separately. Even an enabled,

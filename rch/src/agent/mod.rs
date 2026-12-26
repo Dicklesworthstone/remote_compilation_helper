@@ -9,7 +9,7 @@
 //! |-------|--------------|-----------|
 //! | Claude Code | PreToolUse (JSON) | Full |
 //! | Gemini CLI | BeforeTool shell settings and input overrides (0.49.0 format) | Partial |
-//! | Codex CLI | User PreToolUse settings and opt-in 0.179.0 host discovery | Partial |
+//! | Codex CLI | User PreToolUse settings and opt-in 0.179.0 and 0.180.0 host discovery | Partial |
 //! | Cursor | Unknown | Detection only |
 //! | Continue.dev | config.json | Partial |
 //! | Windsurf | Unknown | Detection only |

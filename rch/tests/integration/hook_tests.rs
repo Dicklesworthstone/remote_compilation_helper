@@ -1018,10 +1018,22 @@ printf '%s\n' {}
 #[tokio::test]
 #[ignore = "requires codex-cli 0.179.0 on PATH"]
 async fn codex_hook_client_discovers_the_installed_command_without_approval() {
+    check_codex_hook_client("0.179.0").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires codex-cli 0.180.0 on PATH"]
+async fn codex_hook_client_0_180_0_discovers_the_installed_command_without_approval() {
+    check_codex_hook_client("0.180.0").await;
+}
+
+#[cfg(unix)]
+async fn check_codex_hook_client(expected_version: &str) {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    async fn discover(fixture: &HookInstallFixture) -> Vec<Value> {
+    async fn discover(fixture: &HookInstallFixture, expected_version: &str) -> Vec<Value> {
         let cwd = fixture.root.path().canonicalize().unwrap();
         let mut child = tokio::process::Command::new("codex")
             .args(["app-server", "--listen", "stdio://"])
@@ -1050,7 +1062,12 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
             .await
             .unwrap();
         let mut initialized = false;
-        while let Some(line) = lines.next_line().await.unwrap() {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("Codex discovery ended without a complete hooks/list reply");
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["id"] == 1 {
                 assert!(!initialized);
@@ -1058,7 +1075,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
                     message["result"]["userAgent"]
                         .as_str()
                         .unwrap()
-                        .starts_with("rch_discovery/0.179.0 ")
+                        .starts_with(&format!("rch_discovery/{expected_version} "))
                 );
                 initialized = true;
                 let ready = json!({"jsonrpc":"2.0","method":"initialized","params":{}});
@@ -1074,12 +1091,12 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["cwd"], json!(cwd));
                 assert_eq!(rows[0]["errors"], json!([]));
+                assert_eq!(rows[0]["warnings"], json!([]));
                 drop(input);
                 assert!(child.wait().await.unwrap().success());
                 return rows[0]["hooks"].as_array().unwrap().clone();
             }
         }
-        panic!("Codex discovery ended without a complete hooks/list reply");
     }
 
     let fixture = HookInstallFixture::new();
@@ -1096,7 +1113,10 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
             .output()
             .unwrap();
         assert!(output.status.success());
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["verification"].clone()
+        let report = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        let verification = &report["data"]["verification"];
+        assert_eq!(verification["client_version"], expected_version);
+        verification.clone()
     };
     let command = shell_words::quote(fixture.frontend.to_str().unwrap()).into_owned();
     let old = format!(
@@ -1105,7 +1125,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     );
     std::fs::write(&config, &old).unwrap();
     let budget = std::time::Duration::from_secs(2);
-    let before = tokio::time::timeout(budget, discover(&fixture))
+    let before = tokio::time::timeout(budget, discover(&fixture, expected_version))
         .await
         .unwrap();
     assert!(before.is_empty());
@@ -1115,7 +1135,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     let install = fixture.output(&["agents", "install-hook", "codex"]);
     assert!(install.status.success());
     let installed = std::fs::read(&config).unwrap();
-    let after = tokio::time::timeout(budget, discover(&fixture))
+    let after = tokio::time::timeout(budget, discover(&fixture, expected_version))
         .await
         .unwrap();
     assert_eq!(after.len(), 1);
