@@ -562,11 +562,17 @@ fn verified_zero_outputs_after_cargo_receipt(
 /// A recovery request can interrupt collection, never execution. Keep the same
 /// session and authority guards outside this boundary across the one explicit
 /// retry, and wait for transport cancellation to reap its receiver first.
+///
+/// `pipeline` is the result of preparing the local stage. The command has ended
+/// by then, so a stage that cannot be prepared is one more failed collection.
+/// Any other error would call the completion unconfirmed and take the worker
+/// out of service for a problem of this machine.
 async fn retrieve_with_live_recovery<T>(
-    pipeline: &TransferPipeline,
+    pipeline: anyhow::Result<TransferPipeline>,
     lease: Option<&DurableLeaseWriter>,
     mut retrieve: impl AsyncFnMut(&TransferPipeline) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let pipeline = &pipeline?;
     // Retrieval futures are large; heap-pin them (bd-uz82c).
     let Some(lease) = lease else {
         return Box::pin(retrieve(pipeline)).await;
@@ -5033,8 +5039,8 @@ async fn execute_remote_compilation_inner(
                 artifact_patterns = session.cargo_artifact_patterns("project")?;
             }
             let retrieval_pipeline = match recovery_session.as_mut() {
-                Some(session) => session.staging_pipeline("project", &pipeline)?,
-                None => pipeline.clone(),
+                Some(session) => session.staging_pipeline("project", &pipeline),
+                None => Ok(pipeline.clone()),
             };
             info!("Retrieving build artifacts...");
             reporter.verbose("[RCH] artifacts: retrieving...");
@@ -5052,7 +5058,7 @@ async fn execute_remote_compilation_inner(
             };
 
             let retrieval = retrieve_with_live_recovery(
-                &retrieval_pipeline,
+                retrieval_pipeline,
                 durable_lease,
                 async |retrieval_pipeline| {
                     if platform_preflight
@@ -5224,8 +5230,8 @@ async fn execute_remote_compilation_inner(
                 let target_pipeline =
                     bind_retrieval_source_authority(target_pipeline, source_identity)?;
                 let target_pipeline = match recovery_session.as_mut() {
-                    Some(session) => session.staging_pipeline("target", &target_pipeline)?,
-                    None => target_pipeline,
+                    Some(session) => session.staging_pipeline("target", &target_pipeline),
+                    None => Ok(target_pipeline),
                 };
 
                 let mut target_progress = if progress_enabled {
@@ -5239,7 +5245,7 @@ async fn execute_remote_compilation_inner(
                 };
 
                 let target_retrieval = retrieve_with_live_recovery(
-                    &target_pipeline,
+                    target_pipeline,
                     durable_lease,
                     async |target_pipeline| {
                         if platform_preflight
@@ -5378,11 +5384,11 @@ async fn execute_remote_compilation_inner(
                 .to_string();
             let phase_name = format!("result:{}", dir.display());
             let result_pipeline = match recovery_session.as_mut() {
-                Some(session) => session.staging_pipeline(&phase_name, &pipeline)?,
-                None => pipeline.clone(),
+                Some(session) => session.staging_pipeline(&phase_name, &pipeline),
+                None => Ok(pipeline.clone()),
             };
-            match retrieve_with_live_recovery(
-                &result_pipeline,
+            let retrieved = retrieve_with_live_recovery(
+                result_pipeline,
                 durable_lease,
                 async |result_pipeline| {
                     result_pipeline
@@ -5390,12 +5396,16 @@ async fn execute_remote_compilation_inner(
                         .await
                 },
             )
-            .await
-            {
+            .await;
+            let retrieved = match retrieved {
+                Ok(retrieved) => match recovery_session.as_mut() {
+                    Some(session) => session.publish(&phase_name).await.map(|()| retrieved),
+                    None => Ok(retrieved),
+                },
+                Err(error) => Err(error),
+            };
+            match retrieved {
                 Ok(retrieved) => {
-                    if let Some(session) = recovery_session.as_mut() {
-                        session.publish(&phase_name).await?;
-                    }
                     reporter.verbose(&format!(
                         "[RCH] result dir '{}': {} files, {} bytes",
                         dir.display(),
@@ -5413,12 +5423,12 @@ async fn execute_remote_compilation_inner(
                 }
                 Err(e) => {
                     warn!(
-                        "Declared result dir '{}' could not be retrieved from {}: {}",
+                        "Declared result dir '{}' could not be retrieved from {}: {:#}",
                         dir.display(),
                         worker_config.id,
                         e
                     );
-                    result_dir_failures.push(format!("{}: {}", dir.display(), e));
+                    result_dir_failures.push(format!("{}: {:#}", dir.display(), e));
                     exec_dir_stats.push(ExecResultDirStat {
                         path: dir.display().to_string(),
                         remote_source,
