@@ -83,7 +83,13 @@ emit() {
 }
 
 now_ms() {
-    local ms
+    local ms seconds fraction
+    # A clock adjustment between admission and execution can otherwise
+    # make a phase negative. Linux exposes elapsed seconds and hundredths.
+    if [[ -r /proc/uptime ]] && IFS='. ' read -r seconds fraction _ </proc/uptime; then
+        printf '%s\n' "$((10#$seconds * 1000 + 10#$fraction * 10))"
+        return
+    fi
     ms=$(date +%s%3N)
     if [[ "$ms" =~ ^[0-9]+$ ]]; then printf '%s\n' "$ms"; else printf '%s000\n' "$(date +%s)"; fi
 }
@@ -243,6 +249,9 @@ check_literal() {
     local dir nonce expected_exit=0 rc=0 preview_rc=0 start elapsed reason="" outcome
     local preview_end evidence marker program_sha preview_markers exec_markers
     local -a args=(--help-json --format toon "" "two words" --capabilities)
+    # Isolate a successful discovery response with no execution. A stray
+    # --help-json can mask that bug by producing an earlier parse error.
+    if [[ "$mode" == *_local ]]; then args=(--capabilities); fi
     dir="$artifacts/$mode"
     mkdir "$dir"
     nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -257,8 +266,8 @@ check_literal() {
         marker="rch-probe $nonce"
         expected_exit=120
         args=(--rch-probe "$nonce" "$expected_exit" "${args[@]}")
-        printf 'rch-probe %s\nrch-argv ["--rch-probe", "%s", "120", "--help-json", "--format", "toon", "", "two words", "--capabilities"]\n' \
-            "$nonce" "$nonce" >"$dir/expected"
+        printf 'rch-probe %s\nrch-argv [%s]\n' "$nonce" \
+            "$(jq -nr --args '$ARGS.positional | map(@json) | join(", ")' -- "${args[@]}")" >"$dir/expected"
     fi
     local -a client=(env -i "HOME=$dir" "XDG_RUNTIME_DIR=$dir" "TMPDIR=$dir"
         "RCH_SOCKET_PATH=$dir/unused.sock" PATH=/usr/bin:/bin NO_COLOR=1 RUST_LOG=off
@@ -332,6 +341,7 @@ check_literal literal_both 1 1
 check_literal literal_flag 1 0 --require-remote
 check_literal literal_tool 0 0 --require-tool cargo
 if [[ -n "$PROBE_BIN" ]]; then
+    check_literal probe_local 0 0
     check_literal probe_force 1 0
     check_literal probe_both 1 1
     check_literal probe_flag 1 0 --require-remote
