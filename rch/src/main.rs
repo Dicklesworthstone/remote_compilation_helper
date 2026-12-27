@@ -7219,7 +7219,7 @@ async fn handle_gc(
         } else {
             serde_json::json!({"status": "not-requested"})
         };
-        // Read-only retained `source-content-pair-*.retained-*` census (bd-psywj).
+        // Read-only census of the finished source copies (bd-psywj).
         // Never deletes source directories even with `--apply`.
         let retained_sources = if retained && windows {
             serde_json::json!({
@@ -7237,7 +7237,8 @@ async fn handle_gc(
                 let base = &batch[0];
                 match run_gc_surface_command(
                     worker,
-                    &reap::retained_source_trees_census_command_for_roots(batch),
+                    // `retained_bases` names the staging base first.
+                    &reap::retained_source_trees_census_command(&census_bases[0], batch),
                     deadline,
                     &mut output_budget,
                 )

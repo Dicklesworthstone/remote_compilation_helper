@@ -4772,6 +4772,11 @@ claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
 
+To see what a worker holds, run `rch gc --retained --workers ID`. Its
+`retained_sources` section lists every sibling with its age, its size and whether
+a source claim covers it. A file that several siblings share counts only in the
+first of them. This removes nothing, not even with `--apply`.
+
 Two things do not keep a sibling. One is a `.sbh-protect` that was uploaded with
 the project, which is one that has not changed since the first job there began.
 The other is a repository that the build itself made, in `.rch-tmp` or another

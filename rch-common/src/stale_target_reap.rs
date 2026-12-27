@@ -3388,6 +3388,20 @@ const RETAINED_SOURCE_SHARE_WITHIN_SECONDS: u32 = 6 * 60 * 60;
 const RETAINED_SOURCE_SHARE_SECONDS: u32 = 120;
 const RETAINED_SOURCE_SHARE_STEP_SECONDS: u32 = 30;
 
+/// Where finished source copies lie below a staging base, as shell patterns on
+/// `$base`. The removal and the report of `rch gc --retained` both use it: with
+/// a list of its own the report showed 24 of 311 copies (bd-dn484).
+const RETAINED_SOURCE_PLACES: &str = r#""$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"/offroot/*/*.retained-*"#;
+
+/// `rch_finished_copy <folder>`: whether `source-retain` gives a copy this kind
+/// of name. A project can have folders of its own called `*.retained-*`.
+const RETAINED_SOURCE_NAME: &str = r#"rch_finished_copy() {
+  rch_copy_id=${1##*.retained-}; rch_copy_key=${1##*/}; rch_copy_key=${rch_copy_key%.retained-*};
+  rch_copy_key=${rch_copy_key#source-content-pair-}; rch_copy_key=${rch_copy_key#paired-};
+  case "$rch_copy_id$rch_copy_key" in *[!0-9a-f]*) return 1;; esac;
+  case "${#rch_copy_id}:${#rch_copy_key}" in 32:16|32:32) ;; *) return 1;; esac;
+};"#;
+
 /// Remove retained source copies past [`RETAINED_SOURCE_MIN_AGE_MINUTES`] from
 /// a Linux worker's staging base (bd-psywj).
 ///
@@ -3447,6 +3461,7 @@ pub fn retained_source_retirement_command_with_registry(
     }
     let script = format!(
         r#"set -u; {source_gate}
+{RETAINED_SOURCE_NAME}
 __rs_snapshot() {{ {gate_cleanup}{gates} }};
 __rs_old() {{
   # 0: both root times are past the limit; 1: too young; 2: unknown.
@@ -3492,12 +3507,9 @@ shared=0; shared_kb=0; sharing=no; __rs_plan="";
 base=$(cd {base} 2>/dev/null && pwd -P) || base="";
 case "$base" in /*/*) ;; *) base=""; stopped=no-base;; esac;
 if [ -n "$base" ]; then
-for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"/offroot/*/*.retained-*; do
-  [ -d "$d" ] && [ ! -L "$d" ] || continue;
-  __rs_id=${{d##*.retained-}}; __rs_key=${{d##*/}}; __rs_key=${{__rs_key%.retained-*}};
-  __rs_key=${{__rs_key#source-content-pair-}}; __rs_key=${{__rs_key#paired-}};
-  case "$__rs_id$__rs_key" in *[!0-9a-f]*) continue;; esac;
-  case "${{#__rs_id}}:${{#__rs_key}}" in 32:16|32:32) ;; *) continue;; esac;
+for d in {RETAINED_SOURCE_PLACES}; do
+  [ -d "$d" ] && [ ! -L "$d" ] && rch_finished_copy "$d" || continue;
+  __rs_id=$rch_copy_id;
   seen=$((seen + 1));
   if __rs_old "$d"; then :; else
     if [ "$?" -eq 1 ]; then young=$((young + 1)); else unknown=$((unknown + 1)); __rs_skip age-unknown; fi;
@@ -3681,8 +3693,8 @@ pub fn parse_retained_source_sweep(stdout: &str) -> Option<RetainedSourceSweep> 
 /// This census only reports; [`retained_source_retirement_command`] is what
 /// removes unclaimed copies past the age limit. It shows size, age, marker
 /// status, and whether any active/pending source claim still references a
-/// `source-content-pair-<key>.retained-<identity>` tree, so operators can
-/// inspect them in `rch gc --retained`.
+/// `<name>.retained-<identity>` tree, so operators can inspect them in
+/// `rch gc --retained`. A file that several copies share counts in the first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedSourceReport {
     /// `keep` (when an active/pending claim references the tree) or
@@ -3695,34 +3707,22 @@ pub struct RetainedSourceReport {
     pub path: String,
 }
 
-/// Build a read-only shell command that enumerates retained
-/// `source-content-pair-*.retained-*` trees directly under `escaped_base` and
-/// checks whether any active or pending source claim references each tree.
+/// Build a read-only shell command that enumerates retained source copies and
+/// checks whether any active or pending source claim references each one. In
+/// `staging` it looks wherever the removal looks ([`RETAINED_SOURCE_PLACES`]),
+/// in the other bases only for `source-content-pair-*` directly below them.
+///
+/// It inspects a bounded batch in a single SSH session. A busy registry can add
+/// hundreds of roots, most of which have no retained children.
 ///
 /// This command is strictly read-only and never deletes directories or claim
 /// files.
 #[must_use]
-pub fn retained_source_trees_census_command(escaped_base: &str) -> String {
-    retained_source_trees_census_command_with_registry(escaped_base, SOURCE_CLAIM_REGISTRY)
+pub fn retained_source_trees_census_command(staging: &str, bases: &[String]) -> String {
+    retained_census_script(staging, bases, SOURCE_CLAIM_REGISTRY)
 }
 
-/// [`retained_source_trees_census_command`] against an explicit claim registry.
-#[must_use]
-pub fn retained_source_trees_census_command_with_registry(
-    escaped_base: &str,
-    registry: &str,
-) -> String {
-    retained_census_script(&[escaped_base.to_owned()], registry)
-}
-
-/// Inspect a bounded batch in a single SSH session. A busy registry can add
-/// hundreds of roots, most of which have no retained children.
-#[must_use]
-pub fn retained_source_trees_census_command_for_roots(bases: &[String]) -> String {
-    retained_census_script(bases, SOURCE_CLAIM_REGISTRY)
-}
-
-fn retained_census_script(bases: &[String], registry: &str) -> String {
+fn retained_census_script(staging: &str, bases: &[String], registry: &str) -> String {
     let Ok(roots) = validate_discovery_roots(bases) else {
         return "printf 'RCH_GC_RETAINED_SOURCES skipped-invalid\\n'".to_string();
     };
@@ -3733,25 +3733,47 @@ fn retained_census_script(bases: &[String], registry: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let registry = shell_escape::unix::escape(registry.into());
+    let staging = shell_escape::unix::escape(staging.into());
     format!(
-        r#"r={registry}; status=none
-for base in {operands}; do
-if [ ! -d "$base" ] || [ -L "$base" ]; then continue; fi;
-base_real=$(cd "$base" 2>/dev/null && pwd -P);
-if [ -z "$base_real" ]; then printf 'RCH_GC_RETAINED_SOURCES unresolvable\n'; exit 0; fi;
-case "$base_real" in /*/*) ;; *) printf 'RCH_GC_RETAINED_SOURCES skipped-shallow\n'; exit 0;; esac;
-status=ok
-now=$(date +%s);
+        r#"r={registry}; status=none; claims=; claims_read=
+staging=$(cd {staging} 2>/dev/null && pwd -P)
+{RETAINED_SOURCE_NAME}
 legacy_r="";
 if [ "$r" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
   legacy_r="/tmp/rch-source-authority-locks/claims-v1";
 fi;
-for d in "$base_real"/source-content-pair-*.retained-*; do
-  [ -d "$d" ] && [ ! -L "$d" ] || continue;
+for root in {operands}; do
+if [ ! -d "$root" ] || [ -L "$root" ]; then continue; fi;
+base=$(cd "$root" 2>/dev/null && pwd -P);
+if [ -z "$base" ]; then printf 'RCH_GC_RETAINED_SOURCES unresolvable\n'; exit 0; fi;
+case "$base" in /*/*) ;; *) printf 'RCH_GC_RETAINED_SOURCES skipped-shallow\n'; exit 0;; esac;
+status=ok
+now=$(date +%s);
+if [ "$base" = "$staging" ]; then set -- {RETAINED_SOURCE_PLACES};
+else set -- "$base"/source-content-pair-*.retained-*; fi;
+for d do
+  shift; [ -d "$d" ] && [ ! -L "$d" ] || continue;
+  case "$d" in "$base"/source-content-pair-*) ;; *) rch_finished_copy "$d" || continue;; esac;
+  set -- "$@" "$d";
+done;
+[ "$#" -gt 0 ] || continue;
+# One du for all of them: it counts a file that several copies share once.
+sizes=$(du -sk -- "$@" 2>/dev/null);
+if [ -z "$claims_read" ]; then
+  claims_read=1;
+  claims=$(for reg in "$r" "$legacy_r"; do
+    [ -n "$reg" ] && [ -d "$reg" ] && [ ! -L "$reg" ] || continue;
+    for c in "$reg"/*.claim "$reg"/*.pending; do
+      [ -f "$c" ] && [ ! -L "$c" ] && cat -- "$c" 2>/dev/null && echo;
+    done;
+  done);
+fi;
+for d do
   m=$(stat -c %Y -- "$d" 2>/dev/null) || m=$now;
   age=$(( (now - m) / 60 ));
   [ "$age" -lt 0 ] && age=0;
-  kb=$(du -sk -- "$d" 2>/dev/null | awk '{{print $1}}');
+  kb=$(printf '%s\n' "$sizes" | copy="$d" awk '{{ tab = index($0, "\t") }}
+    substr($0, tab + 1) == ENVIRON["copy"] {{ print substr($0, 1, tab - 1); exit }}');
   [ -z "$kb" ] && kb=0;
   if [ -e "$d/.rch-retention-v1" ] || [ -L "$d/.rch-retention-v1" ]; then
     marker=retention-v1;
@@ -3762,16 +3784,11 @@ for d in "$base_real"/source-content-pair-*.retained-*; do
   claimed=0;
   for reg in "$r" "$legacy_r"; do
     [ -n "$reg" ] && [ -d "$reg" ] && [ ! -L "$reg" ] || continue;
-    for c in "$reg/$id".*.claim "$reg/$id".*.pending "$reg"/*.claim "$reg"/*.pending; do
-      [ -f "$c" ] && [ ! -L "$c" ] || continue;
-      case "${{c##*/}}" in
-        "$id".*.claim|"$id".*.pending) claimed=1; break;;
-      esac;
-      if grep -qFx -- "$d" "$c" 2>/dev/null; then claimed=1; break; fi;
+    for c in "$reg/$id".*.claim "$reg/$id".*.pending; do
+      if [ -f "$c" ] && [ ! -L "$c" ]; then claimed=1; fi;
     done;
-    [ "$claimed" -eq 1 ] && break;
   done;
-  if [ "$claimed" -eq 1 ]; then
+  if [ "$claimed" -eq 1 ] || printf '%s\n' "$claims" | grep -qFx -- "$d"; then
     v=keep; why=active-claim;
   else
     v=unclaimed-preview; why=$marker;
@@ -9673,7 +9690,10 @@ esac
 
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("Build Disk's $(printf unexpected) $HOME");
-        assert!(retained_source_trees_census_command("/data/../tmp").contains("skipped-invalid"));
+        assert!(
+            retained_source_trees_census_command("/data/tmp/rch", &["/data/../tmp".into()])
+                .contains("skipped-invalid")
+        );
         let registry = tmp.path().join("claims-v1");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&registry).unwrap();
@@ -9693,6 +9713,7 @@ esac
         .unwrap();
 
         let cmd = retained_census_script(
+            base.to_str().unwrap(),
             &[
                 tmp.path().join("absent").display().to_string(),
                 base.display().to_string(),
@@ -9736,6 +9757,83 @@ esac
         // Both directories must still exist intact after the census.
         assert!(unclaimed.exists());
         assert!(claimed.exists());
+    }
+
+    /// bd-dn484: the report looked only for `source-content-pair-*` directly
+    /// below the base, where 24 of 311 copies were.
+    #[cfg(unix)]
+    #[test]
+    fn retained_source_census_looks_wherever_the_removal_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (staging, other) = (root.join("staging"), root.join("other"));
+        let registry = root.join("claims-v1");
+        std::fs::create_dir_all(&registry).unwrap();
+        let id = |digit: &str| digit.repeat(32);
+        let copy = |path: std::path::PathBuf| {
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let pair = format!("source-content-pair-{}.retained-", id("a"));
+        let paired = format!("paired-{}.retained-", id("b"));
+
+        let direct = copy(staging.join(format!("{pair}{}", id("1"))));
+        let below_project = copy(staging.join(format!("project/{paired}{}", id("2"))));
+        let claimed = copy(staging.join(format!("project/{paired}{}", id("3"))));
+        let short_key = format!("{}.retained-{}", "c".repeat(16), id("4"));
+        let off_root = copy(staging.join("offroot/hash").join(short_key));
+        let elsewhere = copy(other.join(format!("{pair}{}", id("5"))));
+        // Neither is a finished copy: a folder of the project's own, and one
+        // below a base in which nobody stages builds.
+        copy(staging.join("project/notes.retained-forever"));
+        copy(other.join(format!("project/{paired}{}", id("6"))));
+
+        // Two copies share 4 MiB, as they do once a sweep has linked them.
+        std::fs::write(direct.join("shared"), vec![b'x'; 4 << 20]).unwrap();
+        std::fs::hard_link(direct.join("shared"), below_project.join("shared")).unwrap();
+        // One claim names the path only, its file has another job's identity.
+        // The other one has the identity, but names another path.
+        for (name, path) in [
+            (format!("{}.0.claim", id("9")), &claimed),
+            (format!("{}.0.pending", id("4")), &registry),
+        ] {
+            std::fs::write(registry.join(name), format!("{}\n", path.display())).unwrap();
+        }
+
+        let base = |path: &std::path::Path| path.to_str().unwrap().to_string();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(retained_census_script(
+                &base(&staging),
+                &[base(&staging), base(&other)],
+                registry.to_str().unwrap(),
+            ))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (status, reports) = parse_retained_source_reports(&stdout);
+        assert_eq!(status.as_deref(), Some("ok"), "{output:?}");
+
+        let mut found: Vec<_> = reports
+            .iter()
+            .map(|report| (report.path.clone(), report.verdict.as_str()))
+            .collect();
+        found.sort_unstable();
+        let mut expected = vec![
+            (base(&direct), "unclaimed-preview"),
+            (base(&below_project), "unclaimed-preview"),
+            (base(&claimed), "keep"),
+            (base(&off_root), "keep"),
+            (base(&elsewhere), "unclaimed-preview"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{stdout}");
+
+        let total: u64 = reports.iter().map(|report| report.kb).sum();
+        assert!(
+            (4096..8192).contains(&total),
+            "counted twice or not at all: {stdout}"
+        );
     }
 
     #[cfg(unix)]
