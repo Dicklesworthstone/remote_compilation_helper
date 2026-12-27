@@ -3384,6 +3384,20 @@ protects an occupied destination. `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED`
 means the observer couldn't confirm execution or teardown. Its reason can
 distinguish an expired deadline from an incomplete process census.
 
+On workers with `/etc/rch/live-checkouts`, RCH checks the destination, its
+parents and nested Git checkouts before it prepares a mirror. A failed
+directory search gets one retry. If both attempts fail,
+`RCH_SYNC_INSPECTION_FAILED` stops the upload without placing a six-hour
+live-checkout hold on that project and worker.
+
+An ordinary upload that excludes `target/` and sends nothing under it leaves
+test repositories there alone. A full workspace upload includes a tracked
+package such as `tools/target/Cargo.toml` and checks that directory for Git
+checkouts. A metadata-only upload honors the directory exclusion before
+selecting Cargo files. The check also applies when the destination
+itself is named `target`. If a file or symlink would replace an excluded
+directory containing local files, rsync refuses the replacement.
+
 Linux workers sample `/proc/pressure/io` when reporting an unsettled operation.
 For example, `io_psi_full_avg10=42.00 io_psi_full_avg60=8.50` describes a recent
 spike. The kernel estimates that all non-idle tasks were stalled on I/O for

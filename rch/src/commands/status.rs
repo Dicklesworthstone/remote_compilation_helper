@@ -1962,13 +1962,16 @@ pub async fn diagnose(
                         .and_then(|path| path.to_str())
                 {
                     let remote_dest = remote_dest.to_owned();
+                    let transfer = &config.transfer;
                     response = resolve_diagnose_selection_excluding_live_checkouts(
                         response,
                         query_preview,
                         |worker| {
                             let worker = worker.clone();
                             let remote_dest = remote_dest.clone();
-                            async move { probe_worker_live_checkout(&worker, &remote_dest).await }
+                            async move {
+                                probe_worker_live_checkout(&worker, &remote_dest, transfer).await
+                            }
                         },
                     )
                     .await;

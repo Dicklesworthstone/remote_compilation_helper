@@ -267,12 +267,18 @@ fn namespace_preflight_command(
     identity: &str,
     registry: &str,
     source_roots: &[PathBuf],
+    excluded_targets: &std::collections::BTreeSet<PathBuf>,
 ) -> anyhow::Result<String> {
     let initializer = namespace_command(policy, identity, registry)?;
     let mut guard = String::from("set -eu\n");
     for root in source_roots {
+        let scan = if excluded_targets.contains(root) {
+            crate::transfer::TargetScan::Excluded
+        } else {
+            crate::transfer::TargetScan::Inspect
+        };
         let root = root.to_str().context("source destination is not UTF-8")?;
-        guard.push_str(&crate::transfer::live_checkout_sync_guard(root));
+        guard.push_str(&crate::transfer::live_checkout_sync_guard(root, scan));
         guard.push_str(" || exit 73\n");
     }
     // The controller accepts only the final topology acknowledgment on stdout.
@@ -307,8 +313,10 @@ pub(super) async fn initialize_worker_namespace(
     policy: &PathTopologyPolicy,
     identity: &str,
     source_roots: &[PathBuf],
+    excluded_targets: &std::collections::BTreeSet<PathBuf>,
 ) -> anyhow::Result<bool> {
-    let script = namespace_preflight_command(policy, identity, REGISTRY, source_roots)?;
+    let script =
+        namespace_preflight_command(policy, identity, REGISTRY, source_roots, excluded_targets)?;
     // Bound the worker as well as the SSH client. Killing only the local SSH
     // process can leave a queued initializer or a pipe-holding descendant on
     // the worker, retaining the registry mutex after this future has failed.
@@ -516,9 +524,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn source_namespace_production_command_initializes_without_a_claim() {
-        use std::io::Write as _;
-        use std::process::Stdio;
-
         let temp = tempfile::tempdir().unwrap();
         let canonical = temp.path().join("projects with ' quotes");
         let alias = temp.path().join("alias");
@@ -530,27 +535,18 @@ mod tests {
             "0123",
             registry.to_str().unwrap(),
             std::slice::from_ref(&source),
+            &Default::default(),
         )
         .unwrap();
         for observation in [
             "RCH_TOPOLOGY_INITIALIZATION_REQUIRED",
             "RCH_TOPOLOGY_PATHS_PRESENT",
         ] {
-            let mut child = std::process::Command::new("sh")
-                .arg("-s")
-                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(command.as_bytes())
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
+            let worker = rch_common::testing::worker_binary();
+            let output = crate::transfer::run_receiver_fixture(
+                &command,
+                &[("RCH_WKR_BIN", worker.as_os_str())],
+            );
             assert!(
                 output.status.success(),
                 "{}",
@@ -576,10 +572,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn namespace_preflight_checks_every_destination_before_any_mutation() {
-        use std::io::Write as _;
-        use std::process::Stdio;
+    fn live_checkout_guard_namespace_checks_each_upload_before_initializing() {
+        let temp = rch_common::testing::checkout_free_tempdir();
+        let canonical = temp.path().join("projects");
+        let alias = temp.path().join("alias");
+        let registry = temp.path().join("registry");
+        let policy = PathTopologyPolicy::new(canonical.clone(), alias.clone());
+        let ordinary = canonical.join("ordinary");
+        let tracked = canonical.join("tracked");
+        for root in [&ordinary, &tracked] {
+            std::fs::create_dir_all(root.join("target/fixture/.git")).unwrap();
+        }
+        let command = namespace_preflight_command(
+            &policy,
+            "0123",
+            registry.to_str().unwrap(),
+            &[ordinary.clone(), tracked.clone()],
+            &[ordinary].into(),
+        )
+        .unwrap()
+        .replace(crate::transfer::LIVE_CHECKOUT_HOST_MARKER, "/");
+        let worker = rch_common::testing::worker_binary();
+        let output =
+            crate::transfer::run_receiver_fixture(&command, &[("RCH_WKR_BIN", worker.as_os_str())]);
+        assert_eq!(output.status.code(), Some(73), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(tracked.to_str().unwrap()));
+        assert!(!registry.exists() && !alias.exists());
+        let worker = WorkerConfig::default();
+        let live = namespace_refusal(&worker, &policy, output.status.code(), &output.stderr);
+        assert!(crate::transfer::sync_refused_by_live_checkout(&live));
+        let failed = namespace_refusal(
+            &worker,
+            &policy,
+            Some(73),
+            b"find: vanished\nRCH_SYNC_INSPECTION_FAILED: cannot inspect destination\n",
+        );
+        assert!(!crate::transfer::sync_refused_by_live_checkout(&failed));
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_preflight_checks_every_destination_before_any_mutation() {
         let temp = tempfile::tempdir().unwrap();
         let canonical = temp.path().join("projects");
         let alias = temp.path().join("alias");
@@ -592,22 +625,10 @@ mod tests {
             "0123",
             registry.to_str().unwrap(),
             &[canonical.join("safe repository"), PathBuf::from("/")],
+            &Default::default(),
         )
         .unwrap();
-        let mut child = std::process::Command::new("sh")
-            .arg("-s")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(command.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = crate::transfer::run_receiver_fixture(&command, &[]);
         assert_eq!(output.status.code(), Some(73));
         assert!(output.stdout.is_empty());
         assert!(!canonical.exists() && !alias.exists() && !registry.exists());
@@ -636,6 +657,7 @@ mod tests {
             "0123",
             registry.to_str().unwrap(),
             std::slice::from_ref(&source),
+            &Default::default(),
         )
         .unwrap();
         assert!(command.ends_with("}\n"));
@@ -1276,13 +1298,25 @@ mod tests {
                 let paths = roots.each_ref().map(PathBuf::from);
                 let errors = tokio::join!(
                     async {
-                        initialize_worker_namespace(namespace, &policy, "abc", &paths)
-                            .await
-                            .err()
+                        initialize_worker_namespace(
+                            namespace,
+                            &policy,
+                            "abc",
+                            &paths,
+                            &Default::default(),
+                        )
+                        .await
+                        .err()
                     },
                     async {
                         ssh::ensure_worker_projects_topology(
-                            topology, &reporter, &policy, &paths, None, false,
+                            topology,
+                            &reporter,
+                            &policy,
+                            &paths,
+                            &Default::default(),
+                            None,
+                            false,
                         )
                         .await
                         .err()

@@ -1937,6 +1937,33 @@ fn parse_remote_path_probe(output: &std::process::Output, token: &str) -> Result
 /// would refuse every multi-repo closure on the fleet (bd-tali9).
 pub(crate) const LIVE_CHECKOUT_HOST_MARKER: &str = "/etc/rch/live-checkouts";
 
+/// Send a complete receiver program over stdin, like the SSH preflight.
+/// A multi-root namespace guard can be larger than one exec argument.
+#[cfg(all(test, unix))]
+pub(crate) fn run_receiver_fixture(
+    script: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("sh")
+        .arg("-s")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 #[cfg(test)]
 thread_local! {
     static LIVE_CHECKOUT_HOST_MARKER_FOR_TEST: std::cell::RefCell<Option<String>> =
@@ -1951,13 +1978,21 @@ fn live_checkout_host_marker() -> String {
     LIVE_CHECKOUT_HOST_MARKER.to_owned()
 }
 
+/// Only a receiver with a matching rsync exclusion can skip target/.
+/// Archive and overlay uploads inspect all target directories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetScan {
+    Inspect,
+    Excluded,
+}
+
 /// Receiver-side safety fence for dual-role Unix workers (bd-fbtws).
 /// Root and dot-component destinations are always refused. On hosts that
 /// declare [`LIVE_CHECKOUT_HOST_MARKER`], also inspect physical ancestors
 /// (including aliases), linked-worktree markers, and nested repositories
 /// before *any* upload setup or pruning. Never infer permission to replace an
 /// editor's checkout from a clean `git status`.
-pub(crate) fn live_checkout_sync_guard(path: &str) -> String {
+pub(crate) fn live_checkout_sync_guard(path: &str, target: TargetScan) -> String {
     format!(
         r#"(set -eu
 rch_destination={path}
@@ -2002,10 +2037,24 @@ if [ -d "$rch_destination" ]; then
     case "${{rch_leaf##*/}}" in
         .git) rch_sync_refuse "nested Git checkout at $rch_destination";;
     esac
-    rch_nested=$(find -H "$rch_destination" -mindepth 1 \( -name .rch-tmp -o -name .rch-target -o -name '.rch-target-*' -o -name .rch-go \) -prune -o -name .git -print -quit) || rch_sync_refuse 'cannot inspect destination'
-    [ -z "$rch_nested" ] || rch_sync_refuse "nested Git checkout at $rch_nested"
+    # A directory can disappear mid-walk. Retry a failed search once, then
+    # stop before setup without claiming to have found a checkout (bd-gf6hq).
+    for rch_scan in 1 2; do
+        if rch_nested=$(find -H "$rch_destination" -mindepth 1 \( -name .rch-tmp -o -name .rch-target -o -name '.rch-target-*' -o -name .rch-go{target_prune} \) -prune -o -name .git -print -quit); then
+            [ -z "$rch_nested" ] || rch_sync_refuse "nested Git checkout at $rch_nested"
+            break
+        fi
+        if [ "$rch_scan" = 2 ]; then
+            printf 'RCH_SYNC_INSPECTION_FAILED: cannot inspect destination %s after two attempts\n' "$rch_destination" >&2
+            exit 73
+        fi
+    done
 fi
 )"#,
+        target_prune = match target {
+            TargetScan::Inspect => "",
+            TargetScan::Excluded => " -o -type d -name target",
+        },
         path = escape(Cow::from(path)),
         marker = escape(Cow::from(live_checkout_host_marker()))
     )
@@ -2604,6 +2653,38 @@ const CONFIG_EXCLUDE_REWRITES: &[(&str, &str)] = &[
 const BUILD_OUTPUT_DIR_EXCLUDES: &[&str] = &["build/", "dist/", "coverage/"];
 /// `target/` is Cargo's own output; only a Cargo package of that name is an input.
 const CARGO_TARGET_DIR_EXCLUDE: &str = "target/";
+
+fn ordinary_target_scan(excludes: &[String], tracked: &[String]) -> TargetScan {
+    // A configured rsync inclusion can precede the directory exclusion.
+    // Be conservative about all such rules, including wildcards.
+    if excludes.iter().any(|rule| rule == CARGO_TARGET_DIR_EXCLUDE)
+        && !excludes.iter().any(|rule| rule.starts_with('+'))
+        && !tracked
+            .iter()
+            .any(|path| path.split('/').any(|part| part == "target"))
+    {
+        TargetScan::Excluded
+    } else {
+        TargetScan::Inspect
+    }
+}
+
+/// Read-only preflight for an ordinary root. Recheck against the actual
+/// filter arguments under the source grant before any receiver setup.
+pub(crate) fn preflight_target_scan(
+    root: &Path,
+    config: &TransferConfig,
+    metadata_only: bool,
+) -> TargetScan {
+    let excludes = TransferPipeline::upload_excludes(root, config, &[]);
+    if metadata_only {
+        // Workspace metadata applies all exclusions before its allowlist.
+        ordinary_target_scan(&excludes, &[])
+    } else {
+        ordinary_target_scan(&excludes, &tracked_input_dir_includes(root, &excludes))
+    }
+}
+
 /// Name prefixes of custom Cargo target directories, which operator configs
 /// exclude with a trailing wildcard (`target_*/`, `.cargo-target-*/`). The
 /// fleet config's `target_*/` also matched the tracked source directory
@@ -4843,6 +4924,7 @@ impl TransferPipeline {
         escaped_remote_path: &str,
         temp_dir: Option<&str>,
         upload_prefix: Option<&str>,
+        target: TargetScan,
     ) -> String {
         let warm_budget = self
             .disk_budget
@@ -4903,12 +4985,12 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             Some(prefix) => self.source_rsync_path_at_with_prefix(
                 format!(
                     "{} || exit 73; {receiver}",
-                    live_checkout_sync_guard(&self.remote_path())
+                    live_checkout_sync_guard(&self.remote_path(), target)
                 ),
                 &self.remote_path(),
                 Some(prefix),
             ),
-            None => self.source_rsync_path(receiver),
+            None => self.source_rsync_path(receiver, target),
         };
         // --rsync-path itself is a single local exec argument. Leave room
         // below Linux's per-argument limit even after nested shell quoting;
@@ -4921,7 +5003,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
 
     /// rsync appends its server argv to this shell fragment. Forward those
     /// arguments inside the lease, after any destination setup has completed.
-    fn source_rsync_path(&self, command: String) -> String {
+    fn source_rsync_path(&self, command: String, target: TargetScan) -> String {
         // Source leases serialize RCH jobs, not editors on dual-role workers.
         // Fence the receiver before even cache pruning or mkdir can run. A
         // clean worktree is protected too: a status-based check would race an
@@ -4931,7 +5013,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         } else {
             format!(
                 "{} || exit 73; {command}",
-                live_checkout_sync_guard(&self.remote_path())
+                live_checkout_sync_guard(&self.remote_path(), target)
             )
         };
         self.source_rsync_path_at(command, &self.remote_path())
@@ -6540,7 +6622,7 @@ umask 0022
 mkdir -p {source}
 "$RCH_WKR" git-archive-cache {operation} {source} {target} {slot} {digest} {size} {reserve}"#,
             locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
-            guard = live_checkout_sync_guard(&source),
+            guard = live_checkout_sync_guard(&source, TargetScan::Inspect),
             source = escape(Cow::Borrowed(&source)),
             target = escape(Cow::Borrowed(target)),
             operation = operation.as_str(),
@@ -6945,19 +7027,29 @@ mkdir -p {source}
     /// Keep these directories and retained outputs ahead of all configuration:
     /// rsync interprets even `--exclude '+ pattern'` as a first-match include.
     fn get_effective_excludes(&self) -> Vec<String> {
+        Self::upload_excludes(
+            &self.project_root,
+            &self.transfer_config,
+            if self.sync_include_patterns.is_none() {
+                &self.sync_priority_exclude_patterns
+            } else {
+                &[]
+            },
+        )
+    }
+
+    fn upload_excludes(root: &Path, config: &TransferConfig, priority: &[String]) -> Vec<String> {
         let mut excludes: Vec<_> = REMOTE_RUNTIME_EXCLUDE_PATTERNS
             .iter()
             .chain(SOURCE_EPHEMERAL_EXCLUDE_PATTERNS)
             .map(|pattern| (*pattern).to_owned())
             .collect();
-        if self.sync_include_patterns.is_none() {
-            for pattern in &self.sync_priority_exclude_patterns {
-                if !excludes.contains(pattern) {
-                    excludes.push(pattern.clone());
-                }
+        for pattern in priority {
+            if !excludes.contains(pattern) {
+                excludes.push(pattern.clone());
             }
         }
-        for pattern in &self.transfer_config.exclude_patterns {
+        for pattern in &config.exclude_patterns {
             let normalized = normalize_config_exclude_pattern(pattern);
             if normalized != pattern {
                 debug!(
@@ -6978,8 +7070,7 @@ mkdir -p {source}
         // slips through unless we exclude it explicitly. Normal repos already sync
         // with NO `.git` at all and build fine, so this just gives the worktree the
         // same git-free remote source tree.
-        if let Some((worktree_git_exclude, pointer)) =
-            git_worktree_upload_exclude(&self.project_root)
+        if let Some((worktree_git_exclude, pointer)) = git_worktree_upload_exclude(root)
             && !excludes.contains(&worktree_git_exclude)
         {
             info!(
@@ -6991,7 +7082,7 @@ mkdir -p {source}
         }
 
         // Read and merge .rchignore if present
-        let rchignore_path = self.project_root.join(".rchignore");
+        let rchignore_path = root.join(".rchignore");
         if let Ok(patterns) = parse_rchignore(&rchignore_path) {
             let original_count = excludes.len();
             for pattern in patterns {
@@ -7032,7 +7123,28 @@ mkdir -p {source}
         &self.sync_priority_exclude_patterns
     }
 
-    fn append_sync_filter_args(&self, cmd: &mut Command, effective_excludes: &[String]) {
+    fn append_sync_filter_args(
+        &self,
+        cmd: &mut Command,
+        effective_excludes: &[String],
+    ) -> TargetScan {
+        let (target, tracked) = if self.sync_include_patterns.is_some() {
+            // Only priority exclusions apply to include-only selections.
+            // Workspace metadata carries target/ here, clean overlays do not.
+            (
+                ordinary_target_scan(&self.sync_priority_exclude_patterns, &[]),
+                Vec::new(),
+            )
+        } else {
+            let tracked = tracked_input_dir_includes(&self.project_root, effective_excludes);
+            (ordinary_target_scan(effective_excludes, &tracked), tracked)
+        };
+        if target == TargetScan::Excluded {
+            // A sender file or link named "target" can still displace a
+            // receiver directory under --delete. Protect its children
+            // even in that case. Do not exclude a source file named target.
+            cmd.args(["--exclude", "target/**", "--exclude", "**/target/**"]);
+        }
         if let Some(include_patterns) = &self.sync_include_patterns {
             append_clean_overlay_sync_filters(
                 cmd,
@@ -7045,7 +7157,6 @@ mkdir -p {source}
             // out of those: every other exclude, a project's `.rchignore`
             // included, goes first, so naming a tracked `docs/build/` there
             // still drops it.
-            let tracked = tracked_input_dir_includes(&self.project_root, effective_excludes);
             // Merging the lists deduplicates a project's explicit "build/"
             // against the default. Recover that distinction only when an
             // include could override it. Never readmit on an unreadable policy.
@@ -7073,6 +7184,7 @@ mkdir -p {source}
                 cmd.arg("--exclude").arg(pattern);
             }
         }
+        target
     }
 
     /// Enumerate the exact regular-file and symlink universe selected by the
@@ -7263,14 +7375,19 @@ mkdir -p {source}
             source_content_barrier::ssh_command(&self.build_rsync_ssh_command(worker));
 
         let (mut cmd, capabilities) = self.rsync_command();
+        let target = if matches!(policy, SourceContentBarrier::CleanOverlayNamespace) {
+            TargetScan::Inspect
+        } else {
+            self.append_sync_filter_args(&mut cmd, effective_excludes)
+        };
         let receiver = match policy {
             SourceContentBarrier::Ordinary => {
-                self.source_rsync_path(format!("mkdir -p {} && rsync", escaped_remote_path))
+                self.source_rsync_path(format!("mkdir -p {} && rsync", escaped_remote_path), target)
             }
             SourceContentBarrier::Owned { .. }
             | SourceContentBarrier::CleanOverlay
             | SourceContentBarrier::CleanOverlayNamespace => {
-                self.source_rsync_path("rsync".to_owned())
+                self.source_rsync_path("rsync".to_owned(), target)
             }
         };
         self.append_source_rsync_io_timeout(&mut cmd);
@@ -7324,8 +7441,6 @@ mkdir -p {source}
             for pattern in Self::clean_overlay_namespace_excludes() {
                 cmd.arg("--exclude").arg(pattern);
             }
-        } else {
-            self.append_sync_filter_args(&mut cmd, effective_excludes);
         }
         cmd.arg(format!("{}/", self.upload_root().display()))
             .arg(destination);
@@ -9249,13 +9364,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // shell invocation includes the configured sweeps only without a
         // durable source grant (bd-wfumv); granted transfers sweep only their
         // TMPDIR under guards, and owned materializations sweep nothing.
+        let target = self.append_sync_filter_args(&mut cmd, effective_excludes);
         cmd.arg("--rsync-path").arg(self.source_upload_rsync_path(
             escaped_remote_path,
             temp_dir,
             None,
+            target,
         ));
-
-        self.append_sync_filter_args(&mut cmd, effective_excludes);
 
         // zstd compression where the binary supports it (rsync 3.2+); zlib
         // via `-z` otherwise (issue #66).
@@ -9337,13 +9452,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // same remote shell invocation includes the configured sweeps only
         // without a durable source grant (bd-wfumv); granted transfers sweep
         // only their TMPDIR under guards, owned materializations nothing.
+        let target = self.append_sync_filter_args(&mut cmd, effective_excludes);
         cmd.arg("--rsync-path").arg(self.source_upload_rsync_path(
             escaped_remote_path,
             temp_dir,
             upload_prefix,
+            target,
         ));
-
-        self.append_sync_filter_args(&mut cmd, effective_excludes);
 
         // zstd compression where the binary supports it (rsync 3.2+); zlib
         // via `-z` otherwise (issue #66).
@@ -9692,7 +9807,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         format!(
             "set -eu\n{guard} || exit 73\numask 0022\nmkdir -p {path}\n\
              TAR_OPTIONS='' tar -xf {archive} -C {path}\n{publish}\nrm -f -- {archive}",
-            guard = live_checkout_sync_guard(remote_path),
+            guard = live_checkout_sync_guard(remote_path, TargetScan::Inspect),
             path = escape(Cow::from(remote_path)),
             archive = escape(Cow::from(archive.as_str())),
         )
@@ -9892,7 +10007,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                             .arg(self.source_rsync_path_at(
                                 format!(
                                     "{} || exit 73; mkdir -p {escaped_remote_path} && rsync",
-                                    live_checkout_sync_guard(&remote_root)
+                                    live_checkout_sync_guard(&remote_root, TargetScan::Inspect)
                                 ),
                                 &remote_archive_path,
                             ))
@@ -20418,10 +20533,10 @@ Number of files transferred: 42
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         std::fs::create_dir_all(checkout.join("vendor/nested/.git")).unwrap();
         let run = |destination: &str| {
-            std::process::Command::new("sh")
-                .args(["-c", &live_checkout_sync_guard(destination)])
-                .output()
-                .unwrap()
+            run_receiver_fixture(
+                &live_checkout_sync_guard(destination, TargetScan::Inspect),
+                &[],
+            )
         };
         for destination in [checkout.clone(), checkout.join("member")] {
             let output = run(destination.to_str().unwrap());
@@ -20460,7 +20575,7 @@ Number of files transferred: 42
         ] {
             let command = format!(
                 "{} || exit 73; printf setup > {}",
-                live_checkout_sync_guard(destination.to_str().unwrap()),
+                live_checkout_sync_guard(destination.to_str().unwrap(), TargetScan::Inspect),
                 escape(marker.to_string_lossy()),
             );
             let output = std::process::Command::new("sh")
@@ -20507,7 +20622,7 @@ Number of files transferred: 42
             let marker = retained.join(format!("allowed-{index}"));
             let command = format!(
                 "{} || exit 73; printf ready > {}",
-                live_checkout_sync_guard(destination.to_str().unwrap()),
+                live_checkout_sync_guard(destination.to_str().unwrap(), TargetScan::Inspect),
                 escape(marker.to_string_lossy()),
             );
             let output = std::process::Command::new("sh")
@@ -20532,13 +20647,10 @@ Number of files transferred: 42
         let directory = checkout_free_tempdir();
         let _host = LiveCheckoutHostMarker::declared_in(directory.path());
         let guard = |destination: &Path| {
-            std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    &live_checkout_sync_guard(destination.to_str().unwrap()),
-                ])
-                .output()
-                .unwrap()
+            run_receiver_fixture(
+                &live_checkout_sync_guard(destination.to_str().unwrap(), TargetScan::Inspect),
+                &[],
+            )
         };
         let mirror = directory.path().join("mirror");
         for runtime in [
@@ -20582,6 +20694,224 @@ Number of files transferred: 42
                 "{destination:?}: {output:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_checkout_guard_retries_only_failed_walks_before_setup() {
+        let directory = checkout_free_tempdir();
+        let _host = LiveCheckoutHostMarker::declared_in(directory.path());
+        let mirror = directory.path().join("mirror");
+        std::fs::create_dir(&mirror).unwrap();
+        let guard = live_checkout_sync_guard(mirror.to_str().unwrap(), TargetScan::Inspect);
+        let script = format!(
+            r#"find() {{
+                printf 'walk\n' >> "$LOG"
+                if [ "$(wc -l < "$LOG")" -le "$FAILURES" ]; then
+                    echo "find: vanished" >&2
+                    return 1
+                fi
+                command find "$@"
+            }}
+            {guard} || exit 73
+            printf setup"#
+        );
+        for (case, failures, checkout, attempts) in [
+            ("clean", 0, false, 1),
+            ("recovered", 1, false, 2),
+            ("unreadable", 2, false, 2),
+            ("found", 0, true, 1),
+            ("found-after-retry", 1, true, 2),
+        ] {
+            if checkout {
+                std::fs::create_dir_all(mirror.join("nested/.git")).unwrap();
+            }
+            let log = directory.path().join(case);
+            let output = run_receiver_fixture(
+                &script,
+                &[
+                    ("LOG", log.as_os_str()),
+                    ("FAILURES", std::ffi::OsStr::new(&failures.to_string())),
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                std::fs::read_to_string(log).unwrap(),
+                "walk\n".repeat(attempts)
+            );
+            let error = destination_check_refusal(case.to_owned(), &stderr);
+            assert_eq!(sync_refused_by_live_checkout(&error), checkout, "{case}");
+            assert_eq!(
+                stderr.contains("RCH_SYNC_INSPECTION_FAILED:"),
+                failures == 2
+            );
+            if checkout || failures == 2 {
+                assert_eq!(output.status.code(), Some(73), "{case}: {output:?}");
+                assert!(output.stdout.is_empty());
+            } else {
+                assert!(output.status.success(), "{case}: {output:?}");
+                assert_eq!(output.stdout, b"setup");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_checkout_guard_only_prunes_targets_excluded_by_the_upload() {
+        let _guard = test_guard!();
+        let directory = checkout_free_tempdir();
+        let _host = LiveCheckoutHostMarker::declared_in(directory.path());
+        let source = directory.path().join("incoming");
+        let mirror = directory.path().join("mirror");
+        let nested = mirror.join("tools/target");
+        std::fs::create_dir_all(nested.join("test-logs/fixture/.git")).unwrap();
+        std::fs::create_dir_all(source.join("tools/target")).unwrap();
+        std::fs::write(source.join("tools/target/Cargo.toml"), "[workspace]\n").unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&source)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        let run = |destination: &Path, scan| {
+            let script = live_checkout_sync_guard(destination.to_str().unwrap(), scan);
+            let output = run_receiver_fixture(&script, &[]);
+            if !output.status.success() {
+                assert_eq!(output.status.code(), Some(73), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains("nested Git checkout"));
+            }
+            output.status.success()
+        };
+        let worker = flavour_test_worker();
+        let check = |config: TransferConfig, expected: TargetScan| {
+            assert_eq!(preflight_target_scan(&source, &config, false), expected);
+            let pipeline =
+                TransferPipeline::new(source.clone(), "fixture".into(), "hash".into(), config)
+                    .with_remote_path_override(mirror.to_str().unwrap());
+            let excludes = pipeline.get_effective_excludes();
+            let remote = pipeline.remote_path();
+            let escaped = escape(Cow::from(remote.as_str()));
+            let dest = pipeline.rsync_remote_spec(&worker, &remote);
+            for command in [
+                pipeline.build_sync_command(&worker, &dest, &escaped, &excludes),
+                pipeline.build_sync_streaming_command(&worker, &dest, &escaped, &excludes),
+                pipeline.build_source_content_rsync_barrier_command(
+                    &worker,
+                    &excludes,
+                    SourceContentBarrier::Ordinary,
+                ),
+            ] {
+                let args = command_args(&command);
+                let receiver = &args.windows(2).find(|a| a[0] == "--rsync-path").unwrap()[1];
+                assert_eq!(
+                    receiver.contains("-type d -name target"),
+                    expected == TargetScan::Excluded
+                );
+            }
+            let mut filters = Command::new("rsync");
+            let scan = pipeline.append_sync_filter_args(&mut filters, &excludes);
+            assert_eq!(scan, expected);
+            assert_eq!(run(&mirror, scan), expected == TargetScan::Excluded);
+            let selected = pipeline.with_sync_include_patterns(vec!["/tools/target/**".into()]);
+            assert_eq!(
+                selected.append_sync_filter_args(&mut Command::new("rsync"), &excludes),
+                TargetScan::Inspect
+            );
+            command_args(&filters)
+        };
+        check(TransferConfig::default(), TargetScan::Excluded);
+        assert!(!run(&nested, TargetScan::Excluded));
+        let mut disabled = TransferConfig::default();
+        disabled.exclude_patterns.retain(|rule| rule != "target/");
+        check(disabled, TargetScan::Inspect);
+        let mut custom = TransferConfig::default();
+        custom.exclude_patterns.insert(0, "+ */".into());
+        check(custom, TargetScan::Inspect);
+        git(&["add", "-f", "tools/target/Cargo.toml"]);
+        let tracked = check(TransferConfig::default(), TargetScan::Inspect);
+        assert!(
+            tracked
+                .windows(2)
+                .any(|a| a == ["--include", "/tools/target/"])
+        );
+        // The metadata upload of this very same workspace never re-admits
+        // the tracked package. Its exclusions precede all its includes.
+        let config = TransferConfig::default();
+        assert_eq!(
+            preflight_target_scan(&source, &config, true),
+            TargetScan::Excluded
+        );
+        let metadata =
+            TransferPipeline::new(source.clone(), "fixture".into(), "hash".into(), config)
+                .with_workspace_metadata_selection(vec!["Cargo.toml".into(), ".cargo/**".into()]);
+        let mut filters = Command::new("rsync");
+        let scan =
+            metadata.append_sync_filter_args(&mut filters, &metadata.get_effective_excludes());
+        assert!(run(&mirror, scan));
+        assert!(
+            command_args(&filters)
+                .windows(2)
+                .any(|a| a == ["--exclude", "target/"])
+        );
+        std::fs::create_dir_all(mirror.join("tools/target-like/.git")).unwrap();
+        assert!(!run(&mirror, TargetScan::Excluded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_checkout_guard_excluded_target_survives_sender_type_conflict() {
+        let directory = checkout_free_tempdir();
+        let source = directory.path().join("incoming");
+        let mirror = directory.path().join("mirror");
+        std::fs::create_dir_all(source.join("tools")).unwrap();
+        std::fs::write(source.join("target"), "file").unwrap();
+        std::os::unix::fs::symlink("input", source.join("tools/target")).unwrap();
+        for name in ["target", "tools/target"] {
+            let old = mirror.join(name).join("test-logs/fixture");
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join(".git"), "gitdir: ../worktree").unwrap();
+            std::fs::write(old.join("KEEP"), "local data").unwrap();
+        }
+        let pipeline = TransferPipeline::new(
+            source.clone(),
+            "fixture".into(),
+            "hash".into(),
+            TransferConfig::default(),
+        );
+        let mut filters = Command::new("rsync");
+        assert_eq!(
+            pipeline.append_sync_filter_args(&mut filters, &pipeline.get_effective_excludes()),
+            TargetScan::Excluded
+        );
+        let dry_run = |filters: &[String], expected_exit| {
+            let output = std::process::Command::new("rsync")
+                .args(["-ani", "--delete"])
+                .args(filters)
+                .arg(format!("{}/", source.display()))
+                .arg(&mirror)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let control = dry_run(&["--exclude".into(), "target/".into()], 0);
+        let protected = dry_run(&command_args(&filters), 23);
+        for path in [
+            "target/test-logs/fixture/KEEP",
+            "tools/target/test-logs/fixture/KEEP",
+        ] {
+            assert!(
+                control.lines().any(|line| line.starts_with("*deleting")
+                    && line.split_whitespace().last() == Some(path)),
+                "{control}"
+            );
+        }
+        assert!(!protected.contains("*deleting"), "{protected}");
     }
 
     #[cfg(unix)]
@@ -20642,7 +20972,7 @@ Number of files transferred: 42
             );
             std::process::Command::new("sh")
                 .arg("-c")
-                .arg(pipeline.source_rsync_path(command))
+                .arg(pipeline.source_rsync_path(command, TargetScan::Inspect))
                 .output()
                 .unwrap()
         };
@@ -20708,7 +21038,7 @@ Number of files transferred: 42
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"readable");
-        let upload = pipeline.source_rsync_path("printf must-not-run".into());
+        let upload = pipeline.source_rsync_path("printf must-not-run".into(), TargetScan::Inspect);
         let output = std::process::Command::new("sh")
             .args(["-c", &upload])
             .output()
@@ -20789,7 +21119,7 @@ Number of files transferred: 42
         ];
         let remote = format!(
             "{} {}",
-            pipeline.source_rsync_path(setup),
+            pipeline.source_rsync_path(setup, TargetScan::Inspect),
             server_args
                 .iter()
                 .map(|arg| escape(Cow::from(*arg)).into_owned())
@@ -20811,10 +21141,13 @@ Number of files transferred: 42
 
         pipeline.source_authority_prefix = Some("false".into());
         let denied = directory.path().join("must-not-exist");
-        let remote = pipeline.source_rsync_path(format!(
-            "mkdir -p {} && printf '%s'",
-            escape(denied.to_string_lossy())
-        ));
+        let remote = pipeline.source_rsync_path(
+            format!(
+                "mkdir -p {} && printf '%s'",
+                escape(denied.to_string_lossy())
+            ),
+            TargetScan::Inspect,
+        );
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(remote)
@@ -20922,7 +21255,7 @@ Number of files transferred: 42
             }));
         assert!(
             !cold
-                .source_upload_rsync_path(&escaped, None, None)
+                .source_upload_rsync_path(&escaped, None, None, TargetScan::Inspect)
                 .contains("_SOURCE_UPLOAD_DISK_BUDGET:")
         );
 
@@ -20931,7 +21264,7 @@ Number of files transferred: 42
         let mut oversized = pipeline;
         oversized.source_authority_prefix =
             Some(format!("env RCH_TEST_OVERSIZED={}", "x".repeat(120 * 1024)));
-        let refused = oversized.source_upload_rsync_path(&escaped, None, None);
+        let refused = oversized.source_upload_rsync_path(&escaped, None, None, TargetScan::Inspect);
         assert!(refused.len() < 1024);
         assert!(refused.contains("command exceeds safe argument bound"));
         assert!(!refused.contains("mkdir"));
@@ -21082,8 +21415,12 @@ Number of files transferred: 42
             .with_remote_path_override(denied.to_str().unwrap())
             .with_disk_budget(Some(warm_source_upload_test_budget()));
         pipeline.source_authority_prefix = Some("false".into());
-        let program =
-            pipeline.source_upload_rsync_path(&escape(denied.to_string_lossy()), None, None);
+        let program = pipeline.source_upload_rsync_path(
+            &escape(denied.to_string_lossy()),
+            None,
+            None,
+            TargetScan::Inspect,
+        );
         let output = std::process::Command::new("sh")
             .args(["-c", &program])
             .env("PATH", &path)

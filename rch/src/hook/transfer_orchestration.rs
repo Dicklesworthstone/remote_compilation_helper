@@ -2602,6 +2602,23 @@ async fn execute_remote_compilation_inner(
     }
     let durable_sources =
         !worker_is_windows && !super::ssh::should_skip_remote_preflight(&worker_config);
+    // Namespace setup and ownership repair run before the first receiver.
+    // Keep them out of the same excluded trees. A sibling can have a tracked
+    // package called target even if the primary root does not.
+    let mut excluded_targets = std::collections::BTreeSet::new();
+    if durable_sources && ordinary_mirror {
+        for (entry, remote) in sync_plan.iter().zip(&ownership_scan_roots) {
+            if !remote.ends_with("target")
+                && crate::transfer::preflight_target_scan(
+                    &entry.local_root,
+                    &transfer_config,
+                    entry.mode == SyncClosureMode::WorkspaceMetadata,
+                ) == crate::transfer::TargetScan::Excluded
+            {
+                excluded_targets.insert(remote.clone());
+            }
+        }
+    }
     // Translation bases are metadata, not build-lifetime source authority.
     // Initialize under the registry mutex before any job intent or pair/source
     // lock exists. Its bounded wait must not block exact-owner recovery.
@@ -2619,6 +2636,7 @@ async fn execute_remote_compilation_inner(
             &remote_topology_policy,
             &recovery_identity,
             &ownership_scan_roots,
+            &excluded_targets,
         )
         .await
         .map_err(|error| {
@@ -2795,6 +2813,7 @@ async fn execute_remote_compilation_inner(
             reporter,
             &remote_topology_policy,
             &ownership_scan_roots,
+            &excluded_targets,
             source_identity,
             false, // Namespace creation is separate; a raced disappearance must refuse.
         )),

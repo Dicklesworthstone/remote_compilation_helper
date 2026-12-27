@@ -291,6 +291,7 @@ pub(crate) async fn query_daemon_dry_run_excluding(
 pub(crate) async fn probe_worker_live_checkout(
     _worker: &rch_common::SelectedWorker,
     _remote_path: &str,
+    _transfer: &rch_common::TransferConfig,
 ) -> Option<String> {
     None
 }

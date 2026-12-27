@@ -3279,17 +3279,34 @@ fn build_worker_projects_topology_cmd(
 /// policy-conflicting with) the canonical root, which this sweep already
 /// covers. Exit codes: 0 = ok/repaired/check-unavailable (fail-open), 46 =
 /// repair unavailable (sudo missing/refused), 47 = partial repair.
-fn build_worker_ownership_repair_cmd(roots: &[PathBuf], ssh_user: &str) -> String {
+fn build_worker_ownership_repair_cmd(
+    roots: &[PathBuf],
+    ssh_user: &str,
+    excluded_targets: &std::collections::BTreeSet<PathBuf>,
+) -> String {
     let quoted_user = shell_escape::escape(ssh_user.into());
     let quoted_roots = roots
         .iter()
         .map(|root| shell_escape::escape(root.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ");
+    // Apply the same prune to both counts and to the repair itself. Only
+    // literal roots selected by this admission participate in the case.
+    let prune = if excluded_targets.is_empty() {
+        String::new()
+    } else {
+        let cases = excluded_targets
+            .iter()
+            .map(|path| shell_escape::escape(path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("|");
+        format!("case \"$root\" in {cases}) set -- -type d -name target -prune -o \"$@\";; esac; ")
+    };
     format!(
         "set -e; u={user}; \
+         scan_root() {{ root=$1; shift; {prune}sudo -n find \"$root\" -xdev \"$@\"; }}; \
          detect_root() {{ \
-           if ! b=$(sudo -n find \"$1\" -xdev -user root -print 2>/dev/null | wc -l); then \
+           if ! b=$(scan_root \"$1\" -user root -print 2>/dev/null | wc -l); then \
              printf 'RCH_OWNERSHIP_CHECK_UNAVAILABLE\\n' >&2; exit 0; \
            fi; \
            echo $((b + 0)); \
@@ -3303,7 +3320,7 @@ fn build_worker_ownership_repair_cmd(roots: &[PathBuf], ssh_user: &str) -> Strin
          repair_ok=1; \
          for r in {roots}; do \
            [ -d \"$r\" ] || continue; \
-           if ! sudo -n find \"$r\" -xdev -user root -exec chown -h \"$u\" {{}} + 2>/dev/null; then \
+           if ! scan_root \"$r\" -user root -exec chown -h \"$u\" {{}} + 2>/dev/null; then \
              repair_ok=0; \
            fi; \
          done; \
@@ -3490,6 +3507,7 @@ fn worker_mirror_preflight_command(
     worker: &WorkerConfig,
     topology_policy: &PathTopologyPolicy,
     dispatch_closure_roots: &[PathBuf],
+    excluded_targets: &std::collections::BTreeSet<PathBuf>,
     source_identity: Option<&str>,
     allow_initialization: bool,
 ) -> anyhow::Result<(String, Duration)> {
@@ -3517,7 +3535,7 @@ fn worker_mirror_preflight_command(
         dispatch_closure_roots.to_vec()
     };
     let repair = bounded(
-        build_worker_ownership_repair_cmd(&roots, &worker.user),
+        build_worker_ownership_repair_cmd(&roots, &worker.user, excluded_targets),
         repair_timeout,
     );
     Ok((
@@ -3531,6 +3549,7 @@ pub(super) async fn ensure_worker_projects_topology(
     reporter: &HookReporter,
     topology_policy: &PathTopologyPolicy,
     dispatch_closure_roots: &[PathBuf],
+    excluded_targets: &std::collections::BTreeSet<PathBuf>,
     source_identity: Option<&str>,
     allow_initialization: bool,
 ) -> anyhow::Result<()> {
@@ -3553,6 +3572,7 @@ pub(super) async fn ensure_worker_projects_topology(
         worker,
         topology_policy,
         dispatch_closure_roots,
+        excluded_targets,
         source_identity,
         allow_initialization,
     )?;
@@ -4480,8 +4500,15 @@ exec sleep 30
             let topology = dir.join("topology");
             std::fs::create_dir(&topology).unwrap();
             let policy = PathTopologyPolicy::new(topology.clone(), topology);
-            let (script, _) =
-                worker_mirror_preflight_command(&worker, &policy, &roots, None, false).unwrap();
+            let (script, _) = worker_mirror_preflight_command(
+                &worker,
+                &policy,
+                &roots,
+                &Default::default(),
+                None,
+                false,
+            )
+            .unwrap();
             assert!(script.len() > 128 * 1024);
 
             for (mode, error, calls) in [
@@ -4506,7 +4533,13 @@ exec sleep 30
                 let result = timeout(
                     Duration::from_secs(20),
                     ensure_worker_projects_topology(
-                        &worker, &reporter, &policy, &roots, None, false,
+                        &worker,
+                        &reporter,
+                        &policy,
+                        &roots,
+                        &Default::default(),
+                        None,
+                        false,
                     ),
                 )
                 .await
@@ -4538,6 +4571,7 @@ exec sleep 30
                 &reporter,
                 &unavailable,
                 &roots,
+                &Default::default(),
                 None,
                 false,
             )
@@ -4570,6 +4604,7 @@ exec sleep 30
                 &reporter,
                 &conflicting,
                 &roots,
+                &Default::default(),
                 None,
                 false,
             )
@@ -9125,6 +9160,54 @@ printf '%s\n' "$TEST_OS""#,
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn live_checkout_guard_ownership_prunes_only_excluded_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let ordinary = directory.path().join("mirror ' [1]");
+        let tracked = directory.path().join("sibling");
+        let roots = [ordinary.clone(), tracked.clone()];
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let command =
+            build_worker_ownership_repair_cmd(&roots, "deploy", &[ordinary.clone()].into());
+        // Simulate one root-owned entry per tree and successful repairs.
+        // Record both sweeps and the mutation argv without invoking chown.
+        let script = format!(
+            r#"sudo() {{
+                printf '%s\n' "$*" >> "$LOG"
+                case "$*" in
+                    *-print) if [ ! -e "$REPAIRED" ]; then echo entry; fi ;;
+                    *-exec*) : >> "$REPAIRED" ;;
+                    *) return 1 ;;
+                esac
+            }}
+            {command}"#
+        );
+        let log = directory.path().join("calls");
+        let output = crate::transfer::run_receiver_fixture(
+            &script,
+            &[
+                ("LOG", log.as_os_str()),
+                ("REPAIRED", directory.path().join("repaired").as_os_str()),
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"RCH_OWNERSHIP_REPAIRED:count=2\n");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.lines().count(), 6);
+        for (index, line) in calls.lines().enumerate() {
+            let root = &roots[index % 2];
+            assert!(line.starts_with(&format!("-n find {} -xdev ", root.display())));
+            assert_eq!(
+                line.contains("-type d -name target -prune -o"),
+                root == &ordinary
+            );
+            assert_eq!(line.contains("-exec chown"), (2..4).contains(&index));
+        }
+    }
+
     #[test]
     fn test_build_worker_ownership_repair_cmd_scopes_and_never_deletes() {
         let _guard = test_guard!();
@@ -9134,6 +9217,7 @@ printf '%s\n' "$TEST_OS""#,
                 PathBuf::from("/data/projects/franken_node"),
             ],
             "deploy-user",
+            &Default::default(),
         );
 
         assert!(
@@ -9147,6 +9231,7 @@ printf '%s\n' "$TEST_OS""#,
         let spaced = build_worker_ownership_repair_cmd(
             &[PathBuf::from("/data/projects with space")],
             "deploy u",
+            &Default::default(),
         );
         assert!(
             spaced.contains("for r in '/data/projects with space'")

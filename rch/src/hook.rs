@@ -9271,6 +9271,7 @@ pub(crate) fn parse_live_checkout_refusal_stderr(stderr: &str) -> Option<String>
 pub(crate) async fn probe_worker_live_checkout(
     worker: &rch_common::SelectedWorker,
     remote_path: &str,
+    transfer: &rch_common::TransferConfig,
 ) -> Option<String> {
     if worker.declared_os.as_deref() == Some("windows") || worker.project_lane > 0 {
         return None;
@@ -9293,9 +9294,10 @@ pub(crate) async fn probe_worker_live_checkout(
     if ssh::should_skip_remote_preflight(&worker_config) {
         return None;
     }
+    let target = crate::transfer::preflight_target_scan(Path::new(remote_path), transfer, false);
     let script = format!(
         "{}\n",
-        crate::transfer::live_checkout_sync_guard(remote_path)
+        crate::transfer::live_checkout_sync_guard(remote_path, target)
     );
     let timeout = rch_common::timing::scale_duration(Duration::from_secs(3));
     let output = match ssh::run_offload_ssh_command_with_stdin(
