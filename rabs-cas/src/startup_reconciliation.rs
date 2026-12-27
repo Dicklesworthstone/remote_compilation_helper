@@ -144,6 +144,42 @@ impl MountLock {
         Ok(guard)
     }
 
+    /// Check the index before a writable open can create a database. Both
+    /// daemon startup and offline recording must distinguish a new store
+    /// from a missing index. Keep this lock through the open.
+    ///
+    /// # Errors
+    /// Refuses an ambiguous layout, including a surviving blob directory
+    /// or SQLite sidecar without the index it belongs to.
+    pub fn index_present(&self, root: &Path) -> Result<bool, String> {
+        self.verify(root)?;
+        let exists = match root.join("meta.sqlite").symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() != 0 => true,
+            Ok(_) => return Err("CAS recovery required for an empty or non-regular index".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("inspect CAS index: {error}")),
+        };
+        for name in [
+            "blobs",
+            "meta.sqlite-wal",
+            "meta.sqlite-shm",
+            "meta.sqlite-journal",
+        ] {
+            match root.join(name).symlink_metadata() {
+                Ok(_) if !exists => {
+                    return Err("CAS recovery required for a missing index".into());
+                }
+                Ok(meta) if name != "blobs" && !meta.is_file() => {
+                    return Err("CAS index sidecar is not a regular file".into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("inspect CAS {name}: {error}")),
+            }
+        }
+        Ok(exists)
+    }
+
     /// Identify the directory we actually locked, even if a pathname is
     /// replaced between verification and the caller publishing its status.
     ///

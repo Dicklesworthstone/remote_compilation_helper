@@ -1579,12 +1579,14 @@ Keep separate copies of the blobs and private keys. The manifest detects
 damage but cannot authenticate a replacement of both files. See the
 [backup settings and failure handling](docs/rabs-cas-maintenance.md#back-up-the-metadata-index).
 
-If `rabsd` reports `CAS recovery required`, preserve the entire store,
-including the SQLite journal files. The daemon refuses to start a new
-authority over incomplete publication history or to create a missing index
-beside an existing blob store. A backup generation is read-only. Pointing
-the daemon at it or copying its index over the live one cannot establish
-which coordinator owns the next publication.
+If you see `CAS recovery required`, preserve the entire store, including
+the SQLite journal files. The daemon refuses to start a new authority
+over incomplete publication history. Both `rabsd` and
+`rch rabs release-verdict record` refuse to create a missing index beside
+an existing blob directory or SQLite journal, WAL or shared memory file.
+A backup generation is read-only. Pointing the daemon at it or copying its
+index over the live one cannot establish which coordinator owns the next
+publication.
 
 ### Inspecting a RABS store
 
@@ -1755,7 +1757,7 @@ the store owner's account and matching `RABS_CLUSTER_ID` (default `local`).
 | `doctor` | `worker reconcile` can end sessions and repair recorded state for a departed worker. |
 | `locate` | `verify` can repair a bad copy from a healthy replica or quarantine it. |
 | `quarantine list` or `quarantine inspect` | `quarantine release` requires the matching repair evidence. |
-| `release-verdict show` | `release-verdict record` persists evidence from an actual corpus replay. It alone can initialize a missing index among these commands. |
+| `release-verdict show` | `release-verdict record` persists evidence from an actual corpus replay. It alone can initialize a fresh store among these commands. |
 
 The daemon and offline writer share a [mount lock](rabs-cas/src/startup_reconciliation.rs).
 The writer starts an immediate SQLite transaction, checks the store identity

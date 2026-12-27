@@ -98,32 +98,12 @@ impl std::fmt::Debug for LiveCas {
 
 /// SQLite creates an empty database on a writable open. Never let that
 /// turn the loss of a previous index into an ordinary first boot.
-fn open_mount_index(root: &Path) -> Result<SqlMetadataStore<RusqliteEngine>, String> {
+fn open_mount_index(
+    root: &Path,
+    mount_lock: &MountLock,
+) -> Result<SqlMetadataStore<RusqliteEngine>, String> {
     let index = root.join("meta.sqlite");
-    let exists = match index.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.len() != 0 => true,
-        Ok(_) => return Err("CAS recovery required for an empty or non-regular index".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("inspect CAS index: {error}")),
-    };
-    for name in [
-        "blobs",
-        "meta.sqlite-wal",
-        "meta.sqlite-shm",
-        "meta.sqlite-journal",
-    ] {
-        match root.join(name).symlink_metadata() {
-            Ok(_) if !exists => {
-                return Err("CAS recovery required for a missing index".into());
-            }
-            Ok(meta) if name != "blobs" && !meta.is_file() => {
-                return Err("CAS index sidecar is not a regular file".into());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("inspect CAS {name}: {error}")),
-        }
-    }
+    let exists = mount_lock.index_present(root)?;
     let mut engine = RusqliteEngine::open(&index).map_err(|e| format!("metadata engine: {e:?}"))?;
     // A valid SQLite file with no RABS schema is also not a fresh store.
     // Use SQLite's view so a committed schema still in the WAL counts.
@@ -167,7 +147,7 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     let mount_lock = MountLock::acquire(&cas_root)?;
     // Initialize the index before the blob layout. A crash between these
     // steps must not leave a new layout looking like a lost index.
-    let mut store = open_mount_index(&cas_root)?;
+    let mut store = open_mount_index(&cas_root, &mount_lock)?;
     let layout = BlobStoreLayout::open(&cas_root.join("blobs"))
         .map_err(|e| format!("blob layout: {e:?}"))?;
 

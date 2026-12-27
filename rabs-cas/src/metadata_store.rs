@@ -8799,12 +8799,8 @@ impl SqlMetadataStore<RusqliteEngine> {
                 "cannot prove offline CAS file identity".into(),
             ))
         };
-        if initialize
-            && path
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            // Only explicit release recording can bootstrap a missing store.
+        if initialize && !guard.index_present(&root).map_err(StoreError::Backend)? {
+            // Only explicit release recording can bootstrap a fresh store.
             // Never run migrations on a pre-existing store here.
             std::fs::File::create_new(&path).map_err(io)?;
             let _initialized = Self::open(RusqliteEngine::open(&path)?)?;
@@ -9322,6 +9318,46 @@ mod tests {
             incarnation: u128::from(tag),
             term: u64::from(tag),
             acquired_seq: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_recording_never_replaces_a_lost_index() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = dir.path();
+        let index = root.join("meta.sqlite");
+        let record = || -> Result<(), StoreError> {
+            SqlMetadataStore::with_offline_maintenance(
+                root,
+                "cluster-a",
+                "tester",
+                "release-verdict record",
+                true,
+                |store| store.record_object(&digest("rabs.object.sha256.v1", 1), 100),
+            )
+        };
+        record().unwrap();
+        let saved = root.join("saved.sqlite");
+        let before = std::fs::read(&index).unwrap();
+        std::fs::create_dir_all(root.join("blobs/objects")).unwrap();
+        let retained = root.join("blobs/objects/retained");
+        std::fs::write(&retained, b"preserve me").unwrap();
+        std::fs::rename(&index, &saved).unwrap();
+        for _ in 0..2 {
+            let err = record().unwrap_err().to_string();
+            assert!(
+                err.contains("CAS recovery required for a missing index"),
+                "{err}"
+            );
+            assert!(!index.try_exists().unwrap());
+            assert_eq!(std::fs::read(&retained).unwrap(), b"preserve me");
+            assert_eq!(std::fs::read(&saved).unwrap(), before);
         }
     }
 
