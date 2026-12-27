@@ -21619,9 +21619,22 @@ exit "$code"
         }
         let mut pair = Some(pair);
         let mut sources = Some(sources);
-        // Even a plausible SSH status cannot authorize a still-running job.
+        // A bare 255 fails the channel check before any receipt lookup.
+        // Then exercise the receipt check independently: even if the caller
+        // attributes 255 to the payload, a running job has no completion.
+        let own_255 = case == "sources";
+        if own_255 {
+            let ambiguous = session
+                .confirm_live_execution(&pipeline, exit, false, &mut sources, &mut pair)
+                .await
+                .unwrap_err();
+            assert!(ambiguous.is::<crate::transfer::RemoteExecutionUnconfirmed>());
+            assert!(format!("{ambiguous:#}").contains("SSH execution exit 255"));
+            assert_eq!(client.snapshot().recovery, journal);
+            assert!(sources.is_some() && pair.is_some());
+        }
         let missing = session
-            .confirm_live_execution(&pipeline, exit, false, &mut sources, &mut pair)
+            .confirm_live_execution(&pipeline, exit, own_255, &mut sources, &mut pair)
             .await
             .unwrap_err();
         assert!(
@@ -21629,6 +21642,7 @@ exit "$code"
             "{missing:#}"
         );
         assert_eq!(client.snapshot().recovery, journal);
+        assert!(sources.is_some() && pair.is_some());
         assert!(!retained.exists());
         std::fs::write(folder.join("finish"), b"").unwrap();
         let result = run.await.unwrap();
@@ -21689,7 +21703,6 @@ exit "$code"
         // The real caller also requires the independent supervisor evidence
         // checked by DiskUsageCapture::observed_exit_255. Exercise both
         // decisions with the same worker receipt, including false above.
-        let own_255 = case == "sources";
         let confirmed = session
             .confirm_live_execution(
                 &pipeline,
