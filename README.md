@@ -2947,8 +2947,17 @@ daemons on the strength of a lookup miss.
 
 #### Looking up a published digest
 
-While the original dispatcher retains the journal, you can ask about any
-file under a declared result directory. This example uses the
+While the original dispatcher retains the journal, you can ask whether a
+job published a specific file under a declared result directory. Check the flags on
+`jobs show` separately from `exec`. Some clients can save a digest in the
+execution receipt but only support [checking one delivered file](#checking-a-single-delivered-job-result)
+with `jobs show --verify-result`.
+
+```bash
+rch --help-json jobs/show | jq -e 'any(.arguments[]; .long == "result-digest")'
+```
+
+If the check prints `true`, use the
 [saved JSON receipt](#saving-a-report-digest) to ask whether the same job
 also published `reports/coverage.json`. One wrapper can span several attempts.
 Use the worker and exact decimal build ID from the original admission.
