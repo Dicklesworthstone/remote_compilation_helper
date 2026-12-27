@@ -14014,7 +14014,8 @@ mod tests {
             copy("rch-clean-overlay-files-notapid-b1C2d3".to_string()),
             copy(format!("rch-clean-overlay-files-{dead}-a1B2c3.saved")),
         ];
-        let copy_link = dir.join(format!("rch-clean-overlay-files-{dead}-link"));
+        // Named like a folder to remove, or the name alone would keep it.
+        let copy_link = dir.join(format!("rch-clean-overlay-files-{dead}-l1N2k3"));
         std::os::unix::fs::symlink(&kept_copies[0], &copy_link).unwrap();
         // So do source namespaces (bd-k4nsx), and after a day those that older
         // versions made without a pid.
@@ -14042,7 +14043,7 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         }
-        let namespace_link = dir.join(format!("rch-source-namespace-{dead}-link"));
+        let namespace_link = dir.join(format!("rch-source-namespace-{dead}-l4N5k6"));
         std::os::unix::fs::symlink(&kept_namespaces[0], &namespace_link).unwrap();
 
         let swept = sweep_orphaned_clean_overlay_archives(dir, std::time::SystemTime::now());
