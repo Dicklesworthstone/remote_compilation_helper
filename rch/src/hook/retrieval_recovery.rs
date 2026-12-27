@@ -5254,6 +5254,42 @@ impl RecoverySession {
         }
         Ok(())
     }
+
+    /// The initial delivery observation is optional. Losing it to a full or
+    /// read-only state directory must not erase a confirmed command exit.
+    /// Re-read the held lease: a failed save may have passed rename, and the
+    /// publication journal may already be ahead of the last lease checkpoint.
+    pub(super) fn can_report_pending_job(&self, payload: i32, error: &anyhow::Error) -> bool {
+        use std::io::ErrorKind;
+
+        if !matches!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(
+                ErrorKind::PermissionDenied
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::StorageFull
+                    | ErrorKind::QuotaExceeded
+            )
+        ) || !self.writer.pending_delivery(payload)
+        {
+            return false;
+        }
+        let Some(owner) = self.writer.recovery_ownership.as_ref() else {
+            return false;
+        };
+        let lease = self.writer.lease.lock().unwrap_or_else(|p| p.into_inner());
+        let recipe = &self.recipe;
+        lease.identity.remote_build_id == Some(recipe.build_id)
+            && lease.worker_id.as_deref() == Some(recipe.worker.id.as_str())
+            && lease.exit_code.is_none()
+            && lease.recovery.as_ref().is_some_and(|saved| {
+                saved["identity"] == recipe.identity && saved.get("initial_job_delivery").is_none()
+            })
+            && owner
+                .read_fully_modeled(&recipe.wrapper_id)
+                .is_ok_and(|durable| durable == *lease)
+    }
+
     /// Record the live job's decision, after the supervisor and prelaunch
     /// refusal paths have returned. An exit of 102 alone cannot identify it.
     /// Recovery updates the publication checkpoints and returned code, never
@@ -14246,6 +14282,68 @@ func TestValue(t *testing.T) {{
             .verify_source_roots([separate_missing_source.as_path()])
             .unwrap();
         assert!(std::fs::read_dir(&output).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_job_delivery_requires_the_original_held_completion() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        for payload in [0, 17, 102] {
+            let (directory, _stage, _output, mut session) = mapped_result_fixture();
+            let denied = anyhow::Error::from(std::io::Error::from(ErrorKind::PermissionDenied));
+            session.starting_execution().unwrap();
+            assert!(!session.can_report_pending_job(payload, &denied));
+            session.completed(payload).unwrap();
+            assert!(!session.can_report_pending_job(payload, &denied));
+            session.writer.recovery_ownership = Some(Arc::new(
+                recovery_owner::acquire_gate(&session.writer.path).unwrap(),
+            ));
+            for kind in [
+                ErrorKind::PermissionDenied,
+                ErrorKind::ReadOnlyFilesystem,
+                ErrorKind::StorageFull,
+                ErrorKind::QuotaExceeded,
+            ] {
+                let error = anyhow::Error::from(std::io::Error::from(kind));
+                assert!(session.can_report_pending_job(payload, &error));
+            }
+            assert!(!session.can_report_pending_job(payload + 1, &denied));
+            assert!(!session.can_report_pending_job(payload, &anyhow::anyhow!("changed owner")));
+
+            let before = session.writer.snapshot();
+            let permissions = std::fs::metadata(directory.path()).unwrap().permissions();
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let control = std::fs::File::create_new(directory.path().join("write-probe"));
+            let saved = session.record_job_delivery(payload, true, false);
+            std::fs::set_permissions(directory.path(), permissions).unwrap();
+            match control {
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+                    assert!(session.can_report_pending_job(payload, &saved.unwrap_err()));
+                    assert_eq!(session.writer.snapshot(), before);
+                    assert!(retained_job_result(&before).is_none());
+                }
+                Ok(_) => {
+                    // A privileged worker can still save the observation.
+                    saved.unwrap();
+                    assert!(!session.can_report_pending_job(payload, &denied));
+                }
+            }
+
+            let mut changed = session.writer.snapshot();
+            changed.identity.remote_build_id = Some(42);
+            session
+                .writer
+                .recovery_ownership
+                .as_ref()
+                .unwrap()
+                .publish(&serde_json::to_vec_pretty(&changed).unwrap())
+                .unwrap();
+            assert!(!session.can_report_pending_job(payload, &denied));
+        }
     }
 
     #[cfg(unix)]

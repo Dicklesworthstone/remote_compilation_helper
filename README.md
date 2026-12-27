@@ -3129,6 +3129,13 @@ is unavailable, including for older journals, unsupported operations or
 conflicting records. Neither a number nor a missing observation authorizes
 replay.
 
+If the dispatcher runs out of space or loses write access while saving a
+failed delivery, it can still confirm the payload exit from the original
+journal. Save the `collection_error` receipt and its `payload_exit_code`.
+The journal may lack the first delivery decision even after recovery.
+Restore write access or free space, then use `rch jobs recover` with the
+same wrapper ID.
+
 Keep the original `exec` receipt so you can compare the wrapper, worker
 and build, then inspect the output you plan to use. Run the following
 example on the dispatcher with the original `RCH_STATE_HOME` setting and

@@ -5740,13 +5740,21 @@ async fn execute_remote_compilation_inner(
     }
     if let Some(session) = recovery_session.as_mut() {
         if kind == Some(CompilationKind::Job) {
-            session
-                .record_job_delivery(
-                    result.exit_code,
-                    collection_error.is_some(),
-                    retrieval_complete,
-                )
-                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            if let Err(error) = session.record_job_delivery(
+                result.exit_code,
+                collection_error.is_some(),
+                retrieval_complete,
+            ) {
+                if retrieval_complete
+                    || collection_error.is_none()
+                    || !session.can_report_pending_job(result.exit_code, &error)
+                {
+                    return Err(error.context(crate::transfer::RemoteExecutionUnconfirmed));
+                }
+                reporter.summary_critical(&format!(
+                    "[RCH] Could not save the initial job delivery status: {error:#}. Keep the execution receipt."
+                ));
+            }
         } else if retrieval_complete {
             session.returned(exit_code)?;
         }
