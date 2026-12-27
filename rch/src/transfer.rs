@@ -7075,7 +7075,7 @@ mkdir -p {source}
         {
             info!(
                 "Linked git worktree detected at {} (gitdir: {}); excluding dangling '.git' file from upload so the remote build resolves git-free like a normal repo",
-                self.project_root.display(),
+                root.display(),
                 pointer.gitdir
             );
             excludes.push(worktree_git_exclude);
