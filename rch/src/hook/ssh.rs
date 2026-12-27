@@ -9319,14 +9319,12 @@ printf '%s\n' "$TEST_OS""#,
     #[test]
     fn test_build_worker_projects_topology_cmd_treats_file_exists_race_as_success() {
         let _guard = test_guard!();
-        use std::os::unix::fs::PermissionsExt;
 
         let (temp_dir, policy) = topology_tempdir();
         let fake_bin = temp_dir.path().join("fake-bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin dir");
-        let fake_ln = fake_bin.join("ln");
-        std::fs::write(
-            &fake_ln,
+        rch_common::testing::write_program(
+            &fake_bin.join("ln"),
             "#!/bin/sh\n\
 if [ \"$1\" = \"-s\" ] && [ \"$2\" = \"--\" ]; then\n\
   /bin/ln -s \"$3\" \"$4\" 2>/dev/null || true\n\
@@ -9334,13 +9332,8 @@ if [ \"$1\" = \"-s\" ] && [ \"$2\" = \"--\" ]; then\n\
   exit 1\n\
 fi\n\
 exec /bin/ln \"$@\"\n",
-        )
-        .expect("write fake ln");
-        let mut perms = std::fs::metadata(&fake_ln)
-            .expect("fake ln metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_ln, perms).expect("chmod fake ln");
+            0o755,
+        );
 
         let command = build_worker_projects_topology_cmd(&policy, true);
         let path = format!(
@@ -9376,7 +9369,6 @@ exec /bin/ln \"$@\"\n",
     #[test]
     fn test_build_worker_projects_topology_cmd_reports_alias_create_collision_path() {
         let _guard = test_guard!();
-        use std::os::unix::fs::PermissionsExt;
 
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let sentinel = temp_dir.path().join("diagnostic-substitution-ran");
@@ -9388,22 +9380,16 @@ exec /bin/ln \"$@\"\n",
         );
         let fake_bin = temp_dir.path().join("fake-bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin dir");
-        let fake_ln = fake_bin.join("ln");
-        std::fs::write(
-            &fake_ln,
+        rch_common::testing::write_program(
+            &fake_bin.join("ln"),
             "#!/bin/sh\n\
 if [ \"$1\" = \"-s\" ] && [ \"$2\" = \"--\" ]; then\n\
   echo \"ln: Already exists\" >&2\n\
   exit 1\n\
 fi\n\
 exec /bin/ln \"$@\"\n",
-        )
-        .expect("write fake ln");
-        let mut perms = std::fs::metadata(&fake_ln)
-            .expect("fake ln metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_ln, perms).expect("chmod fake ln");
+            0o755,
+        );
 
         let command = build_worker_projects_topology_cmd(&policy, true);
         let path = format!(
