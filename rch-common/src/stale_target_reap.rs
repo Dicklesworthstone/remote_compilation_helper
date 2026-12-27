@@ -523,27 +523,46 @@ pub const MOUNT_GUARD_SHELL: &str = mount_guard_shell!();
 /// cannot report birth times.
 ///
 /// The retained-source pass (bd-psywj) sets `rch_retiring_identity` to the
-/// identity in the candidate's own name. Only the seal `rch-wkr source-retain`
-/// wrote for that identity stops holding, and only at the candidate's root. A
-/// Git repository inside starts to hold: it can carry unpushed commits.
+/// identity in the candidate's own name. The seal `rch-wkr source-retain` wrote
+/// for that identity stops holding, but only at the candidate's root. So does a
+/// `.sbh-protect` that came with the source, at the root too: a project can have
+/// one there, and one that is placed in a finished copy to keep it is newer than
+/// the job. A Git repository inside starts to hold: it can carry unpushed
+/// commits. Only what the build itself made does not: a repository in a folder
+/// that rch creates for its jobs, or one under `target` that is younger than the
+/// first job (bd-zi8zr). No upload brings either of them.
 pub const RETAINED_SOURCE_GC_GUARD: &str = concat!(
     mount_guard_shell!(),
     "rch_job_results_pattern='",
     crate::job_results::retention_exclude_pattern!(),
     r#"'
-rch_marker_came_with_source() {
-    case "$2" in "$1"/.sbh-protect) return 1;; "$1"/*/.sbh-protect) ;; *) return 1;; esac
-    [ -f "$2" ] && [ ! -L "$2" ] || return 1
-    rch_marker_arrived=$(stat -c %Z "$2" 2>/dev/null) || return 1
-    rch_marker_dir=${2%/*}
+rch_find_first_job() {
+    # When the first job began beside the entry $2 or, if none ran there, in the
+    # nearest folder above it, up to the candidate $1.
+    rch_job_dir=${2%/*}
     while :; do
-        rch_first_job=$(stat -c %W "$rch_marker_dir"/.rch-tmp "$rch_marker_dir"/.rch-target* \
+        rch_first_job=$(stat -c %W "$rch_job_dir"/.rch-tmp "$rch_job_dir"/.rch-target* \
             2>/dev/null | sort -n | head -n 1)
         [ -z "$rch_first_job" ] || break
-        [ "$rch_marker_dir" != "$1" ] || return 1
-        rch_marker_dir=${rch_marker_dir%/*}
+        [ "$rch_job_dir" != "$1" ] || return 1
+        rch_job_dir=${rch_job_dir%/*}
     done
-    [ "$rch_first_job" -gt 0 ] 2>/dev/null && [ "$rch_marker_arrived" -lt "$rch_first_job" ]
+    [ "$rch_first_job" -gt 0 ] 2>/dev/null
+}
+rch_marker_came_with_source() {
+    case "$2" in
+        "$1"/.sbh-protect) [ -n "${rch_retiring_identity:-}" ] || return 1;;
+        "$1"/*/.sbh-protect) ;;
+        *) return 1;;
+    esac
+    [ -f "$2" ] && [ ! -L "$2" ] || return 1
+    rch_marker_arrived=$(stat -c %Z "$2" 2>/dev/null) || return 1
+    rch_find_first_job "$1" "$2" && [ "$rch_marker_arrived" -lt "$rch_first_job" ]
+}
+rch_repository_of_a_build() {
+    case "$2" in "$1"/target/*/.git|"$1"/*/target/*/.git) ;; *) return 1;; esac
+    rch_repository_born=$(stat -c %W "$2" 2>/dev/null) || return 1
+    rch_find_first_job "$1" "$2" && [ "$rch_repository_born" -gt "$rch_first_job" ] 2>/dev/null
 }
 rch_find_hold_markers() {
     rch_marker_root=$1
@@ -558,20 +577,19 @@ rch_inner_hold_marker() {
         case "$rch_seal_hash" in
             "$rch_own_seal"|''|*[!0-9a-f]*) printf '%s\n' "$1/.rch-retention-v1"; return;;
         esac
-        rch_inner_marker=$(rch_find_hold_markers "$1" ! -path "$1/.rch-retention-v1" -print -quit) || return 1
-        if [ -n "$rch_inner_marker" ]; then printf '%s\n' "$rch_inner_marker"; return; fi
-        find "$1" -name .git -print -quit
-        return
-    fi
-    if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
+        rch_inner_markers=$(rch_find_hold_markers "$1" ! -path "$1/.rch-retention-v1" -print &&
+            find "$1" \( -name .rch-tmp -o -name .rch-target -o -name '.rch-target-*' -o -name .rch-go \) -prune \
+                -o -name .git -print) || return 1
+    elif [ "${rch_ignore_synced_markers:-0}" = 1 ]; then
+        rch_inner_markers=$(rch_find_hold_markers "$1" -print) || return 1
+    else
         rch_find_hold_markers "$1" -print -quit
         return
     fi
-    rch_inner_markers=$(rch_find_hold_markers "$1" -print) ||
-        return 1
     [ -n "$rch_inner_markers" ] || return 0
     while IFS= read -r rch_inner_marker; do
         rch_marker_came_with_source "$1" "$rch_inner_marker" && continue
+        rch_repository_of_a_build "$1" "$rch_inner_marker" && continue
         printf '%s\n' "$rch_inner_marker"
         break
     done <<RCH_INNER_MARKERS
@@ -3384,7 +3402,9 @@ const RETAINED_SOURCE_SHARE_STEP_SECONDS: u32 = 30;
 /// - no `.claim` or `.pending` covers it, a parent or a child, in either
 ///   registry. A claimed copy stays at any age: `source-retain` still needs it
 ///   until the dispatcher has recorded the retirement;
-/// - no keep marker is in or above it, and no Git repository is in it;
+/// - no keep marker is in or above it, and no Git repository is in it, other
+///   than those that came with its source or that its build made
+///   ([`RETAINED_SOURCE_GC_GUARD`]);
 /// - its root's mtime and ctime are both past the age limit;
 /// - nothing is mounted at or under it;
 /// - no process has it open, as its cwd or root, or in its arguments;

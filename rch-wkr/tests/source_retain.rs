@@ -189,12 +189,33 @@ mod retirement {
                 let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
                 std::fs::set_permissions(directory, private).unwrap();
             }
+            // The listing of open files covers every process on the host and is
+            // refused when one of them cannot be read. Here other programs do
+            // that: a compiler that takes long to exit, or another run of RCH's
+            // tests with a newline in a path. None of them can use this private
+            // folder, so only a refusal about this process counts.
+            let worker = root.join("private-rch-wkr");
+            let program = format!(
+                "#!/bin/sh\n\
+                 if [ \"$*\" = 'control-capture proc-references' ]; then\n\
+                 for try in 1 2 3 4 5 6 7 8 9; do\n\
+                 if list=$('{0}' \"$@\" 2>\"$0.refused\") ||\n\
+                 {{ grep -q '^{1}' \"$0.refused\" && ! grep -q '\"pid\":{2},' \"$0.refused\"; }}; then\n\
+                 printf '%s\\n' \"$list\"; exit 0; fi\n\
+                 sleep 0.3\n\
+                 done; fi\n\
+                 exec '{0}' \"$@\"\n",
+                env!("CARGO_BIN_EXE_rch-wkr"),
+                rch_common::stale_target_reap::GcCensusBlocker::PREFIX,
+                std::process::id(),
+            );
+            rch_common::testing::write_program(&worker, &program, 0o755);
             Self {
                 _owner: owner,
                 root,
                 base,
                 registry,
-                worker: env!("CARGO_BIN_EXE_rch-wkr").into(),
+                worker,
                 copies: 0,
             }
         }
@@ -749,13 +770,14 @@ mod retirement {
         let mut fleet = Fleet::new();
         let old = fleet.retain(&format!("project/paired-{KEY}"));
         fleet.retain(&format!("project/paired-{KEY}"));
+        let worker = fleet.worker.clone();
         let share_plan = |fleet: &mut Fleet, answer: &str| {
             fleet.worker = fleet.root.join("rch-wkr");
             let program = format!(
                 "#!/bin/sh\ncase \"$1 $2\" in 'source-retain share-plan') \
                  echo 'RCH_SOURCE_RETENTION_REFUSED: {answer}' >&2; exit 74;; esac\n\
                  exec '{}' \"$@\"\n",
-                env!("CARGO_BIN_EXE_rch-wkr")
+                worker.display()
             );
             rch_common::testing::write_program(&fleet.worker, &program, 0o755);
         };
@@ -887,6 +909,165 @@ mod retirement {
         assert_eq!((sweep.unknown, sweep.failed), (0, 0), "{stdout}");
         assert_eq!(sweep.stopped, "no", "{stdout}");
         fleet.assert_no_grant_left();
+    }
+
+    /// bd-zi8zr: a project's own marker and the repositories that its tests made
+    /// kept every copy for good. What somebody may have put there still does.
+    #[test]
+    fn a_marker_of_the_project_or_a_repository_of_the_build_keeps_no_copy() {
+        const MARKER: &str = ".sbh-protect";
+        type Names = &'static [&'static str];
+        let mut fleet = Fleet::new();
+        // What is uploaded, the first folder that a job makes, what comes later,
+        // and what keeps the copy. A name with `.git` at its end is a folder.
+        let cases: [(Names, &str, Names, Option<&str>); 14] = [
+            (&[MARKER], ".rch-tmp", &[], None),
+            (&["src/.pgo/.sbh-protect"], "src/.rch-tmp", &[], None),
+            (&["src/.sbh-protect", MARKER], ".rch-target-w", &[], None),
+            (
+                &[MARKER],
+                ".rch-tmp",
+                &[
+                    ".rch-tmp/a/.git",
+                    "lib/.rch-target-w/b/.git",
+                    ".rch-go/c/.git",
+                    "target/tests/d/.git",
+                    "src/target/tests/e/.git",
+                ],
+                None,
+            ),
+            (&[], ".rch-tmp", &[MARKER], Some(MARKER)),
+            (
+                &[],
+                ".rch-tmp",
+                &["src/.sbh-protect"],
+                Some("src/.sbh-protect"),
+            ),
+            // The project's own marker, and one more.
+            (&["src/.sbh-protect"], ".rch-tmp", &[MARKER], Some(MARKER)),
+            (
+                &[],
+                ".rch-tmp",
+                &[".rch-tmp/.sbh-protect"],
+                Some(".rch-tmp/.sbh-protect"),
+            ),
+            // No job ran, or only in another part of the copy.
+            (&[MARKER], "", &[], Some(MARKER)),
+            (&[MARKER], "src/.rch-tmp", &[], Some(MARKER)),
+            // A repository that was there before the job, and others beside its
+            // folders: one can hold work that is nowhere else.
+            (
+                &["src/target/lib/.git"],
+                ".rch-tmp",
+                &[],
+                Some("src/target/lib/.git"),
+            ),
+            // The search names markers first, so the project's own comes first here.
+            (&[MARKER], ".rch-tmp", &["src/.git"], Some("src/.git")),
+            (
+                &[],
+                ".rch-tmp",
+                &["src/target/.git"],
+                Some("src/target/.git"),
+            ),
+            (
+                &[],
+                ".rch-tmp",
+                &["src/my-target/a/.git"],
+                Some("src/my-target/a/.git"),
+            ),
+        ];
+        let put = |copy: &Path, name: &str| {
+            let path = copy.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if name.ends_with(".git") {
+                std::fs::create_dir(path).unwrap();
+            } else {
+                // An empty file is never shared.
+                std::fs::write(path, b"keep").unwrap();
+            }
+        };
+        let copies = cases.map(|_| {
+            // Their order is that of their seals, and file times advance in steps.
+            std::thread::sleep(Duration::from_millis(20));
+            fleet.retain(&format!("project/paired-{KEY}"))
+        });
+        for (copy, (uploaded, ..)) in copies.iter().zip(&cases) {
+            uploaded.iter().for_each(|name| put(copy, name));
+        }
+        // `stat` counts whole seconds.
+        age();
+        for (copy, (_, job, ..)) in copies.iter().zip(&cases) {
+            std::fs::create_dir_all(copy.join(job)).unwrap();
+        }
+        age();
+        for (copy, (_, _, later, _)) in copies.iter().zip(&cases) {
+            later.iter().for_each(|name| put(copy, name));
+        }
+        // Touching the project's own marker keeps a finished copy.
+        let touched = fleet.retain(&format!("touched/paired-{KEY}"));
+        put(&touched, MARKER);
+        age();
+        std::fs::create_dir(touched.join(".rch-tmp")).unwrap();
+        age();
+        let marker = std::fs::File::options()
+            .write(true)
+            .open(touched.join(MARKER))
+            .unwrap();
+        marker.set_modified(std::time::SystemTime::now()).unwrap();
+        drop(marker);
+        // A marker above the copies holds all of them, whatever came first.
+        let below = fleet.retain(&format!("marked/paired-{KEY}"));
+        put(&below, MARKER);
+        std::fs::write(fleet.base.join("marked/.sbh-protect"), b"").unwrap();
+        age();
+        std::fs::create_dir(below.join(".rch-tmp")).unwrap();
+        // This link is a marker too, but nothing tells when somebody made it.
+        let linked = fleet.retain(&format!("linked/paired-{KEY}"));
+        symlink("anything", linked.join(MARKER)).unwrap();
+        age();
+        std::fs::create_dir(linked.join(".rch-tmp")).unwrap();
+
+        // Copies that nothing keeps share files, and that must not make the
+        // project's marker look new: the next pass still removes them.
+        let (sweep, stdout) = fleet.sweep(60, None);
+        assert_eq!((sweep.young, sweep.shared), (17, 3), "{stdout}");
+        age();
+        let (sweep, stdout) = fleet.sweep(0, None);
+        for (copy, (.., keeps)) in copies.iter().zip(&cases) {
+            assert_eq!(copy.is_dir(), keeps.is_some(), "{keeps:?}: {stdout}");
+        }
+        for copy in [&touched, &below, &linked] {
+            assert!(copy.is_dir(), "{} was removed: {stdout}", copy.display());
+        }
+        assert_eq!(
+            (sweep.seen, sweep.removed, sweep.held),
+            (17, 4, 13),
+            "{stdout}"
+        );
+        assert_eq!((sweep.unknown, sweep.failed), (0, 0), "{stdout}");
+        fleet.assert_no_grant_left();
+
+        // The guard names what holds each copy.
+        for (copy, (.., keeps)) in copies.iter().zip(&cases) {
+            let Some(marker) = keeps else { continue };
+            let identity = copy.to_str().unwrap().rsplit_once(".retained-").unwrap().1;
+            let output = Command::new("sh")
+                .args(["-c", &format!(
+                    "{}\nrch_retained_source_gc_hold \"$1\" && printf '%s' \"$rch_retained_marker\"",
+                    rch_common::stale_target_reap::RETAINED_SOURCE_GC_GUARD
+                )])
+                .arg("guard")
+                .arg(copy)
+                .env("rch_retiring_identity", identity)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                copy.join(marker).to_str().unwrap(),
+                "{output:?}"
+            );
+        }
     }
 
     /// bd-igg12: `rm -rf` would empty what a test left mounted in its copy.

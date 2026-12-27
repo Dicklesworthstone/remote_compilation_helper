@@ -184,13 +184,16 @@ pub(crate) fn gc_command(registry: &str, payload: &str, reconcile: &str) -> Stri
 /// candidates. Tests use it to run the binary built from their own tree, never
 /// whatever a test host happens to have installed. Production wrappers always
 /// resolve the worker's deployed rch-wkr.
+///
+/// The variable is exported because the payload runs in a child process and
+/// looks for rch-wkr again.
 #[must_use]
 pub fn with_worker_binary(wrapper: &str, binary: &std::path::Path) -> String {
     let body = wrapper
         .strip_prefix("( ")
         .expect("recovery-reserve wrappers are subshells");
     format!(
-        "( RCH_WKR_BIN={}; {body}",
+        "( export RCH_WKR_BIN={}; {body}",
         shell_escape::escape(binary.to_string_lossy())
     )
 }
@@ -322,18 +325,25 @@ mod tests {
         std::fs::write(
             &pinned,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$2\" = probe ] && echo '{PROBE_REPLY}'\nexit 0\n",
+                "#!/bin/sh\n[ \"${{RCH_WKR_BIN-}}\" = \"$0\" ] || exit 9\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$2\" = probe ] && echo '{PROBE_REPLY}'\nexit 0\n",
                 calls.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(0o755)).unwrap();
         let command = with_worker_binary(&admission_command("/registry", "true"), &pinned);
-        assert!(command.starts_with("( RCH_WKR_BIN='"));
 
-        // The environment names a missing binary; the pinned one still runs.
-        let output = run_wrapper(&command, "/nonexistent/rch-wkr");
-        assert!(output.status.success(), "{output:?}");
+        // The environment names a missing binary, or none; the pinned one still
+        // runs, and what it starts finds the same one.
+        let unset = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .env_remove("RCH_WKR_BIN")
+            .output()
+            .unwrap();
+        for output in [run_wrapper(&command, "/nonexistent/rch-wkr"), unset] {
+            assert!(output.status.success(), "{output:?}");
+        }
         let calls = std::fs::read_to_string(calls).unwrap();
         let operations: Vec<_> = calls
             .lines()
@@ -341,7 +351,7 @@ mod tests {
             .collect();
         assert_eq!(
             operations,
-            ["recovery-reserve probe", "recovery-reserve admit /registry"]
+            ["recovery-reserve probe", "recovery-reserve admit /registry"].repeat(2)
         );
     }
 }
