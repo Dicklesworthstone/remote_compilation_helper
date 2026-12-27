@@ -17736,6 +17736,52 @@ func TestValue(t *testing.T) {{
 
     #[cfg(unix)]
     #[test]
+    fn pending_diagnostics_keep_the_confirmed_exit_when_the_held_journal_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, mut writer, _) = retained_preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(101);
+        writer.recovery_ownership = Some(Arc::new(
+            recovery_owner::acquire_gate(&writer.path).unwrap(),
+        ));
+        writer
+            .set_recovery(recipe.storage_value().unwrap())
+            .unwrap();
+        let before = std::fs::read(&writer.path).unwrap();
+        let snapshot = writer.snapshot();
+        assert!(writer.pending_delivery(101));
+
+        // A privileged worker may write through 0500. Check the same
+        // directory independently before predicting the result of openat.
+        let permissions = std::fs::metadata(&directory).unwrap().permissions();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let control = std::fs::File::create_new(directory.join("write-probe"));
+        let saved = writer.record_exit(101);
+        std::fs::set_permissions(&directory, permissions).unwrap();
+        match control {
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                let failure = saved.unwrap_err();
+                let io = failure.downcast_ref::<std::io::Error>().unwrap();
+                assert_eq!(io.kind(), error.kind());
+                assert_eq!(writer.snapshot(), snapshot);
+                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                writer.record_exit(101).unwrap();
+            }
+            Ok(_) => saved.unwrap(),
+        }
+        assert!(writer.pending_delivery(101));
+        assert!(!writer.pending_delivery(0));
+        let durable = DurableLeaseWriter::read_journal(&writer.path, &writer.wrapper_id()).unwrap();
+        assert_eq!(durable.exit_code, Some(101));
+        assert!(!durable.terminal_acknowledged);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pending_diagnostics_keep_the_completed_attempt_across_cargo_journal_write_failures() {
         let (directory, mut session) = caller_delivery_fixture(false, false);
         // Model the completed command before either stream is collected.

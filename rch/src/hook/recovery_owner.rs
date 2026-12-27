@@ -28,6 +28,21 @@ const CUSTODY_PROTECTED: u8 = 0;
 const CUSTODY_FRESH: u8 = 1;
 const CUSTODY_RELEASE_RESERVED: u8 = 2;
 
+// A confirmed payload can be waiting for delivery when the dispatcher runs
+// out of space or loses write access. record_exit treats a failed status save
+// as I/O in that case. Give create and rename the same error type as write
+// and sync, without reclassifying a failed ownership check or name collision.
+fn journal_write_error(error: rustix::io::Errno) -> anyhow::Error {
+    use rustix::io::Errno;
+
+    match error {
+        Errno::ACCESS | Errno::ROFS | Errno::NOSPC | Errno::DQUOT => {
+            std::io::Error::from(error).into()
+        }
+        _ => error.into(),
+    }
+}
+
 impl RecoveryOwnership {
     /// Both the persistent gate and journal must still name the held directory.
     /// Reads/writes use that descriptor even if a rename races this check.
@@ -168,12 +183,15 @@ impl RecoveryOwnership {
         // publication retains its temporary bytes for diagnosis, never cleanup.
         let temporary =
             std::ffi::CString::new(format!(".recovery-{}.tmp", uuid::Uuid::new_v4().simple(),))?;
-        let mut file = File::from(rustix::fs::openat(
-            self.gate.directory().as_fd(),
-            temporary.as_c_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let mut file = File::from(
+            rustix::fs::openat(
+                self.gate.directory().as_fd(),
+                temporary.as_c_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(journal_write_error)?,
+        );
         use std::io::Write;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -221,7 +239,8 @@ impl RecoveryOwnership {
             temporary,
             self.gate.directory().as_fd(),
             self.gate.journal_name(),
-        )?;
+        )
+        .map_err(journal_write_error)?;
         self.require_named_file(file, self.gate.journal_name())?;
         self.gate
             .directory()
@@ -454,6 +473,22 @@ mod tests {
     use super::*;
     use rch_common::{CompilationKind, TransferConfig, WorkerConfig, WorkerId};
     use std::cell::Cell;
+
+    #[test]
+    fn pending_diagnostics_recognize_storage_failures_but_not_journal_conflicts() {
+        use rustix::io::Errno;
+
+        for error in [Errno::ACCESS, Errno::NOSPC, Errno::DQUOT, Errno::ROFS] {
+            let failure = journal_write_error(error).context("save wrapper status");
+            let io = failure.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(io.raw_os_error(), Some(error.raw_os_error()));
+        }
+        for error in [Errno::EXIST, Errno::LOOP, Errno::NOENT, Errno::ISDIR] {
+            let failure = journal_write_error(error);
+            assert!(!failure.is::<std::io::Error>());
+            assert_eq!(failure.downcast_ref::<Errno>(), Some(&error));
+        }
+    }
 
     #[test]
     fn umask_created_lease_directory_is_made_private_for_publication_journals() {

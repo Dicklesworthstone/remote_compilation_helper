@@ -2387,6 +2387,9 @@ If RCH confirms Cargo's exit but cannot collect its diagnostics, it withholds
 compiler stdout and prints the wrapper ID on stderr. A successful build
 returns 102 in this case. A failed build keeps Cargo's exit code. Use the
 same `--cargo-json` recovery command to finish collecting the streams.
+If RCH also reports that it could not save the wrapper status, restore
+write access and free space in the dispatcher's state directory first.
+Recover the original wrapper even if its journal still shows `execute`.
 
 This explicit output mode requires an invocation originally admitted with
 `RCH_CARGO_JSON_STDOUT=1`; it cannot upgrade an ordinary job. It returns verified
