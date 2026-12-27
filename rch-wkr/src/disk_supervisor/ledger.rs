@@ -827,8 +827,13 @@ impl Registry {
         let (mut records, previous) = self.read()?;
         // Published together with this build's own entry, so nobody can take
         // the room in between. After a refusal it is still held.
+        let mut held = BTreeSet::new();
         if let Some(hold) = &reservation.takes_over {
-            records.retain(|entry| !hold.is(entry));
+            for entry in records.extract_if(.., |entry| hold.is(entry)) {
+                if entry.budget >= reservation.budget {
+                    held.extend(entry.devices);
+                }
+            }
         }
         let mut retired = BTreeSet::new();
         let (mut free, mut sampled_at) = sample()?;
@@ -849,7 +854,16 @@ impl Registry {
         }
         let mut floors = Samples::new();
         for (&device, &available) in &free {
-            let (floor, required) = required_on_device(&records, reservation, device, available);
+            let (floor, mut required) =
+                required_on_device(&records, reservation, device, available);
+            if held.contains(&device) {
+                // This room was granted before the upload. Since then the space
+                // has shrunk by the upload itself and by what others wrote and
+                // have not counted yet. Refusing now would waste the upload, so
+                // the others keep half here, as when a build is raised.
+                let others = required - u128::from(floor) - u128::from(reservation.budget);
+                required -= others / 2;
+            }
             if u128::from(available) < required {
                 return Err(Failure::new(
                     "admission",
@@ -2951,6 +2965,52 @@ mod tests {
         assert_eq!(refused(&build), "capacity_busy");
         admit(&build, 30 * GIB, &[800]).unwrap();
         assert_eq!(groups(), [(800, 20 * GIB)]);
+    }
+
+    /// Space that shrank during the upload does not take the held room back,
+    /// down to the build's own budget and half of what others may still write.
+    #[test]
+    fn a_build_with_held_room_is_not_refused_for_space_lost_during_its_upload() {
+        let launch = |held: Option<u64>, budget, free| {
+            let fixture = Fixture::new();
+            let running = build(400, 20 * GIB);
+            fixture.write_entries(vec![running.clone()]);
+            // Of its 20 GiB the running build has written 12, so it may write
+            // 8 more. The held room and the floor take 30 of the 38 GiB free.
+            let count = written(&running, 50 * GIB, 12 * GIB);
+            fixture.registry.publish_written(&count).unwrap();
+            let live = [400, 500, 700];
+            let admit = |reservation: &Reservation, free| {
+                fixture.registry.admit_with(
+                    reservation,
+                    &mut || Ok((Samples::from([(1, free)]), Instant::now())),
+                    &mut || Ok(()),
+                    |_| Ok(census(&live)),
+                )
+            };
+            let mut build = request(budget, 10 * GIB, &[1]);
+            build.group = 700;
+            if let Some(held) = held {
+                let mut holder = request(held, 10 * GIB, &[1]);
+                holder.group = 500;
+                admit(&holder, 38 * GIB).unwrap();
+                build.takes_over = Some(Hold::from(&holder));
+            }
+            // The count is too old by the launch, or could not be made.
+            fixture.registry.forget_written(400);
+            admit(&build, free)
+                .map(|_| ())
+                .map_err(|failure| failure.reason)
+        };
+        let refused = Err("admission");
+        // All 20 GiB of the running build count again. Half of them do here.
+        assert_eq!(launch(Some(20 * GIB), 20 * GIB, 40 * GIB), Ok(()));
+        assert_eq!(launch(Some(20 * GIB), 20 * GIB, 40 * GIB - 1), refused);
+        // Without held room, or with less than the build needs, all count.
+        for held in [None, Some(20 * GIB - 1), Some(1)] {
+            assert_eq!(launch(held, 20 * GIB, 50 * GIB - 1), refused, "{held:?}");
+            assert_eq!(launch(held, 20 * GIB, 50 * GIB), Ok(()), "{held:?}");
+        }
     }
 
     /// bd-vc7ab, bd-xpan4.12: a build that outgrew its budget may take what

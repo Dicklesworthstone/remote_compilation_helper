@@ -586,9 +586,10 @@ What this does not do:
   build can come first.
 - The launch also checks disks that hold neither source nor target, such as the
   one with the Cargo cache. It can still refuse for those.
-- The upload itself uses disk space, and the budget stays held in full. A worker
-  whose free space covers the budget but not the upload as well can still refuse
-  the launch.
+- The upload itself uses disk space, and the budget stays held in full. Other
+  builds write meanwhile too. The worker allows for that at the launch: beside
+  the floor and this build's budget, only half of what the other builds may
+  still write has to fit. With less free space it still refuses the launch.
 - A warm budget is reserved by its own upload, as described above. Only the CPU
   slots are held for it here. The upload's own entry adds one slot to them.
   Workers up to 2.1.50 count each such upload as 8 slots.
