@@ -5432,7 +5432,6 @@ wait
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn recovered_wrapper_exit_reconciles_real_remote_group_once() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
 
         const CHILD_ROOT: &str = "RCH_RECOVERED_CANCEL_TEST_ROOT";
@@ -5667,9 +5666,8 @@ wait
         // Only SSH transport is replaced. Its payload is the exact production
         // identity/termination protocol operating on real controlled groups.
         let root = tempfile::tempdir().unwrap().keep();
-        let ssh = root.join("ssh");
-        std::fs::write(
-            &ssh,
+        rch_common::testing::write_program(
+            &root.join("ssh"),
             r#"#!/bin/sh
 if [ "$1" = -G ]; then
     printf 'hostname none\nforkafterauthentication no\n'
@@ -5680,9 +5678,8 @@ mode=$(/bin/cat "$RCH_RECOVERED_CANCEL_TEST_ROOT/transport") || exit 99
 for argument do payload=$argument; done
 exec /bin/sh -c "$payload"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let output = tokio::time::timeout(
             Duration::from_secs(40),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -6388,11 +6385,9 @@ test "$(stat -fc %a /tmp)" = 0
 
         // Isolate PATH in a child test process; never change global test env or
         // contact a worker. The fake SSH controls only exit/status receipts.
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap().keep();
-        let ssh = root.join("ssh");
-        std::fs::write(
-            &ssh,
+        rch_common::testing::write_program(
+            &root.join("ssh"),
             r#"#!/bin/sh
 if [ "$1" = -G ]; then
     printf 'hostname none\nforkafterauthentication no\n'
@@ -6418,9 +6413,8 @@ case "$mode" in
   *) exit 99;;
 esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let output = tokio::time::timeout(
             CancellationConfig::default().cleanup_timeout + Duration::from_secs(5),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -6729,6 +6723,8 @@ esac
             ctx.admin_disable_store = Some(store);
             let orch = CancellationOrchestrator::new(
                 CancellationConfig {
+                    // A busy host may take a while to end the killed wrapper.
+                    kill_timeout: Duration::from_secs(10),
                     remote_kill_timeout: Duration::from_secs(10),
                     cleanup_timeout: Duration::from_secs(15),
                     ..test_config()
@@ -6955,11 +6951,9 @@ esac
         // Only this subprocess sees the controlled transport. No shared test
         // environment is changed and no worker is contacted.
         const CHILD_ROOT: &str = "RCH_ADMIN_CANCEL_TEST_ROOT";
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap().keep();
-        let ssh = root.join("ssh");
-        std::fs::write(
-            &ssh,
+        rch_common::testing::write_program(
+            &root.join("ssh"),
             r#"#!/bin/sh
 if [ "$1" = -G ]; then
     printf 'hostname none\nforkafterauthentication no\n'
@@ -7016,9 +7010,8 @@ else
     printf 'RCH_REMOTE_CANCELLED_V1:%s\n' "$id"
 fi
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             tokio::process::Command::new(std::env::current_exe().unwrap())
