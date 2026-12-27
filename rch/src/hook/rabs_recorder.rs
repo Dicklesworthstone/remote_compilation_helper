@@ -189,23 +189,30 @@ struct PipelineObservation {
     selection_us: Option<u64>,
     /// Transport and transfer timings as observed by the dispatcher.
     phases: Option<CommandTimingBreakdown>,
+    worker_timing: Option<crate::transfer::WorkerTiming>,
     /// True when the append is scheduled, even if it later fails.
     expects_row: bool,
+}
+
+pub(crate) fn benchmark_request() -> Option<u64> {
+    let request = std::env::var("RCH_BENCH_REQUEST").ok()?;
+    if request.trim().is_empty() || request.len() > 128 {
+        return None;
+    }
+    benchmark_id("RCH_BENCH_SESSION")?;
+    benchmark_id("RCH_BENCH_AGENT")?;
+    Some(rabs_protocol::redaction::correlation_hash(
+        request.as_bytes(),
+    ))
 }
 
 impl DispatchWindow {
     const LIMIT: usize = 32;
 
     pub(super) fn tagged(wrapper: &str) -> Option<Self> {
-        let request = std::env::var("RCH_BENCH_REQUEST").ok()?;
-        if request.trim().is_empty() || request.len() > 128 {
-            return None;
-        }
-        benchmark_id("RCH_BENCH_SESSION")?;
-        benchmark_id("RCH_BENCH_AGENT")?;
         Some(Self {
             version: 1,
-            request: rabs_protocol::redaction::correlation_hash(request.as_bytes()),
+            request: benchmark_request()?,
             wrapper: rabs_protocol::redaction::correlation_hash(wrapper.as_bytes()),
             admissions: Vec::new(),
             attempts: Vec::new(),
@@ -231,7 +238,7 @@ impl DispatchWindow {
         boundaries: (Boundary, Boundary),
         admission: Duration,
         selection_us: Option<u64>,
-        phases: Option<&CommandTimingBreakdown>,
+        result: Option<&remote_result::RemoteExecutionResult>,
     ) {
         if ordinal != self.admissions.len() || ordinal != self.attempts.len() + 1 {
             self.truncated = true;
@@ -243,7 +250,10 @@ impl DispatchWindow {
                 end_ns: boundaries.1.monotonic_ns,
                 admission_ns: u64::try_from(admission.as_nanos()).ok(),
                 selection_us,
-                phases: phases.cloned(),
+                phases: result.map(|r| r.timing.clone()),
+                worker_timing: result
+                    .and_then(|r| r.worker_timing)
+                    .filter(|t| t.request == self.request),
                 expects_row: false,
             });
         }

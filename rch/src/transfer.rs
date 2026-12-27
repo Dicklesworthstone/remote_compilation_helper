@@ -1595,6 +1595,13 @@ pub(crate) enum RoomHoldAnswer {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct WorkerTiming {
+    pub(crate) request: u64,
+    pub(crate) admission_ns: u64,
+    pub(crate) execution_ns: u64,
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct RemoteBuildDiskUsage {
     max_growth_bytes: u64,
@@ -1616,6 +1623,9 @@ pub(crate) struct RemoteBuildDiskUsage {
     // complete disk receipt or convert a completed command into a retry.
     #[serde(default)]
     wait_v1: Option<serde_json::Value>,
+    // Keep optional timing outside the command's success/failure contract.
+    #[serde(default)]
+    worker_timing_v1: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) incremental: Option<rch_common::BuildDiskObservation>,
     #[serde(default)]
@@ -1630,6 +1640,12 @@ pub(crate) struct RemoteBuildDiskUsage {
 }
 
 impl RemoteBuildDiskUsage {
+    pub(crate) fn worker_timing(&self) -> Option<WorkerTiming> {
+        use serde::Deserialize as _;
+        self.supervisor_wait()?;
+        WorkerTiming::deserialize(self.worker_timing_v1.as_ref()?).ok()
+    }
+
     pub(crate) fn supervisor_wait(&self) -> Option<rch_common::process_identity::SupervisorWait> {
         use rch_common::process_identity::SupervisorWait;
         use serde::Deserialize as _;
@@ -4319,6 +4335,7 @@ pub struct TransferPipeline {
     pub(crate) upload_root_index: Option<usize>,
     /// Correlates deadline enforcement with this execution, independently of exit 137.
     deadline_marker: String,
+    benchmark_request: Option<u64>,
     /// One wall-clock budget covers qualified preparation and the workload.
     prepared_execution_deadline: Option<TokioInstant>,
     /// A finite source RPC already owns the preparation process group. Its
@@ -4562,6 +4579,7 @@ impl TransferPipeline {
         Self {
             upload_root_index: None,
             deadline_marker: format!("{DEADLINE_PREFIX}{}", uuid::Uuid::new_v4()),
+            benchmark_request: crate::hook::benchmark_request(),
             prepared_execution_deadline: None,
             source_activity_owns_execution: false,
             prepared_dependencies: None,
@@ -7859,6 +7877,10 @@ printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2
         // Workers that do not know this key do not report the pool.
         if let Some(pool) = &self.overlay_pool {
             plan["overlay_pool"] = serde_json::json!(pool);
+        }
+        // Older workers ignore optional plan keys and return no timing.
+        if let Some(request) = self.benchmark_request {
+            plan["benchmark_request_v1"] = serde_json::json!(request);
         }
         // Workers that do not know this key stop the build at its budget.
         if let Some(limit) = budget.growth_limit_bytes {
@@ -19052,6 +19074,36 @@ Number of files transferred: 42
             result.stderr.contains("\"granted_growth_bytes\":"),
             "{result:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worker_timing_measures_the_supervised_child_only_when_requested() {
+        let _guard = test_guard!();
+        for request in [None, Some(93)] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let mut pipeline = disk_budget_test_pipeline(&directory, Some(13), 15);
+            pipeline.benchmark_request = request;
+            let command = pipeline.build_remote_command("sh -c 'sleep 0.2; exit 101'", None);
+            let start = std::time::Instant::now();
+            let output = run_external_timeout_fixture(&directory, &command).await;
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(output.status.code(), Some(101), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let usage = stderr
+                .split_inclusive('\n')
+                .find_map(|line| pipeline.parse_complete_disk_usage(line))
+                .expect("complete worker receipt");
+            assert_eq!(usage.exit_code, Some(101));
+            let timing = usage.worker_timing();
+            assert_eq!(timing.map(|t| t.request), request);
+            if let Some(timing) = timing {
+                assert!(timing.execution_ns >= 200_000_000);
+                assert!(
+                    u128::from(timing.execution_ns) + u128::from(timing.admission_ns) <= elapsed
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -279,7 +279,11 @@ fn recorded_outcome(value: &serde_json::Value) -> Option<RecordedOutcome> {
     let wrapper = value["wrapper_exit_code"].as_i64()?;
     let collection_failed = match value["delivery"].as_str()? {
         "completed" if wrapper == i64::from(status) => false,
-        "collection_error" if wrapper == 102 => true,
+        // A pending diagnostic can preserve a failing payload's status when
+        // other results are complete. Neither form proves successful delivery.
+        "collection_error" if wrapper == 102 || (status != 0 && wrapper == i64::from(status)) => {
+            true
+        }
         _ => return None,
     };
     let deadline = value["deadline_enforced"].as_bool()?;
@@ -836,6 +840,25 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(report.skipped_incomparable, 3);
         assert_eq!(report.skipped_malformed + report.skipped_redacted, 0);
+    }
+
+    #[test]
+    fn pending_diagnostics_keep_the_payload_failure_without_replaying_it() {
+        let line = observed_line("false", NormalizedOutcome::Exited(101));
+        let mut row: serde_json::Value = serde_json::from_str(&line).unwrap();
+        row["delivery"] = "collection_error".into();
+        let observed = recorded_outcome(&row).unwrap();
+        assert!(observed.collection_failed);
+        assert_eq!(observed.status, 101);
+        assert!(!observed.green());
+        assert_eq!(
+            parse_corpus_line(&row.to_string()),
+            Err(ReplaySkip::IncomparableOutcome)
+        );
+        for invalid in [0, 100, 103] {
+            row["wrapper_exit_code"] = invalid.into();
+            assert!(recorded_outcome(&row).is_none());
+        }
     }
 
     #[test]

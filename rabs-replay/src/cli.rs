@@ -35,6 +35,8 @@ use crate::stratified_selection::{
 };
 use crate::{Availability, PathObservation, ReplayCommand, ReplaySkip, SessionReport, compare};
 
+mod observations;
+
 const INSPECT_SCHEMA: &str = "rabs.replay-inspect.v1";
 const STRATIFY_SCHEMA: &str = "rabs.replay-stratify.v1";
 const PAIR_SCHEMA: &str = "rabs.replay-pair.v1";
@@ -55,6 +57,8 @@ static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Parsed CLI command for `rabs-replay`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayCliCommand {
+    /// Time one remote-only JSON invocation from outside the wrapper.
+    Observe { command: Vec<String> },
     /// Inspect a B002 NDJSONL invocation corpus.
     Inspect {
         /// Path to the B002 `invocations.ndjsonl` file.
@@ -67,6 +71,8 @@ pub enum ReplayCliCommand {
         clock_bounds: Option<PathBuf>,
         /// Which repositories the trial captured, supplied independently.
         capture_trial: Option<PathBuf>,
+        /// Observer receipts and the workload size fixed before the run.
+        callers: Option<(PathBuf, usize)>,
     },
     /// Run B010 stratified selection and count B003 labels.
     Stratify {
@@ -196,6 +202,8 @@ pub struct CorpusInspectReport {
     pub concurrency: StormEvidence,
     /// Reconstructed agent intent-to-green loops.
     pub intent_to_green: IntentToGreenReport,
+    /// Caller measurements are independent of historical spool percentiles.
+    pub caller_observations: Option<serde_json::Value>,
     /// B003 multi-repo / 10-context coverage audit.
     pub b003_audit: MultiRepoCorpusAudit,
     /// Top repositories ordered by record count descending.
@@ -304,7 +312,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--capture-trial FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--replayable-only] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay observe -- <cmd...>\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--capture-trial FILE] [--callers FILE --expected-calls N] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--replayable-only] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -317,6 +325,10 @@ pub fn parse_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     };
     match first {
         "-h" | "--help" | "help" => Ok(ReplayCliCommand::Help),
+        "observe" if args.len() > 2 && args[1] == "--" => Ok(ReplayCliCommand::Observe {
+            command: args[2..].to_vec(),
+        }),
+        "observe" => Err("observe requires -- <command...>".to_owned()),
         "inspect" => parse_inspect_args(&args[1..]),
         "stratify" => parse_stratify_args(&args[1..]),
         "pair" => parse_pair_args(&args[1..]),
@@ -328,12 +340,27 @@ fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut path: Option<PathBuf> = None;
     let mut clock_bounds = None;
     let mut capture_trial = None;
+    let mut callers = None;
+    let mut expected = None;
     let mut json = false;
     let mut top: usize = 10;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--callers" if callers.is_none() => {
+                i += 1;
+                callers = Some(PathBuf::from(args.get(i).ok_or("missing callers file")?));
+            }
+            "--expected-calls" if expected.is_none() => {
+                i += 1;
+                expected = Some(
+                    args.get(i)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|n| (1..=observations::MAX_CALLS).contains(n))
+                        .ok_or("expected call count must be in 1..=10000")?,
+                );
+            }
             "--capture-trial" => {
                 i += 1;
                 capture_trial = Some(PathBuf::from(
@@ -372,12 +399,16 @@ fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
         i += 1;
     }
     let path = path.ok_or_else(|| "inspect requires <invocations.ndjsonl>".to_owned())?;
+    if callers.is_some() != expected.is_some() {
+        return Err("supply --callers and --expected-calls together".into());
+    }
     Ok(ReplayCliCommand::Inspect {
         path,
         json,
         top,
         clock_bounds,
         capture_trial,
+        callers: callers.zip(expected),
     })
 }
 
@@ -709,7 +740,7 @@ fn contains_secret_marker(value: &serde_json::Value) -> bool {
 /// # Errors
 /// File open/read errors.
 pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, String> {
-    inspect_with_bounds(path, top, &ClockBounds::default(), None)
+    inspect_with_bounds(path, top, &ClockBounds::default(), None, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -718,6 +749,7 @@ fn inspect_with_bounds(
     top: usize,
     bounds: &ClockBounds,
     trial: Option<&CaptureTrial>,
+    callers: Option<(PathBuf, usize)>,
 ) -> Result<CorpusInspectReport, String> {
     let (lines, read_errors) = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -829,6 +861,9 @@ fn inspect_with_bounds(
     let p99_duration_ms = exact_percentile(&durations, 99);
     let concurrency = corpus_evidence(&line_refs, bounds, 2);
     let intent_to_green = intent_to_green::reconstruct(&line_refs);
+    let caller_observations = callers
+        .map(|(path, count)| observations::inspect(&path, count, &line_refs))
+        .transpose()?;
     let b003_audit = audit_multi_repo_corpus(&line_refs, trial);
 
     let mut top_repos: Vec<RepoInspectRow> = per_repo
@@ -879,6 +914,7 @@ fn inspect_with_bounds(
         p99_duration_ms,
         concurrency,
         intent_to_green,
+        caller_observations,
         b003_audit,
         top_repos,
     })
@@ -945,7 +981,7 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         .map(|(sig, count)| (sig.to_string(), serde_json::json!(count)))
         .collect();
 
-    serde_json::json!({
+    let mut output = serde_json::json!({
         "schema": INSPECT_SCHEMA,
         "path": report.path,
         "non_empty_lines": report.non_empty_lines,
@@ -1009,7 +1045,11 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "unmet": report.b003_audit.unmet(2),
         },
         "top_repos": top_repos,
-    })
+    });
+    if let Some(observations) = &report.caller_observations {
+        output["caller_observations"] = observations.clone();
+    }
+    output
 }
 
 /// Format a [`CorpusInspectReport`] for terminal output.
@@ -1042,6 +1082,17 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
         ),
     ];
     report.read_errors.describe(&mut lines);
+    if let Some(calls) = &report.caller_observations {
+        lines.push(format!(
+            "  caller observations: {}/{} matched, {} delivered, {} failed, {} refused, {} missing",
+            calls["matched"],
+            calls["expected"],
+            calls["delivered"],
+            calls["failed"],
+            calls["refused"],
+            calls["missing"]
+        ));
+    }
     if let Some(p) = &report.duration_percentiles {
         lines.push(format!(
             "  duration_ms: p50={} p90={} p95={} p99={} max={} (samples={}, total={}ms)",
@@ -3097,18 +3148,21 @@ pub fn format_pair(report: &PairBenchmarkReport) -> String {
 pub fn run_from_args(args: &[String]) -> Result<String, String> {
     match parse_args(args)? {
         ReplayCliCommand::Help => Ok(usage().to_owned()),
+        ReplayCliCommand::Observe { command } => observations::observe(&command),
         ReplayCliCommand::Inspect {
             path,
             json,
             top,
             clock_bounds,
             capture_trial,
+            callers,
         } => {
             let report = inspect_with_bounds(
                 &path,
                 top,
                 &load_bounds(clock_bounds.as_deref())?,
                 load_trial(capture_trial.as_deref())?.as_ref(),
+                callers,
             )?;
             if json {
                 serde_json::to_string_pretty(&inspect_to_json(&report))
@@ -4183,6 +4237,7 @@ mod tests {
                 top: 5,
                 clock_bounds: None,
                 capture_trial: None,
+                callers: None,
             }
         );
         let pair = parse_args(&[

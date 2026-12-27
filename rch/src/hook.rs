@@ -7480,7 +7480,7 @@ pub async fn run_exec(
                 (start, corpus_end),
                 admission_elapsed,
                 worker.selection_us,
-                result.as_ref().ok().map(|result| &result.timing),
+                result.as_ref().ok(),
             );
         }
         // bd-uoh4x: snapshot for envelope emission — the match below may move
@@ -9224,6 +9224,7 @@ pub(crate) use speed_gate::{SpeedGateDiagnosis, diagnose as diagnose_speed_gate}
 // RABS B002: redacted invocation recorder — every completed offloaded
 // build emits one B001 corpus record, off the SLO path, fail-open.
 mod rabs_recorder;
+pub(crate) use rabs_recorder::benchmark_request;
 use rabs_recorder::record_invocation;
 
 // The daemon IPC client (worker-selection / release / build-record requests
