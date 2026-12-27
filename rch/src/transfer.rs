@@ -3977,20 +3977,24 @@ pub(crate) fn source_namespace_prefix() -> String {
 /// source namespaces were ever made without a pid.
 #[cfg(unix)]
 fn private_folder_owner(name: &str) -> Option<Option<u32>> {
+    // Both TempDir builders use tempfile's six random ASCII letters or digits.
+    // A similar prefix alone is never enough to recursively remove a folder.
+    let valid_suffix =
+        |suffix: &str| suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric());
     let rest = if let Some(rest) = name.strip_prefix(SOURCE_NAMESPACE_PREFIX) {
         if !rest.contains('-') {
-            return Some(None);
+            return valid_suffix(rest).then_some(None);
         }
         rest
     } else {
         name.strip_prefix(CLEAN_OVERLAY_ARCHIVE_PREFIX)?
             .strip_prefix("files-")?
     };
-    let (pid, _) = rest.split_once('-')?;
-    pid.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| pid.parse().ok())?
-        .map(Some)
+    let (pid, suffix) = rest.split_once('-')?;
+    if !valid_suffix(suffix) || pid.starts_with('0') || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(Some(pid.parse().ok()?))
 }
 
 /// `Some(Some(pid))` for a pid-tagged archive, `Some(None)` for an untagged one,
@@ -14008,6 +14012,7 @@ mod tests {
             copy(format!("rch-clean-overlay-files-{live}-v4W5x6")),
             copy(format!("{}y7Z8a9", clean_overlay_copy_prefix())),
             copy("rch-clean-overlay-files-notapid-b1C2d3".to_string()),
+            copy(format!("rch-clean-overlay-files-{dead}-a1B2c3.saved")),
         ];
         let copy_link = dir.join(format!("rch-clean-overlay-files-{dead}-link"));
         std::os::unix::fs::symlink(&kept_copies[0], &copy_link).unwrap();
@@ -14023,8 +14028,15 @@ mod tests {
             copy("rch-source-namespace-NEWs2t".to_string()),
             copy("rch-source-namespace-notapid-u3V4w5".to_string()),
             copy(format!("other-source-namespace-{dead}-x6Y7z8")),
+            copy("rch-source-namespace-".to_string()),
+            copy("rch-source-namespace-notes".to_string()),
+            copy("rch-source-namespace-abc.de".to_string()),
+            copy(format!("rch-source-namespace-0{dead}-a1B2c3")),
+            copy(format!("rch-source-namespace-{dead}-")),
+            copy(format!("rch-source-namespace-{dead}-a1B2c3-old")),
         ];
-        for path in [&removed_namespaces[1], &kept_namespaces[3]] {
+        // Make even the lookalikes old enough to qualify as legacy folders.
+        for path in kept_namespaces[3..].iter().chain([&removed_namespaces[1]]) {
             std::fs::File::open(path)
                 .unwrap()
                 .set_modified(old)
