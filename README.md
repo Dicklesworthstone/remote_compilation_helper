@@ -1581,7 +1581,10 @@ damage but cannot authenticate a replacement of both files. See the
 
 If you see `CAS recovery required`, preserve the entire store, including
 the SQLite journal files. The daemon refuses to start a new authority
-over incomplete publication history. Both `rabsd` and
+over incomplete publication history. Each publication eligible to serve
+needs a generation for the same action, evidence for the winning attempt
+and manifest, and a durable pin protecting that manifest. Evidence from a
+different attempt cannot fill a gap. Both `rabsd` and
 `rch rabs release-verdict record` refuse to create a missing index beside
 an existing blob directory or SQLite journal, WAL or shared memory file.
 A backup generation is read-only. Pointing the daemon at it or copying its

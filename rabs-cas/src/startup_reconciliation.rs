@@ -25,7 +25,7 @@
 //! publication, or fence state must never be treated as an ordinary
 //! cold cache (plan §62).
 
-use crate::metadata_store::{QuarantineScope, RabsMetadataStore, StoreError};
+use crate::metadata_store::{PublicationPinState, QuarantineScope, RabsMetadataStore, StoreError};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
@@ -329,6 +329,11 @@ pub enum IncompleteState {
         /// The action key.
         action_key: String,
     },
+    /// The pin id survived but no longer protects this publication.
+    PublicationPinMismatched {
+        /// The action key.
+        action_key: String,
+    },
     /// A publication has no serving-state row.
     ServingStateMissing {
         /// The action key.
@@ -505,25 +510,36 @@ pub fn authoritative_incompleteness(
 ) -> Result<Vec<IncompleteState>, StoreError> {
     let mut incomplete = Vec::new();
     let publications = store.list_publications()?;
-    for (action_key, pin_hex) in &publications {
-        if store.serving_disposition_key(action_key)?.as_deref() == Some("quarantined") {
+    for (action_key, _) in &publications {
+        let disposition = store.serving_disposition_key(action_key)?;
+        if disposition.as_deref() == Some("quarantined") {
             continue;
         }
-        match store.pin_released_by_hex(pin_hex)? {
-            None => incomplete.push(IncompleteState::PublicationPinMissing {
-                action_key: action_key.clone(),
-            }),
-            Some(true) => incomplete.push(IncompleteState::PublicationPinReleased {
-                action_key: action_key.clone(),
-            }),
-            Some(false) => {}
+        let (pin, winner_evidence) = store.publication_bindings(action_key)?;
+        match pin {
+            PublicationPinState::Missing => {
+                incomplete.push(IncompleteState::PublicationPinMissing {
+                    action_key: action_key.clone(),
+                });
+            }
+            PublicationPinState::Released => {
+                incomplete.push(IncompleteState::PublicationPinReleased {
+                    action_key: action_key.clone(),
+                });
+            }
+            PublicationPinState::Mismatched => {
+                incomplete.push(IncompleteState::PublicationPinMismatched {
+                    action_key: action_key.clone(),
+                });
+            }
+            PublicationPinState::Live => {}
         }
-        if !store.has_serving_state_key(action_key)? {
+        if disposition.is_none() {
             incomplete.push(IncompleteState::ServingStateMissing {
                 action_key: action_key.clone(),
             });
         }
-        if !store.has_evidence_key(action_key)? {
+        if !winner_evidence {
             incomplete.push(IncompleteState::EvidenceMissing {
                 action_key: action_key.clone(),
             });
@@ -604,6 +620,7 @@ pub fn apply_operator_reset(
         let action_key = match state {
             IncompleteState::PublicationPinMissing { action_key }
             | IncompleteState::PublicationPinReleased { action_key }
+            | IncompleteState::PublicationPinMismatched { action_key }
             | IncompleteState::ServingStateMissing { action_key }
             | IncompleteState::EvidenceMissing { action_key }
             | IncompleteState::PublicationGenerationMissing { action_key } => action_key,
@@ -915,6 +932,74 @@ mod tests {
             assert_eq!(store.differential_snapshot().unwrap(), before);
             assert!(store.object_located(&object(50)).unwrap());
             assert_eq!(store.due_gc_tombstones(u64::MAX).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn surviving_rows_must_belong_to_the_published_winner() {
+        let action = digest("rabs.action-key.sha256.v1", 7);
+        let key = digest_key(&action);
+        let evidence = IncompleteState::EvidenceMissing {
+            action_key: key.clone(),
+        };
+        let pin = IncompleteState::PublicationPinMismatched {
+            action_key: key.clone(),
+        };
+        let generation = IncompleteState::PublicationGenerationMissing {
+            action_key: key.clone(),
+        };
+        for (mutation, expected) in [
+            (
+                "UPDATE action_evidence_index SET attempt_hex = 'other'",
+                &evidence,
+            ),
+            (
+                "UPDATE action_evidence_index SET generation_hex = 'other'",
+                &evidence,
+            ),
+            (
+                "UPDATE action_evidence_index SET manifest_key = ''",
+                &evidence,
+            ),
+            ("UPDATE pins SET root_key = 'other'", &pin),
+            ("UPDATE pins SET class = 'temporary'", &pin),
+            ("UPDATE pins SET durable = 0", &pin),
+            ("UPDATE pins SET expires_at_seq = 5", &pin),
+            ("UPDATE pins SET evidence = 'other'", &pin),
+            (
+                "UPDATE action_generations SET action_key = 'other'",
+                &generation,
+            ),
+        ] {
+            let mut store =
+                SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+            healthy(&mut store);
+            // A second candidate is legitimate, but cannot stand in for
+            // the winner if the winner's evidence later disappears.
+            store
+                .append_evidence(&action, "other", &object(52), 11, 21)
+                .unwrap();
+            assert!(authoritative_incompleteness(&mut store).unwrap().is_empty());
+            store.engine_mut().execute(mutation, &[]).unwrap();
+            let before = store.differential_snapshot().unwrap();
+            let report = reconcile_startup(&mut store, &full_filesystem()).unwrap();
+            assert_eq!(
+                report.serving,
+                ServingDecision::Refused(vec![expected.clone()]),
+                "{mutation}"
+            );
+            assert_eq!(store.differential_snapshot().unwrap(), before);
+            let reset = apply_operator_reset(&mut store, 1, 2).unwrap();
+            assert_eq!(reset.quarantined_actions, std::slice::from_ref(&key));
+            assert_eq!(
+                store.serving_disposition_key(&key).unwrap().as_deref(),
+                Some("quarantined")
+            );
+            assert!(authoritative_incompleteness(&mut store).unwrap().is_empty());
+            assert!(matches!(
+                apply_operator_reset(&mut store, 1, 3),
+                Err(StoreError::StaleOperatorReset)
+            ));
         }
     }
 

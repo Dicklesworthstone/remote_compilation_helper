@@ -766,6 +766,19 @@ pub struct PublicationRow {
     pub provisional_ancestors: Vec<ProvisionalAncestorRow>,
 }
 
+/// Whether a publication's pin still protects its canonical manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationPinState {
+    /// No row for the publication's pin id.
+    Missing,
+    /// The pin was explicitly retired.
+    Released,
+    /// The id exists but does not protect this manifest indefinitely.
+    Mismatched,
+    /// An unreleased, durable publication pin on this manifest.
+    Live,
+}
+
 /// One verified provisional-ancestor lineage row (H028): the consumer
 /// consumed `object_key` as the producer's `(role, virtual_path)`
 /// provisional output; `adopted` records that compatibility went through
@@ -1742,7 +1755,7 @@ pub trait RabsMetadataStore {
     fn list_publications(&mut self) -> Result<Vec<(String, String)>, StoreError>;
 
     /// Action keys whose publication names a `winner_generation` that has
-    /// no surviving `action_generations` row (R113 lineage loss).
+    /// no surviving `action_generations` row for that action (R113 lineage loss).
     ///
     /// A store with publications must be able to account for the
     /// generations that produced them. This is the PRECISE form of that
@@ -1753,6 +1766,14 @@ pub trait RabsMetadataStore {
     /// # Errors
     /// Store errors.
     fn publications_missing_their_generation(&mut self) -> Result<Vec<String>, StoreError>;
+
+    /// Check the canonical pin and whether the winner's generation,
+    /// attempt and manifest have a matching evidence association. A
+    /// divergent candidate can also have evidence under the same action.
+    fn publication_bindings(
+        &mut self,
+        action_key: &str,
+    ) -> Result<(PublicationPinState, bool), StoreError>;
 
     /// Released flag of a pin addressed by hex id, if it exists.
     fn pin_released_by_hex(&mut self, pin_hex: &str) -> Result<Option<bool>, StoreError>;
@@ -4340,29 +4361,39 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
             // The winner's evidence association, SAME transaction (H011),
             // bound to the committed canonical manifest (H029; I37) and
             // append-only (OR IGNORE: never rewrite prior attribution).
-            let [e_algo, e_domain, e_bytes] =
-                SqlMetadataStore::<E>::digest_params(&row.evidence_digest);
-            engine.execute(
-                "INSERT OR IGNORE INTO action_evidence_index \
-                 (action_key, evidence_algo, evidence_domain, evidence_bytes, \
-                  generation_hex, attempt_hex, manifest_key) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                &[
-                    SqlValue::Text(action),
-                    e_algo,
-                    e_domain,
-                    e_bytes,
-                    SqlValue::Text(u128_hex(row.winner_generation)),
-                    SqlValue::Text(u128_hex(row.winner_attempt)),
-                    SqlValue::Text(digest_key(&row.manifest_digest)),
-                ],
-            )?;
-            Self::insert_object_edges(
+            let manifest = digest_key(&row.manifest_digest);
+            if !Self::append_evidence_row(
                 engine,
-                &digest_key(&row.manifest_digest),
-                children,
-                "action-publication",
-            )?;
+                &row.action_key,
+                &manifest,
+                &row.evidence_digest,
+                row.winner_generation,
+                row.winner_attempt,
+            )? {
+                // A previous association is immutable. It can stand in for
+                // this insert only if it already describes this very winner.
+                let [algo, domain, bytes] = Self::digest_params(&row.evidence_digest);
+                let matching = engine.query(
+                    "SELECT 1 FROM action_evidence_index WHERE action_key = ?1 \
+                     AND evidence_algo = ?2 AND evidence_domain = ?3 AND evidence_bytes = ?4 \
+                     AND generation_hex = ?5 AND attempt_hex = ?6 AND manifest_key = ?7",
+                    &[
+                        SqlValue::Text(action),
+                        algo,
+                        domain,
+                        bytes,
+                        SqlValue::Text(u128_hex(row.winner_generation)),
+                        SqlValue::Text(u128_hex(row.winner_attempt)),
+                        SqlValue::Text(manifest.clone()),
+                    ],
+                )?;
+                if matching.is_empty() {
+                    return Err(StoreError::Corruption(
+                        "publication evidence belongs to a different winner".into(),
+                    ));
+                }
+            }
+            Self::insert_object_edges(engine, &manifest, children, "action-publication")?;
             // The durable publication reachability pin, SAME transaction.
             engine.execute(
                 "INSERT INTO pins (id_hex, id, root_key, owner, class, expires_at_seq, released, \
@@ -4372,7 +4403,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 &[
                     SqlValue::Text(u128_hex(row.pin_id)),
                     SqlValue::Blob(u128_blob(row.pin_id)),
-                    SqlValue::Text(digest_key(&row.manifest_digest)),
+                    SqlValue::Text(manifest),
                     SqlValue::Text(row.pin_owner.clone()),
                     SqlValue::Text(digest_key(&row.action_key)),
                 ],
@@ -5554,7 +5585,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         let rows = self.engine.query(
             "SELECT p.action_key FROM action_publications p \
              LEFT JOIN action_generations g ON g.id_hex = p.winner_generation_hex \
-             WHERE g.id_hex IS NULL ORDER BY p.action_key",
+             WHERE g.id_hex IS NULL OR g.action_key != p.action_key ORDER BY p.action_key",
             &[],
         )?;
         rows.into_iter()
@@ -5565,6 +5596,61 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 )),
             })
             .collect()
+    }
+
+    fn publication_bindings(
+        &mut self,
+        action_key: &str,
+    ) -> Result<(PublicationPinState, bool), StoreError> {
+        use SqlValue::{Blob, Int, Null, Text};
+
+        let rows = self.engine.query(
+            "SELECT p.manifest_domain, p.manifest_bytes, p.winner_generation_hex, \
+                    p.winner_attempt_hex, i.released, i.root_key, i.class, i.durable, \
+                    i.expires_at_seq, i.evidence \
+             FROM action_publications p LEFT JOIN pins i ON i.id_hex = p.pin_hex \
+             WHERE p.action_key = ?1",
+            &[Text(action_key.to_owned())],
+        )?;
+        let Some(
+            [
+                Text(domain),
+                Blob(bytes),
+                Text(generation),
+                Text(attempt),
+                pin @ ..,
+            ],
+        ) = rows.first().map(Vec::as_slice)
+        else {
+            return Err(StoreError::Corruption("publication binding shape".into()));
+        };
+        let manifest = format!("{}:{}", domain, hex(bytes));
+        let pin = match pin {
+            [Null, ..] => PublicationPinState::Missing,
+            [Int(1), ..] => PublicationPinState::Released,
+            [
+                Int(0),
+                Text(root),
+                Text(class),
+                Int(1),
+                Null,
+                Text(evidence),
+            ] if root == &manifest && class == "action-publication" && evidence == action_key => {
+                PublicationPinState::Live
+            }
+            _ => PublicationPinState::Mismatched,
+        };
+        let winner = self.engine.query(
+            "SELECT 1 FROM action_evidence_index WHERE action_key = ?1 \
+             AND generation_hex = ?2 AND attempt_hex = ?3 AND manifest_key = ?4 LIMIT 1",
+            &[
+                Text(action_key.to_owned()),
+                Text(generation.clone()),
+                Text(attempt.clone()),
+                Text(manifest),
+            ],
+        )?;
+        Ok((pin, !winner.is_empty()))
     }
 
     fn pin_row(&mut self, id: u128) -> Result<Option<PinRow>, StoreError> {
@@ -9913,6 +9999,42 @@ mod tests {
             pin_id: pin,
             pin_owner: "coordinator".to_owned(),
             provisional_ancestors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn publication_cannot_adopt_another_attempts_evidence() {
+        for attempt in [20, 21] {
+            let mut store =
+                SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+            let auth = authority(1);
+            store.acquire_authority(&auth).unwrap();
+            let row = publication(7, 8, 40);
+            store
+                .append_evidence(
+                    &row.action_key,
+                    &digest_key(&row.manifest_digest),
+                    &row.evidence_digest,
+                    row.winner_generation,
+                    attempt,
+                )
+                .unwrap();
+            let before = store.differential_snapshot().unwrap();
+            let result = store.commit_publication(&auth.digest, None, &row);
+            if attempt == row.winner_attempt {
+                assert_eq!(result.unwrap(), CommitOutcome::Committed);
+                assert_eq!(
+                    store
+                        .publication_bindings(&digest_key(&row.action_key))
+                        .unwrap(),
+                    (PublicationPinState::Live, true)
+                );
+            } else {
+                assert!(matches!(result, Err(StoreError::Corruption(_))));
+                assert_eq!(store.differential_snapshot().unwrap(), before);
+                assert!(!store.has_publication(&row.action_key).unwrap());
+                assert!(store.pin_row(row.pin_id).unwrap().is_none());
+            }
         }
     }
 
