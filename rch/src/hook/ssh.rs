@@ -1947,21 +1947,35 @@ pub(super) async fn acquire_clean_overlay_source_pair(
     Ok(guard)
 }
 
-/// A longer wait for a source folder on a worker looks like a hang (bd-qt900).
-pub(super) const SOURCE_WAIT_NOTICE: Duration = Duration::from_secs(30);
+/// Acquiring a source pair and then its source roots is one wait for the
+/// caller. Give both acquisitions the same notice deadline (bd-qt900).
+pub(super) struct SourceWaitNotice<F> {
+    at: tokio::time::Instant,
+    notice: Option<F>,
+}
 
-/// Finish `work`. Call `notice` once if that takes longer than `after`.
-pub(super) async fn notice_if_slow<T>(
-    work: impl std::future::Future<Output = T>,
-    after: Duration,
-    notice: impl FnOnce(),
-) -> T {
-    let mut work = std::pin::pin!(work);
-    if let Ok(done) = tokio::time::timeout(after, work.as_mut()).await {
-        return done;
+impl<F: FnOnce()> SourceWaitNotice<F> {
+    pub(super) fn new(notice: F) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + Duration::from_secs(30),
+            notice: Some(notice),
+        }
     }
-    notice();
-    work.await
+
+    pub(super) async fn during<T>(&mut self, work: impl std::future::Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        if self.notice.is_some() {
+            if let Ok(done) = tokio::time::timeout_at(self.at, work.as_mut()).await {
+                return done;
+            }
+            if let Some(notice) = self.notice.take() {
+                notice();
+            }
+        }
+        // Continue polling the original acquisition. Restarting it here
+        // could lose a grant or reset its own timeout.
+        work.await
+    }
 }
 
 /// rch-wkr's exact `claim` refusal for a pair whose previous owner never
@@ -7825,20 +7839,31 @@ exec "$RCH_TEST_REAL_WKR" "$@"
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_wait_is_announced_once_and_still_finishes() {
-        for (takes, announced_after) in [(29, None), (31, Some(30_u64)), (4000, Some(30))] {
+        for (pair, roots, announced_after) in [
+            (29, 0, None),
+            (31, 0, Some(30_u64)),
+            (0, 4000, Some(30)),
+            (20, 20, Some(30)),
+            (31, 31, Some(30)),
+        ] {
             let start = tokio::time::Instant::now();
             let mut notices = Vec::new();
-            let result = notice_if_slow(
-                async {
-                    tokio::time::sleep(Duration::from_secs(takes)).await;
+            let mut wait = SourceWaitNotice::new(|| notices.push(start.elapsed().as_secs()));
+            let result = wait
+                .during(async {
+                    tokio::time::sleep(Duration::from_secs(pair)).await;
                     "acquired"
-                },
-                SOURCE_WAIT_NOTICE,
-                || notices.push(start.elapsed().as_secs()),
-            )
-            .await;
+                })
+                .await;
             assert_eq!(result, "acquired");
-            assert_eq!(start.elapsed().as_secs(), takes);
+            let result = wait
+                .during(async {
+                    tokio::time::sleep(Duration::from_secs(roots)).await;
+                    Err::<(), _>("source busy")
+                })
+                .await;
+            assert_eq!(result, Err("source busy"));
+            assert_eq!(start.elapsed().as_secs(), pair + roots);
             assert_eq!(notices, Vec::from_iter(announced_after));
         }
     }

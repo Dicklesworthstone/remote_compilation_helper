@@ -2882,6 +2882,12 @@ although no build of your project is active there. It starts once the other one
 ends. If the wait runs out first, the refusal says that "a build started from
 another machine uses this project's source folder on this worker".
 
+A worker can also be assigned before RCH learns that the source folder is
+busy. If the wait for the folder reaches 30 seconds, RCH names the worker
+once on stderr. The same wait covers both the source and target pair and
+the individual source directories. The build keeps its reservation while
+it waits.
+
 With just the wrapper ID, `rch jobs show` reads that dispatcher's
 local journal directly. It opens one file even if the directory holds thousands
 of past attempts. It checks the wrapper identity and journal version, observes
