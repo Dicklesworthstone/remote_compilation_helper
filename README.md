@@ -3346,6 +3346,15 @@ that token, so a delayed upload cannot mutate a tree after ownership is released
 Once execution may have started, recovery requires its exact completion record
 or worker activity evidence that the original execution is gone; a missing
 receipt alone does not prove completion.
+
+If a clean-overlay build loses a lock connection while the command runs,
+RCH checks the command's exit against the worker's durable completion record.
+When they agree, it can reattach the original source and target pair and
+its source grant, then continue collecting outputs. A different owner, a
+cancelled grant or conflicting completion evidence stops delivery. Use
+`rch jobs recover <wrapper-id>` to settle the same attempt without running
+the command again.
+
 If a worker loses its ownership registry or the local recovery recipe predates
 this protocol, recovery refuses to infer ownership from the current source bytes.
 Worker cache cleanup also respects retained source grants, including jobs whose

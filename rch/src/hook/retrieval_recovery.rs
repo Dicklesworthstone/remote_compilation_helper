@@ -4326,6 +4326,126 @@ impl RecoverySession {
         pipeline
             .with_recovery_completion(self.recipe.completion.clone(), self.recipe.identity.clone())
     }
+
+    /// The execution channel and the two holder sessions can fail independently.
+    /// Only a proved exit and its matching durable receipt permit reattachment
+    /// during the original call (bd-0jcjx). No command is available to replay.
+    pub(super) async fn confirm_live_execution(
+        &mut self,
+        pipeline: &TransferPipeline,
+        exit: i32,
+        own_255: bool,
+        sources: &mut Option<RemoteSourceAuthorityLock>,
+        pair: &mut Option<RemoteSourceAuthorityLock>,
+    ) -> anyhow::Result<()> {
+        confirm_source_pair_execution(None, exit, own_255)?;
+        let completed = read_completion_with_retry(pipeline, &self.recipe.worker)
+            .await?
+            .context(
+                "SSH exit has no exact durable completion evidence; use jobs recover, never replay",
+            )?;
+        anyhow::ensure!(
+            completed == exit,
+            "SSH status disagrees with durable completion"
+        );
+        anyhow::ensure!(
+            pair.is_some() == self.recipe.pair.is_some(),
+            "source pair does not match the admitted execution"
+        );
+        if let Some(holder) = pair.as_mut() {
+            let grant = sources
+                .as_mut()
+                .context("paired execution lost its source grant")?;
+            if holder.ensure_held().is_err() || grant.ensure_held().is_err() {
+                self.validate_source_pair()?;
+                let namespace = self
+                    .recipe
+                    .source_authority_namespace
+                    .context("paired execution has no recorded source namespace")?;
+                self.verify_live_reattachment()?;
+                // Drop only the transports. Their durable claims keep every
+                // other writer out. Recheck both records under the worker's
+                // locks, in pair-before-sources order, just as jobs recover does.
+                drop(sources.take());
+                drop(pair.take());
+                let (mut recovered_pair, mut recovered_sources) =
+                    self.recover_execution_locks(namespace).await?;
+                self.verify_live_reattachment()?;
+                recovered_sources.ensure_held()?;
+                recovered_pair
+                    .as_mut()
+                    .context("missing recovered pair")?
+                    .ensure_held()?;
+                *pair = recovered_pair;
+                *sources = Some(recovered_sources);
+                tracing::info!(
+                    worker = %self.recipe.worker.id,
+                    build_id = self.recipe.build_id,
+                    "reattached source locks after confirmed execution"
+                );
+            }
+        }
+        self.completed(completed)
+    }
+
+    fn verify_live_reattachment(&self) -> anyhow::Result<()> {
+        let owner = self
+            .writer
+            .recovery_ownership
+            .as_ref()
+            .context("source reattachment requires exclusive journal ownership")?;
+        // Keep the heartbeat from advancing the journal between the two
+        // observations. Never hold the lease mutex across a worker call.
+        let lease = self.writer.lease.lock().unwrap_or_else(|p| p.into_inner());
+        let durable = owner.read_fully_modeled(&self.recipe.wrapper_id)?;
+        anyhow::ensure!(
+            durable == *lease
+                && self.recipe.execution_started
+                && !self.recipe.preparation_cancelled
+                && self.recipe.source_cancellation_settled.is_none()
+                && self.recipe.exit_code.is_none()
+                && self.recipe.returned.is_none()
+                && !self.recipe.tree_retired
+                && !self.recipe.pair_released
+                && !self.recipe.sources_released
+                && !self.recipe.retired
+                && !lease.terminal_acknowledged
+                && lease.exit_code.is_none()
+                && lease.identity.local_wrapper_id == self.recipe.wrapper_id
+                && lease.identity.remote_build_id == Some(self.recipe.build_id)
+                && lease.worker_id.as_deref() == Some(self.recipe.worker.id.as_str())
+                && lease.recovery == Some(self.recipe.storage_value()?),
+            "source reattachment requires the original unfinished execution"
+        );
+        Ok(())
+    }
+
+    async fn recover_execution_locks(
+        &self,
+        namespace: SourceAuthorityNamespace,
+    ) -> anyhow::Result<(Option<RemoteSourceAuthorityLock>, RemoteSourceAuthorityLock)> {
+        let worker = &self.recipe.worker;
+        let mut pair = if let Some((root, token)) = &self.recipe.pair {
+            Some(
+                super::super::ssh::recover_clean_overlay_source_pair(
+                    worker, root, token, namespace,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let sources = super::super::ssh::recover_remote_source_authority_lock(
+            worker,
+            &self.recipe.source_roots,
+            pair.as_mut(),
+            &self.recipe.identity,
+            namespace,
+        )
+        .await?;
+        Ok((pair, sources))
+    }
+
     pub(crate) fn completed(&mut self, exit: i32) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.recipe.execution_started,
@@ -5506,7 +5626,7 @@ impl RecoverySession {
             &self.recipe.source_roots,
             &self.recipe.identity,
         )?;
-        self.validate_cancellation_pair()?;
+        self.validate_source_pair()?;
         let namespace = observe(
             &self.recipe.worker,
             &self.recipe.source_roots,
@@ -5614,11 +5734,11 @@ impl RecoverySession {
         Ok(())
     }
 
-    /// A cancellation may use a pair only for this same identity and exact
+    /// Recovery may use a pair only for this same identity and exact
     /// retirement root. Legacy non-retained recipes do not have the retained
     /// tree validator's stronger binding, so check before any cancellation
     /// checkpoint or RPC can select a cleanup pair for another source grant.
-    fn validate_cancellation_pair(&self) -> anyhow::Result<()> {
+    fn validate_source_pair(&self) -> anyhow::Result<()> {
         let Some((root, token)) = self.recipe.pair.as_ref() else {
             return Ok(());
         };
@@ -5641,7 +5761,7 @@ impl RecoverySession {
                     .map(super::super::ssh::canonical_source_authority_root)
                     .as_ref()
                     == Some(&canonical_root),
-            "source-pair cancellation does not match its source identity and retirement root"
+            "source pair does not match its source identity and retirement root"
         );
         Ok(())
     }
@@ -5679,7 +5799,7 @@ impl RecoverySession {
                     == serde_json::to_value(&self.recipe)?,
             "completed source cancellation lacks its exact unfinished execution recipe"
         );
-        self.validate_cancellation_pair()?;
+        self.validate_source_pair()?;
         let cancellation = cancellation_started
             || has_cancellation(
                 &self.recipe.worker,
@@ -5790,7 +5910,7 @@ impl RecoverySession {
                     == serde_json::to_value(&self.recipe)?,
             "source-pair cancellation recovery lacks its exact bound recipe"
         );
-        self.validate_cancellation_pair()?;
+        self.validate_source_pair()?;
         let before = self.writer.snapshot();
         anyhow::ensure!(
             !before.terminal_acknowledged,
@@ -6590,7 +6710,7 @@ async fn cancel_preparation(writer: &DurableLeaseWriter, exit: i32) -> anyhow::R
 /// of the job can still run remotely: execution never started, its exact
 /// completion was read, or `remote_execution_lost` found it gone.
 async fn cancel_source_grant(mut session: RecoverySession, exit: i32) -> anyhow::Result<bool> {
-    session.validate_cancellation_pair()?;
+    session.validate_source_pair()?;
     // Preserve the obligation even when SSH loses the cancellation reply or
     // the wrapper dies after worker retirement. Executed-but-lost attempts use
     // this path too, so preparation_cancelled alone cannot identify it.
@@ -7417,22 +7537,7 @@ async fn recover_owned_job_until_retired(
     {
         return Ok(retired_exit);
     }
-    let mut pair = if let Some((root, token)) = &session.recipe.pair {
-        Some(
-            super::super::ssh::recover_clean_overlay_source_pair(&worker, root, token, namespace)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let mut sources = super::super::ssh::recover_remote_source_authority_lock(
-        &worker,
-        &session.recipe.source_roots,
-        pair.as_mut(),
-        &session.recipe.identity,
-        namespace,
-    )
-    .await?;
+    let (mut pair, mut sources) = session.recover_execution_locks(namespace).await?;
     let base = base.with_source_authority_in(session.recipe.identity.clone(), namespace)?;
     session.completed(exit)?;
     if let Some(loss) = abandoned {
@@ -21264,25 +21369,25 @@ esac
         assert!(load_recipe(&writer).is_err(), "it never ran");
     }
 
-    /// bd-d4out: a job whose outputs cannot come back keeps its source folder
-    /// on the worker, and every later build of that folder is refused there.
-    /// Its owner can end it without them. Only ssh is replaced here: the real
-    /// rch-wkr and lock scripts run, with their lock folder in this fixture.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_job_ended_without_outputs_leaves_its_folder_to_the_next_build() {
-        use super::super::super::ssh;
-        use rch_common::job_recovery::WorkerSettlementPending;
-        use std::os::unix::fs::PermissionsExt;
+    struct PrivateSourceJob {
+        base: PathBuf,
+        case: String,
+        session: RecoverySession,
+        sources: RemoteSourceAuthorityLock,
+        pair: RemoteSourceAuthorityLock,
+    }
 
-        const CHILD: &str = "RCH_TEST_WITHOUT_OUTPUTS_ROOT";
-        const LOST_LOG: &str = "RCH_TEST_WITHOUT_OUTPUTS_LOST_LOG";
-        const TEST: &str = concat!(
-            module_path!(),
-            "::a_job_ended_without_outputs_leaves_its_folder_to_the_next_build"
-        );
+    /// Only ssh is replaced. Each child runs the real rch-wkr and lock
+    /// programs with an independent registry, source tree and job journal.
+    #[cfg(target_os = "linux")]
+    async fn private_source_job(test: &str, cases: &[&str]) -> Option<PrivateSourceJob> {
+        use super::super::super::ssh;
+
+        const CHILD: &str = "RCH_TEST_PRIVATE_SOURCE_ROOT";
+        const CASE: &str = "RCH_TEST_PRIVATE_SOURCE_CASE";
         if std::env::var_os(CHILD).is_none() {
-            for lost_log in ["no", "yes"] {
+            for case in cases {
                 // Removed afterwards: kept on a worker, the retained folder in
                 // it would hold the whole mirror for good (bd-q7vsu).
                 let fixture = tempfile::tempdir().unwrap();
@@ -21295,12 +21400,13 @@ esac
                 // reserve refuses one that is group-writable.
                 // sed passes the worker's lock session on line by line. It must not
                 // hold the session's stderr open after the remote command ended.
-                std::fs::write(
+                rch_common::testing::write_program(
                     &ssh,
                     r#"#!/bin/sh
 set -eu
 umask 002
-root=$RCH_TEST_WITHOUT_OUTPUTS_ROOT
+root=$RCH_TEST_PRIVATE_SOURCE_ROOT
+echo ssh >> "$root/logins"
 while [ "$#" -gt 0 ]; do
     case $1 in fixture.invalid | worker@fixture.invalid) break ;; esac
     shift
@@ -21321,9 +21427,8 @@ sh -c "$command" < "$input" 3<&- || code=$?
 kill "$feeder" 2> /dev/null || :
 exit "$code"
 "#,
-                )
-                .unwrap();
-                std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+                    0o755,
+                );
                 let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
                     &std::env::var_os("PATH").unwrap_or_default(),
                 )))
@@ -21331,10 +21436,10 @@ exit "$code"
                 let output = tokio::time::timeout(
                     Duration::from_secs(150),
                     tokio::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
+                        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
                         .env(CHILD, &root)
                         .env(ssh::TEST_LOCK_FOLDERS, &root)
-                        .env(LOST_LOG, lost_log)
+                        .env(CASE, case)
                         .env("RCH_STATE_HOME", root.join("state"))
                         .env(
                             "RCH_WKR_BIN",
@@ -21346,12 +21451,12 @@ exit "$code"
                         .output(),
                 )
                 .await
-                .expect("bounded recovery without outputs")
+                .expect("bounded private source job")
                 .unwrap();
-                assert!(output.status.success(), "lost log: {lost_log}: {output:?}");
+                assert!(output.status.success(), "case {case}: {output:?}");
                 assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             }
-            return;
+            return None;
         }
 
         let base = PathBuf::from(std::env::var_os(CHILD).unwrap());
@@ -21363,10 +21468,7 @@ exit "$code"
         std::fs::create_dir(&project).unwrap();
         let folder = base.join("mirror/pool");
         let root = folder.to_str().unwrap();
-        let (first, next) = (
-            "0123456789abcdef0123456789abcdef",
-            "fedcba9876543210fedcba9876543210",
-        );
+        let first = "0123456789abcdef0123456789abcdef";
         let retained = format!("{root}.retained-{first}");
         let roots = vec![root.to_owned(), retained.clone()];
         let worker = WorkerConfig {
@@ -21395,8 +21497,6 @@ exit "$code"
         };
         client.admit(41, &worker.id).unwrap();
 
-        // The first build owns the folder. Its client dies before the outputs
-        // come back, so both of its lock sessions end without a release.
         let limit = Duration::from_secs(60);
         let mut pair = ssh::acquire_clean_overlay_source_pair(&worker, root, first, limit)
             .await
@@ -21425,19 +21525,267 @@ exit "$code"
             roots,
             Some((root.into(), first.into())),
             Some(root.into()),
-            Some(retained.clone()),
+            Some(retained),
             TransferConfig::default(),
-            project.clone(),
+            project,
             first.into(),
         )
         .unwrap();
+        Some(PrivateSourceJob {
+            base,
+            case: std::env::var(CASE).unwrap(),
+            session: RecoverySession {
+                recipe: load_recipe(&client).unwrap(),
+                writer: client,
+            },
+            sources,
+            pair,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_execution_recovers_only_the_finished_source_owner() {
+        use super::super::super::ssh;
+
+        const TEST: &str = concat!(
+            module_path!(),
+            "::live_execution_recovers_only_the_finished_source_owner"
+        );
+        let cases = [
+            "healthy",
+            "pair",
+            "sources",
+            "both",
+            "changed",
+            "cancelled",
+            "journal",
+        ];
+        let Some(PrivateSourceJob {
+            base,
+            case,
+            mut session,
+            mut sources,
+            mut pair,
+        }) = private_source_job(TEST, &cases).await
+        else {
+            return;
+        };
+        let worker = session.recipe.worker.clone();
+        let folder = base.join("mirror/pool");
+        let retained = PathBuf::from(session.recipe.retained_root.as_ref().unwrap());
+        session.writer.recovery_ownership = Some(Arc::new(
+            recovery_owner::acquire_gate(&session.writer.path).unwrap(),
+        ));
+        let pipeline = session.completion_pipeline(
+            TransferPipeline::new(
+                session.recipe.project_root.clone(),
+                "holder-test".into(),
+                "12345678".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(folder.to_str().unwrap())
+            .with_source_authority(session.recipe.identity.clone())
+            .unwrap(),
+        );
+        session.recipe.prepared = true;
+        session.starting_execution().unwrap();
+        let client = session.writer.clone();
+        let journal = client.snapshot().recovery;
+        let exit = match case.as_str() {
+            "both" => 101,
+            "sources" => 255,
+            _ => 0,
+        };
+        let command = format!(
+            "sh -c 'echo start >> starts; i=0; while [ ! -f finish ]; do \
+             i=$((i+1)); [ $i -lt 600 ] || exit 88; sleep 0.1; done; exit {exit}'"
+        );
+        let mut run =
+            Box::pin(pipeline.execute_remote_streaming(&worker, &command, None, |_| {}, |_| {}));
+        tokio::select! {
+            result = &mut run => panic!("execution ended before interruption: {result:?}"),
+            _ = async {
+                while !folder.join("starts").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        if case != "healthy" && case != "sources" {
+            pair.interrupt_heartbeat_for_test().await;
+        }
+        if case == "sources" || case == "both" {
+            sources.interrupt_heartbeat_for_test().await;
+        }
+        let mut pair = Some(pair);
+        let mut sources = Some(sources);
+        // Even a plausible SSH status cannot authorize a still-running job.
+        let missing = session
+            .confirm_live_execution(&pipeline, exit, false, &mut sources, &mut pair)
+            .await
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("no exact durable completion"),
+            "{missing:#}"
+        );
+        assert_eq!(client.snapshot().recovery, journal);
+        assert!(!retained.exists());
+        std::fs::write(folder.join("finish"), b"").unwrap();
+        let result = run.await.unwrap();
+        assert_eq!(result.exit_code, exit, "{result:?}");
+
+        // Neither a lost execution channel nor a different exit can borrow
+        // this receipt. They must leave the same live job able to settle.
+        for wrong in [-1, 255, 42] {
+            let error = session
+                .confirm_live_execution(&pipeline, wrong, false, &mut sources, &mut pair)
+                .await
+                .unwrap_err();
+            if wrong == 42 {
+                assert!(error.to_string().contains("disagrees"), "{error:#}");
+            } else {
+                assert!(error.is::<crate::transfer::RemoteExecutionUnconfirmed>());
+            }
+            assert_eq!(client.snapshot().recovery, journal);
+            assert!(sources.is_some() && pair.is_some());
+        }
+        if case == "changed" {
+            let owner = std::fs::read_dir(base.join("locks"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension() == Some("owner".as_ref()))
+                .unwrap();
+            std::fs::write(owner, b"fedcba9876543210fedcba9876543210\n").unwrap();
+        } else if case == "cancelled" {
+            assert!(
+                ssh::cancel_remote_source_authority_intent(
+                    &worker,
+                    &session.recipe.source_roots,
+                    &session.recipe.identity,
+                    SourceAuthorityNamespace::Current,
+                )
+                .await
+                .unwrap()
+            );
+        } else if case == "journal" {
+            // The live handle still remembers this grant but the durable
+            // journal now describes another admission.
+            let mut other = client.snapshot();
+            other.identity.remote_build_id = Some(42);
+            client
+                .recovery_ownership
+                .as_ref()
+                .unwrap()
+                .publish(&serde_json::to_vec_pretty(&other).unwrap())
+                .unwrap();
+        }
+        let logins = || {
+            std::fs::read_to_string(base.join("logins"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let before = logins();
+        // The real caller also requires the independent supervisor evidence
+        // checked by DiskUsageCapture::observed_exit_255. Exercise both
+        // decisions with the same worker receipt, including false above.
+        let own_255 = case == "sources";
+        let confirmed = session
+            .confirm_live_execution(
+                &pipeline,
+                result.exit_code,
+                own_255,
+                &mut sources,
+                &mut pair,
+            )
+            .await;
+        assert_eq!(std::fs::read(folder.join("starts")).unwrap(), b"start\n");
+        if case == "journal" {
+            let error = confirmed.unwrap_err();
+            assert!(error.to_string().contains("original unfinished execution"));
+            assert_eq!(logins() - before, 1, "no reattachment attempted");
+            let disk = DurableLeaseWriter::load(&session.recipe.wrapper_id).unwrap();
+            assert_eq!(disk.snapshot().identity.remote_build_id, Some(42));
+            assert!(!retained.exists() && !base.join("copies").exists());
+            return;
+        }
+        if case == "changed" || case == "cancelled" {
+            assert!(confirmed.is_err());
+            assert!(sources.is_none() && pair.is_none(), "reattachment refused");
+            assert_eq!(client.snapshot().recovery, journal);
+            assert!(!client.snapshot().terminal_acknowledged);
+            assert!(!retained.exists() && !base.join("copies").exists());
+            return;
+        }
+        confirmed.unwrap();
+        if case == "healthy" {
+            assert_eq!(logins() - before, 1, "only the ordinary receipt read");
+        }
+        pair.as_mut().unwrap().ensure_held().unwrap();
+        sources.as_mut().unwrap().ensure_held().unwrap();
+        assert_eq!(load_recipe(&client).unwrap().exit_code, Some(exit));
+        session.returned(exit).unwrap();
+        session
+            .retire_returned_holding(sources, pair)
+            .await
+            .unwrap();
+        client.record_exit(exit).unwrap();
+        client.acknowledge_terminal().unwrap();
+        let done = DurableLeaseWriter::load(&session.recipe.wrapper_id).unwrap();
+        assert!(done.snapshot().terminal_acknowledged);
+        assert_eq!(done.snapshot().exit_code, Some(exit));
+        assert!(load_recipe(&done).unwrap().source_resources_retired());
+        assert!(!folder.exists());
+        assert_eq!(std::fs::read(retained.join("starts")).unwrap(), b"start\n");
+        ssh::acquire_clean_overlay_source_pair(
+            &worker,
+            folder.to_str().unwrap(),
+            "fedcba9876543210fedcba9876543210",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    }
+
+    /// bd-d4out: a job whose outputs cannot come back keeps its source folder
+    /// on the worker, and every later build of that folder is refused there.
+    /// Its owner can end it without them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_ended_without_outputs_leaves_its_folder_to_the_next_build() {
+        use super::super::super::ssh;
+        use rch_common::job_recovery::WorkerSettlementPending;
+
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_job_ended_without_outputs_leaves_its_folder_to_the_next_build"
+        );
+        let Some(PrivateSourceJob {
+            base,
+            case,
+            mut session,
+            sources,
+            pair,
+        }) = private_source_job(TEST, &["no", "yes"]).await
+        else {
+            return;
+        };
+        let client = session.writer.clone();
+        let wrapper = session.recipe.wrapper_id.clone();
+        let worker = session.recipe.worker.clone();
+        let project = session.recipe.project_root.clone();
+        let first = session.recipe.identity.clone();
+        let next = "fedcba9876543210fedcba9876543210";
+        let folder = base.join("mirror/pool");
+        let root = folder.to_str().unwrap();
+        let retained = format!("{root}.retained-{first}");
+        let limit = Duration::from_secs(60);
         let command = "cargo build --bin app --message-format=json";
         let kind = Some(CompilationKind::CargoBuild);
-        let lost_log = std::env::var(LOST_LOG).unwrap() == "yes";
-        let mut session = RecoverySession {
-            recipe: load_recipe(&client).unwrap(),
-            writer: client.clone(),
-        };
+        let lost_log = case == "yes";
         session.recipe.prepared = true;
         session.recipe.phases.push(RecoveryPhase {
             local: project.clone(),

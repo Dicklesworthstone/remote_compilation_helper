@@ -667,6 +667,14 @@ pub(super) fn proves_remote_completion(exit_code: i32, own_255: bool) -> bool {
 }
 
 impl RemoteSourceAuthorityLock {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn interrupt_heartbeat_for_test(&mut self) {
+        let task = &mut self.heartbeat.as_mut().expect("POSIX heartbeat").task;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(self.ensure_held().is_err());
+    }
+
     pub(super) fn pair_token(&self) -> Option<&str> {
         self.release_request
             .as_deref()?

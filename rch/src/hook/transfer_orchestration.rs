@@ -4563,26 +4563,18 @@ async fn execute_remote_compilation_inner(
             pipeline.read_recovery_completion(&worker_config).await,
             Ok(Some(255))
         );
-    // The execution SSH session is separate from the holder. A healthy holder
-    // cannot prove Cargo stopped after that transport was lost.
-    confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
-
     if let Some(session) = recovery_session.as_mut() {
-        async {
-            let completed = read_completion_with_retry(&pipeline, &worker_config)
-                .await?
-                .context(
-                    "SSH exit has no exact durable completion evidence; use jobs recover, never replay",
-                )?;
-            anyhow::ensure!(
-                completed == result.exit_code, // ubs:ignore[rust.security.constant-time-compare] — public i32 completion and SSH exit statuses; mismatch retains unconfirmed ownership.
-                "SSH status disagrees with durable completion"
-            );
-            session.completed(completed)?;
-            Ok::<(), anyhow::Error>(())
-        }
+        Box::pin(session.confirm_live_execution(
+            &pipeline,
+            result.exit_code,
+            own_255,
+            &mut source_authority_lock,
+            &mut source_pair_lock,
+        ))
         .await
         .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+    } else {
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
     }
 
     let mut captured_disk_failure = disk_failure.borrow_mut().take();
