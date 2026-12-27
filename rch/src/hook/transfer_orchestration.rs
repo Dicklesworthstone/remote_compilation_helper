@@ -735,6 +735,24 @@ async fn go_source_files_for_transfer(
     Ok(pipeline.enumerate_source_content_selection().await?.0)
 }
 
+/// Limit the upload of a dependency's workspace root to its Cargo files and the
+/// other files directly in that folder, which members read from their build
+/// scripts and `include_str!` (bd-rt7fw).
+pub(super) fn select_workspace_root(
+    pipeline: TransferPipeline,
+    clean_overlay: bool,
+) -> TransferPipeline {
+    let patterns = workspace_metadata_sync_patterns();
+    if clean_overlay {
+        // The base commit already has the other files of this folder, and
+        // the overlay's receipt binds its exclusions to its deletions.
+        return pipeline.with_sync_include_patterns(patterns);
+    }
+    pipeline
+        .with_workspace_metadata_selection(patterns)
+        .with_workspace_root_files()
+}
+
 pub(super) fn source_sync_terminal_summary(
     attempts: &[crate::transfer::TransferAttemptDiagnostic],
     clean_overlay: bool,
@@ -3062,17 +3080,8 @@ async fn execute_remote_compilation_inner(
             }
         }
         if entry.mode == SyncClosureMode::WorkspaceMetadata {
-            let patterns = workspace_metadata_sync_patterns();
-            root_pipeline = if root_overlay.is_some() {
-                // The base commit already has the other files of this folder, and
-                // the overlay's receipt binds its exclusions to its deletions.
-                root_pipeline.with_sync_include_patterns(patterns)
-            } else {
-                root_pipeline
-                    .with_workspace_metadata_selection(patterns)
-                    .with_workspace_root_files()
-            };
-            root_pipeline = root_pipeline.with_env_allowlist(effective_env_allowlist.clone());
+            root_pipeline = select_workspace_root(root_pipeline, root_overlay.is_some())
+                .with_env_allowlist(effective_env_allowlist.clone());
         }
         if entry.is_primary {
             root_pipeline = root_pipeline
