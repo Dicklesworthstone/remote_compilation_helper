@@ -14443,9 +14443,15 @@ mod tests {
     // synopsis notation (e.g. "rch daemon start|stop" and "[--watch]").
     fn documented_cli_parses(line: &str) -> bool {
         let line = line.split(" #").next().unwrap().split(" |").next().unwrap();
+        // The next command of a chain is on its own line and checked there.
+        let line = line.strip_suffix(" &&").unwrap_or(line);
         let Ok(mut argv) = shell_words::split(line) else {
             return false;
         };
+        // The shell fills in a variable; 1 is a valid number and a valid text.
+        for arg in argv.iter_mut().filter(|arg| arg.starts_with('$')) {
+            *arg = "1".to_owned();
+        }
         // async_main answers `rch --schema <path>` before Clap parses, so a
         // command with required operands still documents its schema.
         let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
@@ -14584,6 +14590,11 @@ mod tests {
         assert!(documented_cli_parses("rch --schema jobs show"));
         assert!(!documented_cli_parses("rch --schema jobs unknown"));
         assert!(!documented_cli_parses("rch jobs show"));
+        assert!(documented_cli_parses("rch jobs show some-id &&"));
+        assert!(!documented_cli_parses("rch jobs show &&"));
+        assert!(!documented_cli_parses("rch check && rch jobs unknown"));
+        assert!(!documented_cli_parses("rch jobs show \"$id\" --unknown"));
+        assert!(!documented_cli_parses("rch jobs \"$action\""));
         for step in remediation_workflows() {
             if step.id == "force_resync" {
                 for example in step.commands {

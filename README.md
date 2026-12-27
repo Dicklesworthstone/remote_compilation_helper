@@ -1544,10 +1544,10 @@ Choose a private directory outside the store, preferably on another disk.
 
 ```bash
 set -o pipefail
-export RABS_BACKUP_DIR=/backups/rabs
-generation=$(rch --json rabs backup create | jq -er '.data.backup.generation') &&
-  rch rabs backup verify --generation "$generation" &&
-  rch --json rabs backup status
+backups=/backups/rabs
+generation=$(rch --json rabs backup create --dir "$backups" | jq -er '.data.backup.generation') &&
+  rch rabs backup verify --dir "$backups" --generation "$generation" &&
+  rch --json rabs backup status --dir "$backups"
 ```
 
 `create` can make the final directory if its parent exists. `status` reports
@@ -1556,8 +1556,8 @@ the newest generation, its age and the last failure. It checks file sizes.
 generation checks the exact copy you just made, even if a scheduled backup
 finishes in the meantime.
 
-To schedule backups, give `rabsd` the same `RABS_BACKUP_DIR` in its service
-environment and create the directory before starting the service. The
+To schedule backups, set `RABS_BACKUP_DIR` to the same directory in `rabsd`'s
+service environment and create it before starting the service. The
 defaults are one backup per hour, up to three readable generations and
 10 GiB in total. The byte limit can reduce the count. Manual backups keep
 older generations unless you pass `--keep` or `--max-bytes`.
