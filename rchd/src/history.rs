@@ -9,8 +9,8 @@ use crate::disk_pressure::{
 use crate::headroom::{
     FootprintBook, MemoryOf, cold_job_footprint_gib, family_footprint_key, footprint_key,
     footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
-    package_family_footprint_key, unclassified_footprint_command, unscoped_family_footprint_key,
-    warm_footprint_key,
+    package_family_footprint_key, script_family_footprint_key, unclassified_footprint_command,
+    unscoped_family_footprint_key, warm_footprint_key,
 };
 use crate::workers::{RefusedDiskPlacement, WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -703,6 +703,9 @@ struct OwnershipWrite {
     snapshot: DurableOwnership,
     #[cfg(test)]
     fail_after_rename: bool,
+    /// How often the folder is removed in the middle of this write.
+    #[cfg(test)]
+    folder_vanishes: u32,
 }
 
 #[derive(Default)]
@@ -1001,6 +1004,9 @@ pub struct BuildHistory {
     journal: OwnershipJournal,
     #[cfg(test)]
     fail_after_ownership_rename: std::sync::atomic::AtomicBool,
+    /// Consumed by the next ownership write.
+    #[cfg(test)]
+    ownership_folder_vanishes: std::sync::atomic::AtomicU32,
 }
 
 /// One build's use of a daemon-owned SSH connection, from grant to return.
@@ -1103,6 +1109,8 @@ impl BuildHistory {
             journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_folder_vanishes: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -1757,11 +1765,14 @@ impl BuildHistory {
     /// it without a separate retained-pool condition. A project family with a
     /// full window of samples replaces a larger cold prior with its own
     /// high-water (bd-e4yxe), except for a command or package set the worker
-    /// stopped at its budget.
+    /// stopped at its budget. Stopped work gets at least twice that budget. The
+    /// project's heaviest run raises it further only if the command names
+    /// neither a package set (bd-r7stp) nor a script (bd-n8scr).
     /// An unclassified job measured under its exact command is funded from
     /// that history, never below the cold prior: its family pools unrelated
     /// jobs. While its largest sample is the worker stopping it at its budget,
-    /// it is funded like any partial observation, from its family as well.
+    /// it is funded like any partial observation, from its family as well. A
+    /// job that runs a script has the family of that script.
     pub(crate) fn learned_footprint_gib(&self, project_id: &str, command: &str) -> Option<f64> {
         let now = Utc::now().timestamp();
         let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
@@ -1790,7 +1801,8 @@ impl BuildHistory {
         // until the budget climbed past its need, one wasted run per step (a
         // gate row whose own history came from early-ended runs, mt-wqli70).
         // It takes the partial-evidence rule below instead: its own high-water
-        // raised to its family's, until a larger unstopped sample replaces it.
+        // raised to its family's and to the floor for stopped work, until a
+        // larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
         let package_key = package_family_footprint_key(project_id, command);
@@ -1799,7 +1811,6 @@ impl BuildHistory {
             .filter(|key| book.high_water_budget_stopped(key, now))
             .filter_map(|key| book.estimate_gib(key, now))
             .reduce(f64::max);
-        let stopped = stopped_at.is_some();
         // The cold prior guesses for a project nobody has measured. A narrow
         // `cargo test` reserved 30 GiB for builds that grew 1 to 2 GiB, because
         // on a busy worker no sample is ever complete. A stop is never replayed,
@@ -1819,18 +1830,28 @@ impl BuildHistory {
         let estimate = exact
             .filter(|_| !exact_stopped && book.has_complete_observation(&exact_key, now))
             .or_else(|| {
-                // Narrow Cargo requests use their own package set (bd-e4yxe)
-                // unless either high-water is a stop. The project's heaviest
-                // test says little about a set nobody has measured: it asked
-                // 49 GiB for the first test of a small crate (bd-xpan4.9).
+                // Narrow Cargo requests use their own package set (bd-e4yxe).
+                // The project's heaviest test says little about a set nobody
+                // has measured: it asked 49 GiB for the first test of a small
+                // crate (bd-xpan4.9). It says no more after a stop. With that
+                // figure no worker could take the set, so no run could end the
+                // stop (bd-r7stp). The floor above doubles the budget, and a
+                // build that needs more asks its worker while it runs.
+                //
+                // The same goes for a script: one of 38 GiB kept the project's
+                // other scripts off every worker with less room, so they never
+                // got a measurement of their own (bd-n8scr).
+                let script_key = script_family_footprint_key(project_id, command);
+                let runs_script = script_key.is_some();
                 let project_family = book.estimate_gib(&family_key, now);
-                let mut family = match package_key.filter(|_| !stopped) {
+                let mut family = match package_key.or(script_key) {
                     Some(key) => book
                         .estimate_gib(&key, now)
                         .or_else(|| project_family.map(|largest| largest.min(cold))),
                     None => project_family,
                 };
-                if rch_common::BuildDiskBudget::has_wide_scope(command) {
+                // The older rows of a kind pool every script of the project.
+                if !runs_script && rch_common::BuildDiskBudget::has_wide_scope(command) {
                     for key in std::iter::once(unscoped_family_footprint_key(project_id, command))
                         .chain(legacy_scoped_family_footprint_keys(project_id, command))
                     {
@@ -2126,6 +2147,10 @@ impl BuildHistory {
                 } else {
                     book.record_finished_in_set(&package_key, growth, now)
                 };
+            } else if let Some(script_key) =
+                script_family_footprint_key(&state.project_id, &state.command)
+            {
+                changed |= book.record(&script_key, growth, now, false);
             }
             debug!(
                 build_id = state.id,
@@ -4293,6 +4318,8 @@ impl BuildHistory {
             journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_folder_vanishes: std::sync::atomic::AtomicU32::new(0),
         };
         // A fresh start has nothing to make durable: the snapshot would hold
         // only the clock-derived queue epoch, which the next start recomputes,
@@ -4440,6 +4467,25 @@ impl BuildHistory {
         );
 
         Ok(())
+    }
+
+    /// Write every state file again from memory, because their folder was
+    /// removed while this daemon ran (bd-c4chd). All of them, not only the
+    /// missing ones: a build that ended in between has started a new history
+    /// file that holds nothing but itself.
+    pub(crate) fn rewrite_files(&self) {
+        let written = self.compact().and_then(|()| {
+            let edit = self.journal.edit();
+            let active = self.active_write_for_update(None);
+            self.persist_ownership(active, edit, None)
+        });
+        if let Err(error) = written {
+            warn!(%error, "Could not write the daemon state again");
+        }
+        let mut book = self.footprints.write().unwrap_or_else(|e| e.into_inner());
+        self.persist_footprints(&mut book, Utc::now().timestamp());
+        drop(book);
+        self.persist_live_checkout_fences();
     }
 
     pub fn terminal_build(&self, build_id: u64, wrapper: &str) -> Option<BuildRecord> {
@@ -5000,13 +5046,25 @@ impl BuildHistory {
             snapshot,
             #[cfg(test)]
             fail_after_rename: self.fail_after_ownership_rename.load(Ordering::SeqCst),
+            #[cfg(test)]
+            folder_vanishes: self.ownership_folder_vanishes.swap(0, Ordering::SeqCst),
         })
     }
 }
 
 impl OwnershipWrite {
-    fn commit(self) -> std::io::Result<()> {
-        let path = self.path;
+    /// A cache cleaner can remove the whole folder between two steps
+    /// (bd-c4chd). The write holds everything and makes the folder itself, so
+    /// it is repeated once instead of closing admission until a restart.
+    fn commit(mut self) -> std::io::Result<()> {
+        match self.write() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.write(),
+            result => result,
+        }
+    }
+
+    fn write(&mut self) -> std::io::Result<()> {
+        let path = &self.path;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -5022,7 +5080,12 @@ impl OwnershipWrite {
         serde_json::to_writer(&mut writer, &self.snapshot)?;
         let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &path)?;
+        #[cfg(test)]
+        if self.folder_vanishes > 0 {
+            self.folder_vanishes -= 1;
+            std::fs::remove_dir_all(parent)?;
+        }
+        std::fs::rename(&temporary, path)?;
         #[cfg(test)]
         if self.fail_after_rename {
             return Err(std::io::Error::other(
@@ -6656,12 +6719,14 @@ mod tests {
         }
         assert!(!unclassified_footprint_command(&cargo));
 
+        let script_family = script_family_footprint_key(project, &binary).unwrap();
         let history = Arc::new(BuildHistory::new(20));
         let now = Utc::now().timestamp();
         {
             let mut book = history.footprints.write().unwrap();
             for growth in [5.2, 14.0, 57.0, 20.3] {
                 book.record(&family, growth, now - 3600, false);
+                book.record(&script_family, growth, now - 3600, false);
             }
             book.record(
                 &family_footprint_key(project, &cargo),
@@ -6706,7 +6771,8 @@ mod tests {
         assert_eq!(ask(&small_test), 25);
         // The row that set the family's mark keeps its own large budget.
         assert_eq!(ask(&large_test), 72);
-        // Without a valid sample of its own, a row still takes the family's.
+        // Without a valid sample of its own, a row still takes the largest of
+        // the same script, since its arguments decide how much it builds.
         assert_eq!(ask(&unseen), 72);
         assert_eq!(ask(&expired), 72);
         // A classified Cargo command keeps the warm-pool rule: an incomplete
@@ -6717,6 +6783,110 @@ mod tests {
         assert_eq!(snapshot.cold_prior_gib, Some(16.0));
         assert_eq!(snapshot.learned_gib, Some(16.0));
         assert_eq!(snapshot.growth_budget_gib, Some(20));
+    }
+
+    /// On 2026-12-25 `run-bd057.sh` waited 19 hours for its only worker. It had
+    /// never run, so it was charged the 38 GiB of `bd00104-host.sh` (bd-n8scr).
+    #[tokio::test]
+    async fn a_script_that_never_ran_is_not_charged_the_projects_largest_one() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let project = "franken_aggregates-1525a6bc";
+        let large =
+            |commit: &str| format!("bash /srv/fquarry-e2e/bd00104-host.sh /srv/{commit} rest");
+        let new = "bash /srv/fquarry-e2e/run-bd057.sh /srv/fquarry-e2e/bd-057-7171fdb 1";
+        let unnamed = "timeout 3300 bash -c 'cd app && bun install'";
+        let history = Arc::new(BuildHistory::new(20));
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let budget = |command: &str| {
+            let mut request = warm_test_request(project, command);
+            request.job_mode = true;
+            let budget = selector
+                .build_disk_budget_for_endpoint(&request, &endpoint)
+                .unwrap();
+            (request, budget)
+        };
+        let ask = |command: &str| budget(command).1.max_growth_bytes / GIB;
+        let finish = |command: &str, owner: &str, growth_gib: u64| {
+            let (request, budget) = budget(command);
+            let active =
+                warm_test_admit(&history, &endpoint, &request, budget, owner, 400.0).unwrap();
+            warm_test_complete(
+                &history,
+                &active,
+                growth_gib,
+                Some(cold_test_observation(growth_gib)),
+                0,
+            );
+        };
+
+        finish(&large("b6b88db"), "large", 38);
+        // The default of 16 GiB and its margin, not the 48 GiB of the other.
+        assert_eq!(ask(new), 20);
+        // The large script's next commit still gets what the last one needed,
+        // and so does a command whose script nobody can name.
+        assert_eq!(ask(&large("e44ef91")), 48);
+        assert_eq!(ask(unnamed), 48);
+
+        // Its own runs count from then on, whatever commit they name.
+        finish(new, "new", 22);
+        assert_eq!(ask(new), 28);
+        assert_eq!(ask(&new.replace("7171fdb", "e44ef91")), 28);
+        assert_eq!(ask(&large("e44ef91")), 48);
+    }
+
+    #[test]
+    fn a_book_without_script_families_gains_them_from_its_exact_samples_on_load() {
+        let project = "music_theory_data_tool-9a344917";
+        let row = |name: &str| format!("bash scripts/gate_of_record_job.sh scratch/run {name}");
+        let other = "bash scripts/other.sh a-commit";
+        let measured = "bash scripts/measured.sh a-commit";
+        let now = Utc::now().timestamp();
+        let mut old = FootprintBook::default();
+        for (command, growth) in [(row("cargo_test_13"), 57.0), (row("cargo_fmt"), 1.0)] {
+            old.record(&footprint_key(project, &command), growth, now - 600, true);
+            old.record(
+                &family_footprint_key(project, &command),
+                growth,
+                now - 600,
+                false,
+            );
+        }
+        old.record_budget_stop(&footprint_key(project, other), 21.0, now - 500);
+        // This script was measured by a newer daemon already.
+        let kept = script_family_footprint_key(project, measured).unwrap();
+        old.record(&footprint_key(project, measured), 40.0, now - 400, false);
+        old.record(&kept, 18.0, now - 400, false);
+        // Daemons before version 5 pooled all wide jobs of a kind in one row.
+        let wide_script = "bash scripts/never_run.sh --workspace";
+        let wide_unnamed = "timeout 60 bash -c 'bun run all' --workspace";
+        let pooled = unscoped_family_footprint_key(project, wide_script);
+        assert_eq!(pooled, unscoped_family_footprint_key(project, wide_unnamed));
+        old.record(&pooled, 44.0, now - 400, false);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.footprints.json");
+        old.persist(&path).unwrap();
+        let loaded = FootprintBook::load(&path);
+        let learned = |command: &str| {
+            BuildHistory::learned_footprint_from_book(&loaded, project, command, now)
+        };
+        assert_eq!(learned(&row("cargo_test_05")), Some(57.0));
+        assert_eq!(learned("bash scripts/never_run.sh"), Some(16.0));
+        assert_eq!(learned("bash scripts/measured.sh b-commit"), Some(18.0));
+        // No evidence of its own means the default, not the pooled row.
+        assert_eq!(learned(wide_script), None);
+        assert_eq!(learned(wide_unnamed), Some(44.0));
+        // The stopped command asks for more next time. Another run of the same
+        // script takes the growth it reached, and no raise on top.
+        assert_eq!(learned(other), Some(21.0 * STOPPED_GROWTH_FACTOR));
+        assert_eq!(learned("bash scripts/other.sh b-commit"), Some(21.0));
+        let family = script_family_footprint_key(project, &row("cargo_test_05")).unwrap();
+        assert!(!loaded.has_complete_observation(&family, now));
     }
 
     #[tokio::test]
@@ -6744,7 +6914,10 @@ mod tests {
         let now = Utc::now().timestamp();
         {
             let mut book = history.footprints.write().unwrap();
-            book.record(&family, 57.0, now - 3600, false);
+            let script_family = script_family_footprint_key(project, &binary).unwrap();
+            for key in [&family, &script_family] {
+                book.record(key, 57.0, now - 3600, false);
+            }
             for growth in [3.2, 15.0] {
                 book.record(&footprint_key(project, &measured), growth, now - 600, false);
             }
@@ -6767,7 +6940,7 @@ mod tests {
         // run, floored at the 16 GiB job prior, + 25%.
         assert_eq!(ask(&binary), 20, "not the family's 72 GiB");
         assert_eq!(history.learned_footprint_gib(project, &binary), Some(16.0));
-        // A row with no history in any run still takes the family's.
+        // A row with no history in any run still takes its script's largest.
         assert_eq!(ask(&fmt), 72);
 
         // `rch footprints show` and `forget` select the row by any run's command.
@@ -6805,8 +6978,13 @@ mod tests {
         let now = Utc::now().timestamp();
         {
             let mut book = history.footprints.write().unwrap();
-            let family = family_footprint_key(project, &row(early, "cargo_test_13"));
-            book.record(&family, 57.0, now - 7200, false);
+            let earlier_row = row(early, "cargo_test_13");
+            for key in [
+                family_footprint_key(project, &earlier_row),
+                script_family_footprint_key(project, &earlier_row).unwrap(),
+            ] {
+                book.record(&key, 57.0, now - 7200, false);
+            }
             for name in ["cargo_test_13", "cargo_test_15"] {
                 book.record(
                     &footprint_key(project, &row(early, name)),
@@ -7139,7 +7317,14 @@ mod tests {
     #[test]
     fn footprint_stop_overrides_earlier_complete_evidence_until_growth_passes_it() {
         let now = 1_800_000_000;
-        for command in ["cargo test -p core --lib", "bash scripts/gate.sh"] {
+        // A package set goes back to its 10 GiB prior, which is more than 1.6
+        // times the stop (bd-r7stp), and a script to its 16 (bd-n8scr). A
+        // command that names neither also takes the family.
+        for (command, stopped) in [
+            ("cargo test -p core --lib", 10.0),
+            ("bash scripts/gate.sh", 16.0),
+            ("cargo test", 32.0),
+        ] {
             let mut book = FootprintBook::default();
             let exact = footprint_key("p", command);
             let family = family_footprint_key("p", command);
@@ -7153,9 +7338,9 @@ mod tests {
             // The 4 GiB allowance from that success proved insufficient.
             // Even a later tie cannot tell us how far the stopped run would go.
             book.record_budget_stop(&exact, 5.0, now - 80);
-            assert_eq!(learned(&book), Some(32.0), "{command}");
+            assert_eq!(learned(&book), Some(stopped), "{command}");
             book.record(&exact, 5.0, now - 60, true);
-            assert_eq!(learned(&book), Some(32.0), "{command}");
+            assert_eq!(learned(&book), Some(stopped), "{command}");
             book.record(&exact, 7.0, now, true);
             assert_eq!(learned(&book), Some(7.0), "{command}");
         }
@@ -7351,30 +7536,31 @@ mod tests {
             "wide work never reads a package family"
         );
 
-        // The worker stops this command at its budget: back to the
-        // project-wide family, not its own stop or the package's 12.5.
+        // The worker stops this command at its budget: 1.6 times the stop, not
+        // the package's 12.5 and not the project's 30.45.
         let mut stopped = book.clone();
         stopped.record_budget_stop(&footprint_key(project, small), 13.0, now - 100);
-        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, small), Some(13.0 * STOPPED_GROWTH_FACTOR));
         assert_eq!(learned(&stopped, sibling), Some(12.5));
 
         // A stop at the package's high-water widens every command of the set
         // until a larger unstopped sample replaces it.
+        let raised = Some(15.6 * STOPPED_GROWTH_FACTOR);
         let mut stopped = book.clone();
         stopped.record_budget_stop(
             &package_family_footprint_key(project, sibling).unwrap(),
             15.6,
             now - 100,
         );
-        assert_eq!(learned(&stopped, small), Some(30.45));
-        assert_eq!(learned(&stopped, sibling), Some(30.45));
+        assert_eq!(learned(&stopped, small), raised);
+        assert_eq!(learned(&stopped, sibling), raised);
         stopped.record(
             &package_family_footprint_key(project, sibling).unwrap(),
             15.6,
             now - 75,
             false,
         );
-        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, small), raised);
         stopped.record(
             &package_family_footprint_key(project, sibling).unwrap(),
             22.0,
@@ -7382,6 +7568,53 @@ mod tests {
             false,
         );
         assert_eq!(learned(&stopped, small), Some(22.0));
+    }
+
+    /// On 2026-12-25 seven frankensim tests of `-p fs-cli` waited for 49 GiB,
+    /// more than any Linux worker could promise, and only a finished run could
+    /// have lowered that figure (bd-r7stp).
+    #[test]
+    fn a_stopped_package_set_is_not_raised_to_the_projects_heaviest_run() {
+        let project = "frankensim-e1cd886f";
+        let stopped_command = "cargo test -j 2 -p fs-cli --locked --lib --test acnet_cli";
+        let sibling = "cargo test --locked -j 2 -p fs-cli --test version_json";
+        let unscoped = "cargo test --test cli";
+        let now = Utc::now().timestamp();
+        let project_family = family_footprint_key(project, sibling);
+        let package = package_family_footprint_key(project, sibling).unwrap();
+        let learned = |book: &FootprintBook, command: &str| {
+            BuildHistory::learned_footprint_from_book(book, project, command, now)
+        };
+        let stopped_at = |stop: f64, heaviest: f64| {
+            let mut book = FootprintBook::default();
+            book.record(&project_family, heaviest, now - 900, false);
+            for (age, growth) in [6.0, 5.1, 1.0, 5.3, 3.0, 11.0, 3.0].into_iter().enumerate() {
+                book.record(&package, growth, now - 800 + age as i64, false);
+            }
+            book.record_budget_stop(&package, stop, now - 100);
+            book.record_budget_stop(&footprint_key(project, stopped_command), stop, now - 100);
+            book.record(&project_family, stop, now - 100, false);
+            book
+        };
+
+        let book = stopped_at(14.0, 39.08);
+        let raised = Some(14.0 * STOPPED_GROWTH_FACTOR);
+        assert_eq!(learned(&book, stopped_command), raised);
+        assert_eq!(learned(&book, sibling), raised);
+        // Without a package set the project's largest run is all there is.
+        assert_eq!(learned(&book, unscoped), Some(39.08));
+
+        // The raise is no cap: a large stop asks for more than any run so far.
+        let book = stopped_at(30.0, 20.0);
+        let raised = Some(30.0 * STOPPED_GROWTH_FACTOR);
+        assert_eq!(learned(&book, stopped_command), raised);
+        assert_eq!(learned(&book, sibling), raised);
+
+        // A larger finished run of the set counts for the stopped command too.
+        let mut book = stopped_at(14.0, 39.08);
+        book.record(&package, 26.0, now - 50, false);
+        assert_eq!(learned(&book, sibling), Some(26.0));
+        assert_eq!(learned(&book, stopped_command), Some(26.0));
     }
 
     /// bd-e4yxe: on 2026-12-22 every narrow frankenos test reserved 30 GiB (the
@@ -7524,8 +7757,8 @@ mod tests {
         );
         assert_eq!(
             learned(&loaded, "cargo test -p rch-wkr --test source_lock"),
-            Some(39.39),
-            "a seeded budget stop still widens to the project-wide family"
+            Some(13.0 * STOPPED_GROWTH_FACTOR),
+            "a seeded budget stop still raises every command of its package set"
         );
         assert_eq!(
             learned(&loaded, "cargo test -p rch-hook"),
@@ -14093,6 +14326,71 @@ mod tests {
             let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
             assert_eq!(recovered.queued_build(row.id).is_none(), after_rename);
         }
+    }
+
+    /// A cache cleaner removes the folder while its files are being written
+    /// (bd-c4chd). Once is survived. A folder that keeps vanishing still closes
+    /// admission, like every other failed ownership write.
+    #[test]
+    fn an_ownership_write_survives_the_removal_of_its_folder() {
+        for (removals, survives) in [(1, true), (2, false)] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("cache/history.jsonl");
+            let history = BuildHistory::new(10).with_persistence(path.clone());
+            let enqueue = |owner: &str| {
+                history.enqueue_build("project".into(), "build".into(), 0, 1, Some(owner.into()))
+            };
+            let first = enqueue("first").unwrap();
+            history
+                .ownership_folder_vanishes
+                .store(removals, Ordering::SeqCst);
+            assert_eq!(enqueue("second").is_some(), survives, "{removals}");
+            assert_eq!(history.ownership_failed(), !survives, "{removals}");
+            assert_eq!(enqueue("third").is_some(), survives, "{removals}");
+            drop(history);
+            if survives {
+                let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
+                assert!(recovered.queued_build(first.id).is_some());
+                assert_eq!(recovered.queued_builds().len(), 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn all_state_files_are_written_again_after_their_folder_was_removed() {
+        let root = TempDir::new().unwrap();
+        let folder = root.path().join("cache");
+        let path = folder.join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(path.clone());
+        let row = history
+            .enqueue_build("project".into(), "build".into(), 0, 1, Some("owner".into()))
+            .unwrap();
+        let record = || {
+            history
+                .record(make_build_record(history.next_id()))
+                .unwrap()
+        };
+        record().await.unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        // Ends before anyone has noticed, and starts a history file of its own.
+        record().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+
+        history.rewrite_files();
+
+        assert!(!history.ownership_failed());
+        for extension in [
+            "jsonl",
+            "ownership.json",
+            "footprints.json",
+            "live_checkouts.json",
+        ] {
+            assert!(path.with_extension(extension).is_file(), "{extension}");
+        }
+        drop(history);
+        let recovered = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(recovered.queued_build(row.id).is_some());
+        assert_eq!(recovered.recent(10).len(), 2);
     }
 
     #[test]

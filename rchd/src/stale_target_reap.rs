@@ -341,6 +341,45 @@ fn audit_scratch_sweep(
     }))
 }
 
+/// Log every released claim, and every old one that has to stay: it keeps
+/// builds out of its folder until somebody looks. Returns how many went.
+fn audit_claim_release(worker_id: &WorkerId, result: &CommandResult) -> anyhow::Result<usize> {
+    let (status, claims) = stale_target_reap::parse_gc_claim_reports(&result.stdout);
+    let mut released = 0;
+    for claim in &claims {
+        if claim.verdict == "released" {
+            released += 1;
+            info!(
+                worker = %worker_id,
+                age_minutes = claim.age_minutes,
+                path = %claim.path,
+                "Released an abandoned removal claim"
+            );
+        } else if claim.reason != "young" {
+            info!(
+                worker = %worker_id,
+                age_minutes = claim.age_minutes,
+                reason = %claim.reason,
+                path = %claim.path,
+                "Kept an old removal claim"
+            );
+        }
+    }
+    anyhow::ensure!(
+        result.success(),
+        "claim release exited with code {}: {}",
+        result.exit_code,
+        result.stderr.trim()
+    );
+    let status =
+        status.ok_or_else(|| anyhow::anyhow!("claim release did not report its status"))?;
+    // Another dispatcher can hold the registry lock; the next cycle tries again.
+    if !matches!(status.as_str(), "ok" | "none" | "busy") {
+        warn!(worker = %worker_id, %status, "Old removal claims could not be checked");
+    }
+    Ok(released)
+}
+
 /// Extend a configured root set only after the complete successful worker
 /// reply has passed the shared wire and path validation. A failed command's
 /// stdout cannot grant supplemental scan scope, even if it contains valid JSON.
@@ -521,6 +560,12 @@ impl StaleTargetReaper {
             return stats;
         }
 
+        // First, so that the sweeps below can also remove a folder it sets free.
+        if let Err(e) = self.release_abandoned_claims(worker_state).await {
+            warn!(worker = %worker_id, error = %e, "Release of abandoned removal claims failed");
+            stats.errors += 1;
+        }
+
         match self.sweep_worker(worker_state, idle_minutes).await {
             Ok(metrics) => {
                 stats.workers_swept += 1;
@@ -568,6 +613,29 @@ impl StaleTargetReaper {
         }
 
         stats
+    }
+
+    /// Release the claims that interrupted removals left on one worker more than
+    /// six hours ago (bd-mxp3v). Each keeps every build out of its folder, and
+    /// until now only `rch gc --apply` released them.
+    async fn release_abandoned_claims(&self, worker_state: &WorkerState) -> anyhow::Result<()> {
+        let mut admission = worker_state
+            .background_probe()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
+        let config = worker_state.config.read().await.clone();
+        if ensure_posix_gc_worker(&config).is_err() || self.scan_roots_for(Some(&config)).is_err() {
+            // `sweep_worker` runs next and reports either one, without a
+            // connection: a worker that no sweep can clean, or invalid roots.
+            return Ok(());
+        }
+        let command = stale_target_reap::abandoned_gc_claims_sweep_command();
+        let result = admission
+            .run(self.run_remote(&config, &deprioritized(&command)))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("claim release cancelled by worker state change"))??;
+        audit_claim_release(&config.id, &result)?;
+        Ok(())
     }
 
     /// Remove the temp folders of builds that ended more than 24 hours ago from
@@ -1564,6 +1632,89 @@ mod tests {
         }
         assert_eq!((metrics.removed, entry.exists()), (1, false), "{result:?}");
         assert!(metrics.freed_bytes >= 8192, "{metrics:?}");
+    }
+
+    /// bd-mxp3v: the periodic release, as rchd sends it, run by the real worker.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_releases_an_old_removal_claim_and_locks_nothing_for_a_young_one() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        // Both folders are private on a worker, and the reserve insists on it;
+        // tempdir() follows the umask.
+        let registry = base.join("rch-source-authority-locks/claims-v1");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&registry)
+            .unwrap();
+        let folder = base.join("a-folder-no-process-uses");
+        let record = format!("{}\n", folder.display());
+        let digest = Sha256::digest(record.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let name = format!("fc-00000000-0000-4000-8000-000000000001.{digest}.claim");
+        let claim = registry.join(&name);
+        std::fs::write(&claim, record).unwrap();
+        let command = stale_target_reap::abandoned_gc_claims_sweep_command_with_registry(
+            registry.to_str().unwrap(),
+            360,
+        );
+        let sweep = || {
+            let output = run_sweep(&deprioritized(&command), &base);
+            let result = CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 10,
+            };
+            let released = audit_claim_release(&WorkerId::new("test"), &result);
+            (released.expect("a complete report"), result)
+        };
+
+        let (released, result) = sweep();
+        assert_eq!((released, claim.is_file()), (0, true), "{result:?}");
+        assert!(!registry.join("metadata.lock").exists(), "{result:?}");
+
+        std::fs::File::options()
+            .write(true)
+            .open(&claim)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 3600))
+            .unwrap();
+        let (released, result) = sweep();
+        assert_eq!((released, claim.exists()), (1, false), "{result:?}");
+        assert!(registry.join("released").join(name).is_file());
+        assert!(registry.join("metadata.lock").exists(), "the lock's name");
+    }
+
+    #[test]
+    fn claim_release_needs_a_status_and_reports_a_failed_command() {
+        let audit = |exit_code, stdout: &str| {
+            audit_claim_release(
+                &WorkerId::new("test"),
+                &CommandResult {
+                    exit_code,
+                    stdout: stdout.to_string(),
+                    stderr: "no space left".to_string(),
+                    duration_ms: 10,
+                },
+            )
+        };
+        let report = "RCH_GC_CLAIMS ok\n\
+                      RCH_GC_CLAIM released abandoned 400 fc-a.b.claim /data/a\n\
+                      RCH_GC_CLAIM keep live-process 500 fc-c.d.claim /data/c\n\
+                      RCH_GC_CLAIM keep young 5 fc-e.f.claim /data/e\n";
+        assert_eq!(audit(0, report).unwrap(), 1);
+        assert_eq!(audit(0, "RCH_GC_CLAIMS busy\n").unwrap(), 0);
+        let failed = audit(1, report).unwrap_err().to_string();
+        assert!(failed.contains("code 1: no space left"), "{failed}");
+        let silent = audit(0, "").unwrap_err().to_string();
+        assert!(silent.contains("status"), "{silent}");
     }
 
     #[test]

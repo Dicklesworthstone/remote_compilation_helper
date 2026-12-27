@@ -561,12 +561,20 @@ impl Registry {
             .checked_add(self.lock_timeout)
             .ok_or_else(|| Failure::unavailable("worker reservation lock deadline overflow"))?;
         self.check()?;
-        let descriptor = rustix::fs::openat(
-            &self.descriptor,
-            "lock",
-            FILE_FLAGS | OFlags::RDWR | OFlags::CREATE,
-            Mode::from_raw_mode(0o600),
-        )
+        let open = || {
+            rustix::fs::openat(
+                &self.descriptor,
+                "lock",
+                FILE_FLAGS | OFlags::RDWR | OFlags::CREATE,
+                Mode::from_raw_mode(0o600),
+            )
+        };
+        let descriptor = match open() {
+            // macOS says "not found" to one of two builds that create the file
+            // at the same moment. The file is there after that.
+            Err(Errno::NOENT) => open(),
+            opened => opened,
+        }
         .map_err(io::Error::from)?;
         let identity = rustix::fs::fstat(&descriptor).map_err(io::Error::from)?;
         private_regular(&identity)?;

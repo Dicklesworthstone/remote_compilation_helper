@@ -1820,7 +1820,8 @@ async fn probe_capabilities(
         capabilities.load_avg_15 = Some(load15);
     }
     let (canonical_root, alias_root) = resolved_topology_roots();
-    let (disk, mounts) = probe_disk_space(&canonical_root, &alias_root);
+    let (disk, mounts, warning) = probe_disk_space(&canonical_root, &alias_root);
+    capabilities.probe_warnings.extend(warning);
     capabilities.disk_mounts_v1 = mounts;
     if let Some((free_gb, total_gb)) = disk.tightest {
         capabilities.disk_free_gb = Some(free_gb);
@@ -1942,8 +1943,9 @@ async fn probe_rustup_inventory() -> (Vec<String>, Vec<String>, Vec<String>) {
 const INVENTORY_CACHE_LIMIT: usize = 2 * 1024 * 1024;
 const INVENTORY_FRESH_MS: i64 = 300_000;
 const INVENTORY_FAILURE_MS: i64 = 5_000;
-/// The lock holder may be mid-scan (up to the scan budget) and fsyncs under the lock;
-/// on a saturated disk a 1s wait made concurrent health checks report no runtime.
+/// The lock holder may be mid-scan (up to the scan budget), and on a saturated disk
+/// even its reads and writes are slow; a 1s wait made concurrent health checks
+/// report no runtime.
 const INVENTORY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const INVENTORY_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -2187,17 +2189,32 @@ async fn lock_inventory_cache(
     }
 }
 
-fn write_inventory_cache(file: &mut std::fs::File, cache: &RustupInventoryCache) -> Result<()> {
+/// Keep the inventory for the next report, unless the file already holds it.
+/// `stored` is what the file holds.
+///
+/// The file is not synced: the reports to all dispatchers wait for its lock,
+/// and on a stalling disk each sync held that lock for seconds, until other
+/// reports gave up and listed no toolchain (bd-ivsyn). It is only a cache.
+/// After a crash a damaged file is scanned again, and no entry is used for
+/// longer than [`INVENTORY_FRESH_MS`].
+fn write_inventory_cache(
+    file: &mut std::fs::File,
+    cache: &RustupInventoryCache,
+    stored: &mut Vec<u8>,
+) -> Result<()> {
     use std::io::{Seek, Write};
     let bytes = serde_json::to_vec(cache)?;
     anyhow::ensure!(
         bytes.len() <= INVENTORY_CACHE_LIMIT,
         "inventory cache exceeds byte limit"
     );
+    if bytes == *stored {
+        return Ok(());
+    }
     file.rewind()?;
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;
-    file.sync_data()?;
+    *stored = bytes;
     Ok(())
 }
 
@@ -2334,7 +2351,7 @@ async fn cached_rustup_inventory(
                 == *generation,
             "rustup installation changed during inventory scan"
         );
-        write_inventory_cache(&mut file, &cache)?;
+        write_inventory_cache(&mut file, &cache, &mut bytes)?;
     }
     anyhow::ensure!(
         inventory_fingerprint(executable, home, environment)? == fingerprint,
@@ -2344,7 +2361,7 @@ async fn cached_rustup_inventory(
         inventory_toolchain_fingerprints(home)? == generations,
         "rustup toolchains changed during inventory read/scan"
     );
-    write_inventory_cache(&mut file, &cache)?;
+    write_inventory_cache(&mut file, &cache, &mut bytes)?;
     let mut components = Vec::new();
     let mut warnings = cache.list_error.into_iter().collect::<Vec<_>>();
     for toolchain in &cache.toolchains {
@@ -3255,6 +3272,60 @@ esac
             11,
             "channel manifest participates in invalidation"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_inventory_is_not_written_again() {
+        let fixture = Fixture::new();
+        let initial = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let backdate = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&fixture.cache)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        };
+        let written = || {
+            std::fs::metadata(&fixture.cache)
+                .unwrap()
+                .modified()
+                .unwrap()
+                != long_ago
+        };
+
+        backdate();
+        assert!(!written());
+        let stored = std::fs::read(&fixture.cache).unwrap();
+        for _ in 0..3 {
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), initial);
+        }
+        assert!(!written(), "a report without news wrote the cache");
+        assert_eq!(std::fs::read(&fixture.cache).unwrap(), stored);
+
+        // A change is kept, and so is a list that has become shorter.
+        std::fs::write(
+            fixture.home.join("toolchains/tc-b/lib/rustlib/components"),
+            b"clippy-test-host\n",
+        )
+        .unwrap();
+        let changed = fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap();
+        assert_eq!(changed.1.len(), 5);
+        assert!(written(), "a changed inventory was not kept");
+        let commands = fixture.command_count();
+        assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+        assert_eq!(fixture.command_count(), commands, "the kept list is used");
+
+        // A damaged file, as a crash can leave it, is scanned again and replaced.
+        for damaged in [vec![0; stored.len()], stored[..stored.len() / 2].to_vec()] {
+            std::fs::write(&fixture.cache, &damaged).unwrap();
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+            assert_ne!(std::fs::read(&fixture.cache).unwrap(), damaged);
+            let commands = fixture.command_count();
+            assert_eq!(fixture.probe(INVENTORY_SCAN_BUDGET).await.unwrap(), changed);
+            assert_eq!(fixture.command_count(), commands, "the new file is whole");
+        }
     }
 
     #[tokio::test]
@@ -4221,13 +4292,27 @@ fn probe_load_average() -> Option<(f64, f64, f64)> {
 /// size "how many concurrent builds fit?". Otherwise a nearly empty 16 GB
 /// tmpfs whose free ratio sits just below a roomy data disk's derates a worker
 /// with terabytes free to zero slots.
+///
+/// The third value is a warning about `/tmp` for the report.
 fn probe_disk_space(
     canonical: &std::path::Path,
     alias: &std::path::Path,
-) -> (DiskSamples, WorkerDiskMounts) {
+) -> (DiskSamples, WorkerDiskMounts, Option<String>) {
     use std::path::Path;
     let roots = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
     let tmp = probe_disk_space_for(Path::new("/tmp"));
+    #[cfg(target_os = "linux")]
+    let (tmp, warning) = match tmp {
+        Some(reading) => {
+            let (reading, warning) = withhold_refused_room(reading, || {
+                reserve_unnamed(Path::new("/tmp"), TEMP_ROOM_CHECK_BYTES)
+            });
+            (Some(reading), warning)
+        }
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let warning = None;
     let build_samples = roots.each_ref().map(|root| root.as_ref().map(|r| r.space));
     let disk = summarize_disk_samples(&build_samples, tmp.as_ref().map(|r| r.space));
     // The reducer keeps the first project root on ties, including identical
@@ -4242,7 +4327,56 @@ fn probe_disk_space(
         tmp: tmp.and_then(|r| r.mount),
         staging: None,
     };
-    (disk, mounts)
+    (disk, mounts, warning)
+}
+
+/// Room that a report checks for in a `/tmp` kept in memory.
+#[cfg(target_os = "linux")]
+const TEMP_ROOM_CHECK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `df` shows what is free on a memory disk, not what this user may still
+/// write there: systemd limits every user of a tmpfs `/tmp` to 80 % of it. A
+/// worker at that limit kept getting builds, and each one was transferred
+/// before its receipt was refused (bd-tq80u). When a small reservation is
+/// refused for want of room, report none as free. Any other error keeps the
+/// reading, and only memory disks are tried: on a drive the reservation could
+/// wait for a stalled device.
+#[cfg(target_os = "linux")]
+fn withhold_refused_room(
+    mut reading: DiskReading,
+    reserve: impl FnOnce() -> rustix::io::Result<()>,
+) -> (DiskReading, Option<String>) {
+    use rustix::io::Errno;
+
+    let in_memory = reading
+        .mount
+        .as_ref()
+        .is_some_and(|mount| mount.fs_type.as_deref() == Some("tmpfs"));
+    let reason = match in_memory.then(reserve) {
+        Some(Err(Errno::DQUOT)) => "this user's limit there is used up",
+        Some(Err(Errno::NOSPC)) => "the memory disk has no room left",
+        _ => return (reading, None),
+    };
+    let shown = std::mem::replace(&mut reading.space.0, 0.0);
+    let warning = format!(
+        "nothing can be written to /tmp: {reason}, although df shows {shown:.1} GB free; \
+         builds stay away until files there are removed"
+    );
+    (reading, Some(warning))
+}
+
+/// Reserve `bytes` in a file without a name. The kernel takes the room back
+/// when the file is closed, so even a killed probe leaves nothing behind.
+#[cfg(target_os = "linux")]
+fn reserve_unnamed(folder: &std::path::Path, bytes: u64) -> rustix::io::Result<()> {
+    use rustix::fs::{FallocateFlags, Mode, OFlags};
+
+    let file = rustix::fs::open(
+        folder,
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::fallocate(&file, FallocateFlags::empty(), 0, bytes)
 }
 
 /// `(free_gb, total_gb)` disk samples reported by the capabilities probe.
@@ -5248,12 +5382,63 @@ mod tests {
     #[test]
     fn disk_mount_probe_reads_real_filesystems() {
         let root = std::path::Path::new("/");
-        let (samples, mounts) = probe_disk_space(root, root);
+        let (samples, mounts, _) = probe_disk_space(root, root);
         assert!(samples.tmp.is_some() && samples.build.is_some());
         assert_eq!(mounts.projects.unwrap().mount_point, "/");
         let tmp = mounts.tmp.unwrap();
         let resolved = std::path::Path::new("/tmp").canonicalize().unwrap();
         assert!(resolved.starts_with(&tmp.mount_point));
+    }
+
+    /// hz2 on 2026-12-26: 3.1 GiB free for `df`, none for the user (bd-tq80u).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_temp_folder_at_the_users_limit_reports_no_free_space() {
+        use rustix::io::Errno;
+
+        let read = |kind: &str| {
+            let row = format!(
+                "Type 1K-blocks Used Avail Use% Mounted on\n{kind} 16039144 12831312 3207832 80% /tmp\n"
+            );
+            parse_df_kb(&row, true).unwrap()
+        };
+        let shown = read("tmpfs").space;
+        for refusal in [Errno::DQUOT, Errno::NOSPC] {
+            let (reading, warning) = withhold_refused_room(read("tmpfs"), || Err(refusal));
+            assert_eq!(reading.space, (0.0, shown.1), "{refusal:?}");
+            assert_eq!(reading.mount.unwrap().mount_point, "/tmp");
+            assert!(warning.unwrap().contains("df shows 3.1 GB free"));
+        }
+        // A worker with room, and one where the check itself does not work.
+        for answer in [Ok(()), Err(Errno::OPNOTSUPP), Err(Errno::ACCESS)] {
+            let (reading, warning) = withhold_refused_room(read("tmpfs"), || answer);
+            assert_eq!((reading.space, warning), (shown, None), "{answer:?}");
+        }
+        // A drive is never asked: the reservation could wait for it.
+        let (reading, warning) = withhold_refused_room(read("ext4"), || panic!("asked a drive"));
+        assert_eq!((reading.space, warning), (shown, None));
+    }
+
+    /// The kernel refuses at once what is larger than the whole memory disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_memory_disk_refuses_a_reservation_larger_than_itself() {
+        let folder = std::path::Path::new("/dev/shm");
+        let Some(reading) = probe_disk_space_for(folder) else {
+            println!("SKIP: no /dev/shm here");
+            return;
+        };
+        let size = rustix::fs::statvfs(folder).unwrap();
+        let bytes = size.f_blocks * size.f_frsize;
+        let kind = reading.mount.as_ref().and_then(|m| m.fs_type.clone());
+        if kind.as_deref() != Some("tmpfs") || bytes == 0 {
+            println!("SKIP: /dev/shm is no memory disk with a size");
+            return;
+        }
+        let (reading, warning) =
+            withhold_refused_room(reading, || reserve_unnamed(folder, bytes + size.f_frsize));
+        assert_eq!(reading.space.0, 0.0);
+        assert!(warning.unwrap().contains("no room left"));
     }
 
     #[cfg(target_os = "linux")]

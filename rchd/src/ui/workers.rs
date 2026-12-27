@@ -105,6 +105,8 @@ pub struct WorkerStatusPanel {
     last_refresh: Instant,
     last_summary: Instant,
     last_statuses: HashMap<String, WorkerStatus>,
+    /// A worker's status changed after the last plain table was printed.
+    table_outdated: bool,
     verbose: bool,
     debug_routing: bool,
 }
@@ -132,6 +134,7 @@ impl WorkerStatusPanel {
             last_refresh: last,
             last_summary: last,
             last_statuses: HashMap::new(),
+            table_outdated: true,
             verbose: verbose_from_env(),
             debug_routing: debug_routing_enabled(),
         }
@@ -208,13 +211,17 @@ impl WorkerStatusPanel {
             self.last_summary = now;
         }
 
+        // Without rich output the lines usually end up in a log, where the same
+        // table every refresh only takes up space (bd-vg4tj).
+        self.table_outdated |= !changes.is_empty();
         let refresh_due = now.duration_since(self.last_refresh) >= self.refresh_interval;
         let render_table = refresh_due && self.ctx.supports_rich();
-        if refresh_due && !self.ctx.supports_rich() {
+        if render_table {
+            self.last_refresh = now;
+        } else if refresh_due && (self.table_outdated || self.verbose) {
             lines.extend(self.render_table_plain(snapshot));
             self.last_refresh = now;
-        } else if refresh_due {
-            self.last_refresh = now;
+            self.table_outdated = false;
         }
 
         if self.ctx.is_machine() {
@@ -629,6 +636,54 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("HEALTHY -> DOWN"))
         );
+    }
+
+    #[test]
+    fn a_plain_table_is_repeated_only_after_a_status_change_or_when_verbose() {
+        let _guard = test_guard!();
+        let worker =
+            |status, used| vec![WorkerSnapshot::new("w1", status, used, 4, 50.0, Vec::new())];
+        for verbose in [false, true] {
+            let mut panel =
+                WorkerStatusPanel::with_context(OutputContext::Plain).with_verbose(verbose);
+            // Every update is due.
+            panel.refresh_interval = Duration::ZERO;
+            for (step, snapshot, changed) in [
+                ("start", worker(WorkerStatus::Healthy, 0), true),
+                ("nothing new", worker(WorkerStatus::Healthy, 0), false),
+                ("a job started", worker(WorkerStatus::Healthy, 1), false),
+                (
+                    "the worker is gone",
+                    worker(WorkerStatus::Unreachable, 0),
+                    true,
+                ),
+                ("still gone", worker(WorkerStatus::Unreachable, 0), false),
+            ] {
+                let lines = panel.render_update(&snapshot, 0).lines;
+                let has = |text: &str| lines.iter().any(|line| line.contains(text));
+                assert_eq!(has("Slots"), changed || verbose, "{step}: {lines:?}");
+                assert!(has("[WORKERS]"), "{step}: {lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_change_between_two_refreshes_reaches_the_next_plain_table() {
+        let _guard = test_guard!();
+        let worker = |status| vec![WorkerSnapshot::new("w1", status, 0, 4, 50.0, Vec::new())];
+        let table = |panel: &mut WorkerStatusPanel, status| {
+            let lines = panel.render_update(&worker(status), 0).lines;
+            lines.iter().any(|line| line.contains("Slots"))
+        };
+        let mut panel = WorkerStatusPanel::with_context(OutputContext::Plain).with_verbose(false);
+        panel.refresh_interval = Duration::ZERO;
+        assert!(table(&mut panel, WorkerStatus::Healthy));
+        // The change comes too early for another table, so the next one shows it.
+        panel.refresh_interval = Duration::from_secs(3600);
+        assert!(!table(&mut panel, WorkerStatus::Unreachable));
+        panel.refresh_interval = Duration::ZERO;
+        assert!(table(&mut panel, WorkerStatus::Unreachable));
+        assert!(!table(&mut panel, WorkerStatus::Unreachable));
     }
 
     // WorkerSnapshot tests

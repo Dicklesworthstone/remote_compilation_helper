@@ -326,18 +326,20 @@ fn stale_fixture_left_by_a_killed_run_is_made_readable_again() {
 fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     let fixture = Fixture::new();
     let probe_with = |tmpdir: &Path| {
-        let output = Command::new(WORKER)
-            .args(["capabilities", "--staging-root"])
-            .arg(fixture.root.join("future-staging"))
-            .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
-            .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
-            .env(REGISTRY_ENV, &fixture.registry)
-            // The shared Cargo cache lies in the worker's own `$TMPDIR`.
-            .env("TMPDIR", tmpdir)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let caps: rch_common::WorkerCapabilities = serde_json::from_slice(&output.stdout).unwrap();
+        let caps = timely_report(|| {
+            let output = Command::new(WORKER)
+                .args(["capabilities", "--staging-root"])
+                .arg(fixture.root.join("future-staging"))
+                .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
+                .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
+                .env(REGISTRY_ENV, &fixture.registry)
+                // The shared Cargo cache lies in the worker's own `$TMPDIR`.
+                .env("TMPDIR", tmpdir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        });
         assert!(caps.measured_build_disk_gb().is_some(), "{caps:?}");
         assert!(
             !caps
@@ -1826,22 +1828,73 @@ fn held_room_is_refused_like_a_build_and_ends_with_its_client() {
     Holder::start(&fixture, 0, all).answered("_HOLD:");
 }
 
+/// Asks for a report again, up to ten times, while it says that the worker did
+/// not get through its ledger in time. A busy machine misses that limit now
+/// and then (bd-w6prb). The caller still judges every other gap in a report.
+#[cfg(debug_assertions)]
+fn timely_report(
+    mut ask: impl FnMut() -> rch_common::WorkerCapabilities,
+) -> rch_common::WorkerCapabilities {
+    for _ in 1..10 {
+        let caps = ask();
+        if !caps
+            .probe_warnings
+            .iter()
+            .any(|w| w.contains("worker disk ledger probe deadline"))
+        {
+            return caps;
+        }
+        eprintln!("the worker read its ledger too slowly, asking again");
+    }
+    ask()
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn only_a_late_ledger_read_is_asked_for_again() {
+    let report = |warning: &str| -> rch_common::WorkerCapabilities {
+        serde_json::from_value(json!({ "probe_warnings": [warning] })).unwrap()
+    };
+    let late = "build disk reservations unavailable: monitor_unavailable: \
+                worker disk ledger probe deadline";
+    let broken = "build disk reservations unavailable: monitor_unavailable: damaged ledger";
+    for (first, asked) in [(late, 2), (broken, 1)] {
+        let mut answers = [first, broken].into_iter();
+        let mut count = 0;
+        let caps = timely_report(|| {
+            count += 1;
+            report(answers.next().unwrap())
+        });
+        assert_eq!(caps.probe_warnings, [broken]);
+        assert_eq!(count, asked, "{first}");
+    }
+    let mut count = 0;
+    let caps = timely_report(|| {
+        count += 1;
+        report(late)
+    });
+    assert_eq!(caps.probe_warnings, [late], "a worker that is always late");
+    assert_eq!(count, 10);
+}
+
 /// The worker's report, with the fixture's folder as its home.
 #[cfg(debug_assertions)]
 fn capabilities(fixture: &Fixture) -> rch_common::WorkerCapabilities {
-    let output = Command::new(WORKER)
-        .arg("capabilities")
-        .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
-        .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
-        .env(REGISTRY_ENV, &fixture.registry)
-        // Out of reach of rustup, which would fill this empty home.
-        .env("HOME", &fixture.root)
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(&fixture.root)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
+    timely_report(|| {
+        let output = Command::new(WORKER)
+            .arg("capabilities")
+            .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
+            .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
+            .env(REGISTRY_ENV, &fixture.registry)
+            // Out of reach of rustup, which would fill this empty home.
+            .env("HOME", &fixture.root)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&fixture.root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    })
 }
 
 /// bd-xehux.2. Each letter advances that dispatcher by one barrier: probe,
@@ -2050,7 +2103,48 @@ mod two_dispatchers {
         );
     }
 
+    /// Whether the disk's free space left the range in which `model` decides
+    /// like this experiment: one request fits from 30 units, both from 55.
+    fn left_margin(tight: bool, unit: u64, seen: impl IntoIterator<Item = u64>) -> bool {
+        let margin = if tight {
+            30 * unit..55 * unit
+        } else {
+            55 * unit..u64::MAX
+        };
+        seen.into_iter().any(|free| !margin.contains(&free))
+    }
+
+    #[test]
+    fn the_margin_is_where_the_decisions_stay_the_same() {
+        for (tight, usual) in [(true, 54), (false, 55)] {
+            for free in 20..80 {
+                let same = schedules().all(|order| {
+                    model(order, free * GIB, false) == model(order, usual * GIB, false)
+                });
+                assert_eq!(
+                    left_margin(tight, GIB, [free * GIB]),
+                    !same,
+                    "{free} {tight}"
+                );
+            }
+        }
+        // One look outside is enough, wherever it falls in the run.
+        assert!(!left_margin(true, GIB, [44 * GIB, 44 * GIB, 45 * GIB]));
+        assert!(left_margin(true, GIB, [44 * GIB, 56 * GIB, 44 * GIB]));
+    }
+
+    /// Runs one order. Other work on this disk, such as a cleanup, can move the
+    /// free space so far that the other decision is the right one (bd-w6prb).
     fn run_order(order: [usize; 6], tight: bool) {
+        assert!(
+            (0..4).any(|_| decides_as_expected(order, tight)),
+            "other work moved this disk's free space in every try"
+        );
+    }
+
+    /// Panics on a wrong decision, unless the free space left the margin: then
+    /// the budgets no longer fit the disk and the answer is `false`.
+    fn decides_as_expected(order: [usize; 6], tight: bool) -> bool {
         let schedule: String = order.map(|i| ['A', 'B'][i]).into_iter().collect();
         let mut clients = [Fixture::new(), Fixture::new()];
         clients[1].registry = clients[0].registry.clone();
@@ -2126,11 +2220,23 @@ mod two_dispatchers {
                 "probes":snapshots, "upload_bytes":bytes, "launch":actual.launch,
                 "admission_refused_free":refused_at, "live":live})
         );
-        assert_eq!(actual, expected, "{schedule} live={live:?}");
+        let seen = snapshots
+            .iter()
+            .map(|row| row.free_bytes)
+            .chain(refused_at.into_iter().flatten())
+            .chain([live.free_bytes]);
+        let moved = actual != expected && left_margin(tight, unit, seen);
+        if !moved {
+            assert_eq!(actual, expected, "{schedule} live={live:?}");
+        }
         for (i, child) in running.into_iter().enumerate() {
             if let Some(child) = child {
                 release(&clients[i], child);
             }
+        }
+        if moved {
+            eprintln!("{schedule}: other work moved the free space, deciding again");
+            return false;
         }
         let released = probe(&clients[0]);
         assert_eq!(released.reserved_bytes + released.written_bytes, 0);
@@ -2162,6 +2268,7 @@ mod two_dispatchers {
                 "retry_bytes":retry_bytes, "wait_ms":wait_ms, "elapsed_ms":started.elapsed().as_millis()})
         );
         check_progress(&expected, &actual, completed).unwrap();
+        true
     }
 
     #[test]

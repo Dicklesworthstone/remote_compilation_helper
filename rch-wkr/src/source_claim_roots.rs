@@ -458,19 +458,27 @@ mod unix {
         let Some(registry) = optional_directory(&parent, name)? else {
             return Ok(());
         };
-        let lock = rustix::fs::openat(&registry, "metadata.lock", FILE_FLAGS, Mode::empty())
-            .context("open source-claim inventory metadata lock")?;
-        let lock_before = rustix::fs::fstat(&lock)?;
-        private(&lock_before, false)?;
-        ensure!(
-            lock_before.st_nlink == 1,
-            "source-claim metadata lock has aliases"
-        );
-        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared) {
-            Ok(()) => {}
-            Err(Errno::WOULDBLOCK) => return Err(RegistryBusy("metadata lock is busy").into()),
-            Err(error) => return Err(error).context("lock source-claim inventory metadata"),
-        }
+        let lock = match rustix::fs::openat(&registry, "metadata.lock", FILE_FLAGS, Mode::empty()) {
+            Ok(lock) => {
+                let info = rustix::fs::fstat(&lock)?;
+                private(&info, false)?;
+                ensure!(info.st_nlink == 1, "source-claim metadata lock has aliases");
+                match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared) {
+                    Ok(()) => Some((lock, info)),
+                    Err(Errno::WOULDBLOCK) => {
+                        return Err(RegistryBusy("metadata lock is busy").into());
+                    }
+                    Err(error) => {
+                        return Err(error).context("lock source-claim inventory metadata");
+                    }
+                }
+            }
+            // The system empties /tmp of files that nobody touched for days and
+            // leaves the folders. One old registry there without its lock hid
+            // every recorded project of the worker (bd-lvebw).
+            Err(Errno::NOENT) => None,
+            Err(error) => return Err(error).context("open source-claim inventory metadata lock"),
+        };
         verify_directory(&parent, name, &registry)?;
         scan_directory(&registry, Path::new(path), roots, budget, after_read)?;
         for child in ["released", "cancelled"] {
@@ -495,7 +503,17 @@ mod unix {
             same_inode(&named_parent, &rustix::fs::fstat(&parent)?),
             "source-claim inventory parent changed"
         );
-        let named_lock = rustix::fs::statat(&registry, "metadata.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+        let named_lock = rustix::fs::statat(&registry, "metadata.lock", AtFlags::SYMLINK_NOFOLLOW);
+        let Some((_held, lock_before)) = lock else {
+            // A build creates the lock before it writes a claim. While there is
+            // still none, nothing was written during the scan.
+            return match named_lock {
+                Err(Errno::NOENT) => Ok(()),
+                Ok(_) => Err(RegistryBusy("metadata lock is new").into()),
+                Err(error) => Err(error).context("inspect source-claim inventory metadata lock"),
+            };
+        };
+        let named_lock = named_lock?;
         // A build opens the lock for writing before it waits for it, and that
         // moves the file's times. Only another file under this name would mean
         // that our lock keeps nobody out.
@@ -1084,6 +1102,58 @@ mod unix {
             expected.sort();
             assert_eq!(roots, expected);
             assert!(paths.iter().all(|path| path.is_dir()));
+        }
+
+        /// bd-lvebw: the system's cleaner for /tmp took the lock file of an old
+        /// registry and left its folders. The worker then lost every recorded
+        /// project, sweep after sweep.
+        #[test]
+        fn a_registry_without_its_lock_file_is_still_read() {
+            let current = Fixture::new();
+            current.claim("released", "ab01", &[&current.source]);
+            let old = Fixture::new();
+            let lock = old.registry.join("metadata.lock");
+            fs::remove_file(&lock).unwrap();
+            let both = || {
+                let registries = [&current, &old].map(|fixture| fixture.registry.to_str().unwrap());
+                inventory(&registries).unwrap().roots
+            };
+            assert_eq!(both(), [current.source.to_str().unwrap()]);
+            assert!(!lock.exists(), "a reader creates nothing");
+
+            // Its records count as before, and a damaged one is still refused.
+            let record = old.claim("released", "ab02", &[&old.source]);
+            let mut expected =
+                [&current, &old].map(|fixture| fixture.source.to_str().unwrap().to_owned());
+            expected.sort();
+            assert_eq!(both(), expected);
+            let content = fs::read(&record).unwrap();
+            fs::write(&record, "/another/root\n").unwrap();
+            let error = old.inventory().unwrap_err();
+            assert!(format!("{error:#}").contains("digest mismatch"));
+            fs::write(&record, content).unwrap();
+
+            // A build that starts during the scan creates the lock first, and
+            // what it writes then could be missing from this scan.
+            let mut scans = 0;
+            let roots = settled(Duration::from_secs(60), || {
+                scans += 1;
+                let first = scans == 1;
+                old.scan(|_| {
+                    if first {
+                        fs::write(&lock, []).unwrap();
+                        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                })
+            })
+            .unwrap()
+            .roots;
+            assert_eq!((scans, roots), (2, vec![old.source.display().to_string()]));
+
+            // Something else under the lock's name is no missing lock.
+            fs::rename(&lock, old.registry.join("elsewhere")).unwrap();
+            symlink(old.registry.join("elsewhere"), &lock).unwrap();
+            assert!(old.inventory().is_err());
         }
 
         #[test]

@@ -161,13 +161,27 @@ fn parse_prune_age(value: &str) -> std::result::Result<std::time::Duration, Stri
     Ok(std::time::Duration::from_secs(seconds))
 }
 
-pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
+/// `all` belongs to the plain listing, which has no action.
+pub async fn run(action: Option<JobsAction>, all: bool, ctx: &OutputContext) -> Result<()> {
     #[cfg(unix)]
     {
-        if let Some(JobsAction::Recover {
+        let Some(action) = action else {
+            let directory = default_job_lease_directory();
+            let listing = if all {
+                read_job_listing(&directory)
+            } else {
+                read_recent_jobs(&directory, crate::hook::unix_ms_now())
+            };
+            return emit_job_history(ctx, "jobs", &listing.map_err(manual_journal_error)?);
+        };
+        anyhow::ensure!(
+            !all,
+            "`--all` lists every job; use it as `rch jobs --all`, without another subcommand"
+        );
+        if let JobsAction::Recover {
             daemon_managed: Some(can_disable_background),
             ..
-        }) = &action
+        } = &action
         {
             return run_daemon_managed_recovery(*can_disable_background, run_unix(action, ctx))
                 .await;
@@ -176,7 +190,7 @@ pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> 
     }
     #[cfg(not(unix))]
     {
-        let _ = (action, ctx);
+        let _ = (action, all, ctx);
         anyhow::bail!("durable jobs require Unix daemon IPC")
     }
 }
@@ -1277,6 +1291,55 @@ fn listing_fields(jobs: Vec<Value>, errors: Vec<Value>) -> serde_json::Map<Strin
 }
 
 #[cfg(unix)]
+fn is_settled(lease: &DurableJobLease) -> bool {
+    lease.state.is_terminal() && lease.terminal_acknowledged
+}
+
+/// How long after its last sign of life `rch jobs` still lists a settled job.
+#[cfg(unix)]
+const SETTLED_JOBS_LISTED: Duration = Duration::from_hours(24);
+
+#[cfg(unix)]
+fn listed_job(lease: &DurableJobLease) -> Value {
+    let presence = owner_presence(lease);
+    json!({
+        "lease": lease,
+        "wrapper_alive": presence == OwnerPresence::Live,
+        "owner_presence": presence_label(presence),
+    })
+}
+
+/// The jobs somebody may still ask about: every job that is not settled, and
+/// the settled ones of the last day. A dispatcher keeps every journal, and a
+/// recovery recipe repeats its project's whole exclude list: listing them all
+/// printed 870 MB on the owner's Mac. The report counts what it leaves out.
+#[cfg(unix)]
+fn read_recent_jobs(directory: &std::path::Path, now_unix_ms: u64) -> Result<Value> {
+    let window = u64::try_from(SETTLED_JOBS_LISTED.as_millis())?;
+    let mut jobs = Vec::new();
+    let mut older = 0_usize;
+    let mut snapshots = 0_usize;
+    let errors = visit_job_journals(
+        directory,
+        |mut lease| {
+            if is_settled(&lease) && now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) > window {
+                older += 1;
+                return;
+            }
+            let has_recovery = lease.recovery.take().is_some();
+            let mut job = listed_job(&lease);
+            job["has_recovery"] = has_recovery.into();
+            jobs.push(job);
+        },
+        |_, _| snapshots += 1,
+    )?;
+    let mut report = listing_fields(jobs, errors);
+    report.insert("older_settled_count".into(), older.into());
+    report.insert("retained_evidence_count".into(), snapshots.into());
+    Ok(Value::Object(report))
+}
+
+#[cfg(unix)]
 fn read_pending_jobs(directory: &std::path::Path) -> Result<Value> {
     let mut jobs = Vec::new();
     let mut acknowledged = 0_usize;
@@ -1284,7 +1347,7 @@ fn read_pending_jobs(directory: &std::path::Path) -> Result<Value> {
     let errors = visit_job_journals(
         directory,
         |lease| {
-            if lease.state.is_terminal() && lease.terminal_acknowledged {
+            if is_settled(&lease) {
                 acknowledged += 1;
             } else {
                 jobs.push(job_observation(&lease));
@@ -1306,14 +1369,7 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
     let mut retained_evidence = Vec::new();
     let errors = visit_job_journals(
         directory,
-        |lease| {
-            let presence = owner_presence(&lease);
-            jobs.push(json!({
-                "lease": lease,
-                "wrapper_alive": presence == OwnerPresence::Live,
-                "owner_presence": presence_label(presence),
-            }));
-        },
+        |lease| jobs.push(listed_job(&lease)),
         |path, snapshot| {
             let mut report = json!({
                 "path": path.to_string_lossy(),
@@ -1638,12 +1694,8 @@ fn emit_result_inspection(
 }
 
 #[cfg(unix)]
-async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
+async fn run_unix(action: JobsAction, ctx: &OutputContext) -> Result<()> {
     use crate::hook::DurableLeaseWriter;
-    let Some(action) = action else {
-        let listing = read_job_listing(&default_job_lease_directory())?;
-        return emit_job_history(ctx, "jobs", &listing);
-    };
     if let JobsAction::Attach {
         wrapper_id,
         timeout_secs,
@@ -3048,6 +3100,93 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn recent_jobs_keep_every_open_job_and_only_count_old_settled_ones() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let window = u64::try_from(SETTLED_JOBS_LISTED.as_millis()).unwrap();
+        let now = 40 * window;
+        let recipe = json!({"exclude": ["recipe-exclude-list"]});
+        let write = |lease: &DurableJobLease| {
+            let path = retained.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_job_evidence(&path, &serde_json::to_vec(lease).unwrap());
+        };
+
+        // Nobody settled these. Their age must not hide them.
+        let mut queued = queued_lease();
+        queued.recovery = Some(recipe.clone());
+        let mut undelivered = queued_lease();
+        undelivered.acknowledge_terminal(1);
+        undelivered.terminal_acknowledged = false;
+        let mut listed = std::collections::BTreeMap::new();
+        for lease in [queued, undelivered] {
+            write(&lease);
+            listed.insert(lease.identity.local_wrapper_id, lease.recovery.is_some());
+        }
+        // Settled a day ago or less, or by a clock that runs ahead of this one.
+        for heartbeat in [now - window, now, now + window] {
+            let mut lease = queued_lease();
+            lease.recovery = Some(recipe.clone());
+            lease.acknowledge_terminal(heartbeat);
+            write(&lease);
+            listed.insert(lease.identity.local_wrapper_id, true);
+        }
+        let mut older = Vec::new();
+        for heartbeat in [0, now - window - 1] {
+            let mut lease = queued_lease();
+            lease.recovery = Some(recipe.clone());
+            lease.acknowledge_terminal(heartbeat);
+            write(&lease);
+            older.push(lease.identity.local_wrapper_id);
+        }
+        let mut replaced = queued_lease();
+        replaced.recovery = Some(recipe);
+        let bytes = serde_json::to_vec(&replaced).unwrap();
+        write_private_job_evidence(
+            &retained.join(retained_job_evidence_name(&replaced, &bytes)),
+            &bytes,
+        );
+
+        let report = read_recent_jobs(&retained, now).unwrap();
+        let rows: std::collections::BTreeMap<_, _> = report["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| {
+                let id = &job["lease"]["identity"]["local_wrapper_id"];
+                assert!(job["owner_presence"].is_string());
+                (
+                    id.as_str().unwrap().to_owned(),
+                    job["has_recovery"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, listed);
+        assert_eq!(report["older_settled_count"], older.len());
+        assert_eq!(report["retained_evidence_count"], 1);
+        assert_eq!(report["complete"], true);
+        assert!(!report.to_string().contains("recipe-exclude-list"));
+
+        // The whole history still has every job and its recipe.
+        let all = read_job_listing(&retained).unwrap();
+        assert_eq!(
+            all["jobs"].as_array().unwrap().len(),
+            listed.len() + older.len()
+        );
+        assert_eq!(all["retained_evidence"].as_array().unwrap().len(), 1);
+        assert!(all.to_string().contains("recipe-exclude-list"));
+
+        // A journal nobody can read may be an open job.
+        write_private_job_evidence(
+            &retained.join(format!("{}.json", queued_lease().identity.local_wrapper_id)),
+            b"{\"identity\":",
+        );
+        let report = read_recent_jobs(&retained, now).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["journal_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(report["jobs"].as_array().unwrap().len(), listed.len());
+    }
+
+    #[cfg(unix)]
     fn write_private_job_evidence(path: &std::path::Path, bytes: &[u8]) {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -4164,7 +4303,7 @@ mod tests {
                 OutputWriter::stderr(),
             );
             let result = run_unix(
-                Some(JobsAction::Recover {
+                JobsAction::Recover {
                     wrapper_id: std::env::var(CHILD_WRAPPER).unwrap(),
                     timeout_secs: if case == "timeout" { 1 } else { 5 },
                     without_outputs: false,
@@ -4174,7 +4313,7 @@ mod tests {
                     daemon_managed: None,
                     daemon_local_only: false,
                     daemon_pre_admission: false,
-                }),
+                },
                 &ctx,
             )
             .await;
@@ -4404,7 +4543,7 @@ mod tests {
                     daemon_pre_admission: false,
                 }
             };
-            let result = run_unix(Some(action), &ctx).await;
+            let result = run_unix(action, &ctx).await;
             if let Err(error) = automatic_recovery_result(result) {
                 std::fs::write(
                     directory.join("error.json"),
@@ -4874,6 +5013,7 @@ mod tests {
                         without_result_dir,
                         ..
                     }),
+                all: false,
             }) = parse(flags).unwrap().command
             else {
                 panic!("not a recovery: {flags:?}");

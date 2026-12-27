@@ -560,6 +560,27 @@ pub fn package_family_footprint_key(project_id: &str, command: &str) -> Option<S
     )
 }
 
+/// Version 7 keys an unclassified command's family by the script it runs, so
+/// that a script nobody has measured is not charged the project's largest one
+/// (bd-n8scr). `None` when the command names no script.
+///
+/// Unlike a package set's family it does not mark budget stops. The arguments
+/// of a script can decide its work, so one stopped run says little about the
+/// others, and the stopped command keeps the stop in its own row.
+pub fn script_family_footprint_key(project_id: &str, command: &str) -> Option<String> {
+    let script = rch_common::BuildDiskBudget::script_name(command)?;
+    Some(
+        serde_json::to_string(&(
+            7_u8,
+            footprint_project(project_id),
+            "family",
+            command_footprint_kind(command),
+            script,
+        ))
+        .expect("string tuple serializes"),
+    )
+}
+
 /// The classifier cannot see inside an unclassified command: a script that
 /// `rch exec --job` offloads, or an isolated-source `cargo fmt --check`. All
 /// of a project's unclassified commands share one "other" family per scope,
@@ -636,6 +657,8 @@ struct ParsedFootprintKey {
     endpoint_host: Option<String>,
     /// A version 6 family's package set.
     packages: Option<Vec<String>>,
+    /// A version 7 family's script.
+    script: Option<String>,
 }
 
 fn command_footprint_kind(command: &str) -> String {
@@ -708,6 +731,7 @@ impl ParsedFootprintKey {
                 command: Some(command.trim().to_owned()),
                 endpoint_host: Some(endpoint.host),
                 packages: None,
+                script: None,
             }
         } else if let Ok((version, project, command)) =
             serde_json::from_str::<(u32, String, String)>(key)
@@ -727,6 +751,7 @@ impl ParsedFootprintKey {
                 command: Some(command.trim().to_owned()),
                 endpoint_host: None,
                 packages: None,
+                script: None,
             }
         } else if let Ok((version, project, namespace, kind)) =
             serde_json::from_str::<(u32, String, String, String)>(key)
@@ -743,6 +768,7 @@ impl ParsedFootprintKey {
                 command: None,
                 endpoint_host: None,
                 packages: None,
+                script: None,
             }
         } else if let Ok((version, project, namespace, kind, scope)) =
             serde_json::from_str::<(u32, String, String, String, bool)>(key)
@@ -759,6 +785,7 @@ impl ParsedFootprintKey {
                 command: None,
                 endpoint_host: None,
                 packages: None,
+                script: None,
             }
         } else if let Ok((version, project, namespace, kind, packages)) =
             serde_json::from_str::<(u32, String, String, String, Vec<String>)>(key)
@@ -787,6 +814,26 @@ impl ParsedFootprintKey {
                 ),
                 endpoint_host: None,
                 packages: Some(packages),
+                script: None,
+            }
+        } else if let Ok((version, project, namespace, kind, script)) =
+            serde_json::from_str::<(u32, String, String, String, String)>(key)
+        {
+            if version != 7 || namespace != "family" || kind != "other" {
+                return None;
+            }
+            Self {
+                source: FootprintSource::Family,
+                version,
+                project,
+                kind,
+                // Its runs count whatever their arguments.
+                scope: None,
+                // Shown as the script's name; never matched as a command.
+                command: Some(script.clone()),
+                endpoint_host: None,
+                packages: None,
+                script: Some(script),
             }
         } else {
             if key.trim_start().starts_with('[') {
@@ -805,6 +852,7 @@ impl ParsedFootprintKey {
                 command: None,
                 endpoint_host: None,
                 packages: None,
+                script: None,
             }
         };
         rch_common::footprints::validate_selection(&parsed.project, parsed.command.as_deref())
@@ -833,6 +881,9 @@ impl ParsedFootprintKey {
                 if let Some(packages) = &self.packages {
                     return rch_common::BuildDiskBudget::package_scope(command).as_ref()
                         == Some(packages);
+                }
+                if self.script.is_some() {
+                    return rch_common::BuildDiskBudget::script_name(command) == self.script;
                 }
                 let scope = footprint_scope(rch_common::BuildDiskBudget::has_wide_scope(command));
                 if matches!(self.version, 2 | 4) {
@@ -1039,7 +1090,7 @@ impl FootprintBook {
             Err(_) => Self::default(),
         };
         book.merge_run_stamped_keys();
-        book.seed_package_families();
+        book.seed_narrow_families();
         book
     }
 
@@ -1072,25 +1123,31 @@ impl FootprintBook {
     /// heaviest narrow command until one of its builds is admitted at that
     /// size, and then from that one sample alone, below what the set's other
     /// commands already measured (bd-e4yxe). An existing row is left alone.
-    fn seed_package_families(&mut self) {
+    /// Script families start the same way. Without their rows the next new row
+    /// of a gate that needs 57 GiB would start from the prior (bd-n8scr).
+    fn seed_narrow_families(&mut self) {
         let mut seeded: HashMap<String, Vec<FootprintSample>> = HashMap::new();
         for (key, samples) in &self.entries {
             let Ok((3, project, command)) = serde_json::from_str::<(u32, String, String)>(key)
             else {
                 continue;
             };
-            let Some(family) = package_family_footprint_key(&project, &command)
+            let package_family = package_family_footprint_key(&project, &command);
+            let tracks_stops = package_family.is_some();
+            let Some(family) = package_family
+                .or_else(|| script_family_footprint_key(&project, &command))
                 .filter(|family| !self.entries.contains_key(family))
             else {
                 continue;
             };
-            // As when learned: a family sample keeps its budget stop and
-            // never proves a complete build of another command.
+            // As when learned: only a package set keeps a budget stop, and no
+            // family sample proves a complete build of another command.
             seeded
                 .entry(family)
                 .or_default()
                 .extend(samples.iter().map(|sample| FootprintSample {
                     complete: false,
+                    budget_stopped: tracks_stops && sample.budget_stopped,
                     ..*sample
                 }));
         }
@@ -1225,8 +1282,10 @@ impl FootprintBook {
         if let Some(command) = command.filter(|_| !own_samples.is_empty()) {
             let project_family = family_footprint_key(project, command.trim());
             let package_family = package_family_footprint_key(project, command.trim());
+            let script_family = script_family_footprint_key(project, command.trim());
             for (family, tracks_stops) in std::iter::once((project_family, false))
                 .chain(package_family.map(|key| (key, true)))
+                .chain(script_family.map(|key| (key, false)))
             {
                 if let Some(samples) = self.entries.get_mut(&family) {
                     let identity = |sample: &FootprintSample| {
@@ -2457,8 +2516,9 @@ mod tests {
         let mut expected = vec![
             run_free.clone(),
             footprint_key("p", "cargo test -p core"),
-            // Seeded from the exact row by the same load.
+            // Seeded from the exact rows by the same load.
             package_family_footprint_key("p", "cargo test -p core").unwrap(),
+            script_family_footprint_key("p", &row("20261215T000000Z")).unwrap(),
         ];
         expected.sort();
         assert_eq!(keys, expected, "no run-stamped key survives the load");
@@ -2945,6 +3005,78 @@ mod tests {
             assert_eq!(book.entries[&package].len(), 1);
             assert_eq!(book.high_water_budget_stopped(&package, now), keep_stop);
         }
+    }
+
+    #[test]
+    fn script_families_are_keyed_by_file_name_and_are_inspected_and_forgotten() {
+        // bd-n8scr: version 7 keys an unclassified command's family by its script.
+        let now = 1_800_000_000;
+        let run = "bash /srv/a/run-bd057.sh /srv/a/bd-057-7171fdb 1";
+        let same_script = "CARGO_INCREMENTAL=0 bash /srv/b/run-bd057.sh --workspace";
+        let other = "bash /srv/a/bd00104-host.sh rest";
+        let key = script_family_footprint_key("p", run).unwrap();
+        assert_eq!(key, r#"[7,"p","family","other","run-bd057.sh"]"#);
+        for (project, command) in [
+            ("p", same_script),
+            ("p::clean-overlay::0123456789abcdef", run),
+        ] {
+            assert_eq!(
+                script_family_footprint_key(project, command).as_ref(),
+                Some(&key),
+                "{project} {command}"
+            );
+        }
+        for none in [
+            "cargo test -p rch-common",
+            "timeout 60 bash -c 'bun install'",
+        ] {
+            assert_eq!(script_family_footprint_key("p", none), None, "{none}");
+        }
+        let parsed = ParsedFootprintKey::parse(&key, false).unwrap();
+        assert_eq!(parsed.source, FootprintSource::Family);
+        assert_eq!((parsed.version, parsed.scope), (7, None));
+        assert_eq!(parsed.command.as_deref(), Some("run-bd057.sh"));
+        for malformed in [
+            r#"[7,"p","family","other",""]"#,
+            r#"[7,"p","family","CargoTest","run.sh"]"#,
+            r#"[7,"p","warm","other","run.sh"]"#,
+            r#"[6,"p","family","other","run.sh"]"#,
+        ] {
+            assert!(
+                ParsedFootprintKey::parse(malformed, false).is_none(),
+                "{malformed}"
+            );
+        }
+
+        // As learn_footprint records a job: exact, v5 family and v7 family.
+        let mut book = FootprintBook::default();
+        for (command, growth) in [(run, 5.0), (same_script, 7.0), (other, 38.0)] {
+            for key in [
+                footprint_key("p", command),
+                family_footprint_key("p", command),
+                script_family_footprint_key("p", command).unwrap(),
+            ] {
+                book.record(&key, growth, now - 60, false);
+            }
+        }
+        // The snapshot of a command shows its own script's row, not another's.
+        let scripts: Vec<_> = book
+            .snapshot_records("p", Some(run), now)
+            .into_iter()
+            .filter(|record| record.version == 7)
+            .map(|record| (record.command, record.high_water_gib))
+            .collect();
+        assert_eq!(scripts, [(Some("run-bd057.sh".to_owned()), Some(7.0))]);
+
+        // A scoped forget takes back that command's samples only.
+        let reset = book.forget_selection("p", Some(same_script));
+        assert_eq!((reset.removed_entries, reset.removed_samples), (2, 3));
+        assert_eq!(book.estimate_gib(&key, now), Some(5.0));
+        let other_key = script_family_footprint_key("p", other).unwrap();
+        assert_eq!(book.estimate_gib(&other_key, now), Some(38.0));
+        // A project forget removes version 7 rows like every recognized row.
+        book.forget_selection("p", None);
+        assert!(book.entries.is_empty());
     }
 
     #[test]

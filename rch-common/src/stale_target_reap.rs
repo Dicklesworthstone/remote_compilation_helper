@@ -650,9 +650,8 @@ pub fn source_claim_gc_guard_fragment_with_registry(registry: &str) -> String {
     source_claim_gate_fragment(registry)
 }
 
-fn source_claim_gate_fragment(registry: &str) -> String {
-    const GATE: &str = r#"
-trap '' HUP;
+/// `sync` for every script that writes the claim registry under its lock.
+const REGISTRY_SYNC: &str = r#"
 sync() {
     # GNU `sync -f` waits for everything unwritten on the file system, which is
     # mostly other builds' output, while every admission on the worker waits
@@ -664,6 +663,11 @@ sync() {
     fi;
     command sync "$@";
 };
+"#;
+
+fn source_claim_gate_fragment(registry: &str) -> String {
+    const GATE: &str = r#"
+trap '' HUP;
 __gc_source_recent_activity() {
     if __gc_recent_path=$(find "$1" -mmin -"$2" -print -quit); then
         if [ -n "$__gc_recent_path" ]; then return 0; fi;
@@ -904,7 +908,7 @@ __gc_source_begin() {
 };
 "#;
     format!(
-        "__gc_source_registry={}; {}\n{SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{GATE}",
+        "__gc_source_registry={}; {}\n{SOURCE_CLAIM_RECORD_HELPERS}\n{RETAINED_SOURCE_GC_GUARD}\n{REGISTRY_SYNC}{GATE}",
         shell_escape::escape(registry.into()),
         crate::recovery_reserve::GC_SHELL_HELPERS,
     )
@@ -1219,7 +1223,7 @@ __odd=
 for candidate do
     case "$candidate" in *"
 "*|*"$__cr"*) __odd=1; continue;; esac
-    printf "%s\n" "$candidate" || exit 1
+    printf "%s\n" "$candidate" || { printf "RCH_GC_DISCOVERY_RECORD_FAILED\n" >&2; exit 1; }
 done
 [ -z "$__odd" ] || printf "%s\n" "$0" >&2'; "#;
 
@@ -1300,13 +1304,19 @@ const DROP_MOUNTED: &str = r#"__gc_drop_mounted() {
 /// still reports a vanished starting point and every other walk failure.
 ///
 /// The option does not cover a directory removed between its stat and its
-/// opening, so a complete walk is repeated, twice at most, when a vanished
-/// entry was its only complaint (bd-lvebw). Only a walk without any error is
-/// used, and a failed one leaves no records behind.
+/// opening. A walk is used all the same when its only complaints are such
+/// directories below the starting point and all of them are gone (bd-lvebw):
+/// what no longer exists cannot be removed. Repeating the walk did not help
+/// on a busy worker, where every walk met another one (18 lost sweeps in 88
+/// cycles). It is still repeated, twice at most, when a directory reported
+/// missing is there again or its name cannot be read back from the message,
+/// because find escapes quotes, backslashes and, in the C locale, everything
+/// that is not ASCII. Every other complaint aborts, and a failed walk leaves
+/// no records behind.
 ///
 /// A FUSE mount whose process is gone cannot even be examined, by nobody and
 /// until it is unmounted. Such mounts are the one other complaint after which
-/// the rest of the walk is used (bd-igg12).
+/// the rest of the walk is used (bd-igg12), alone or beside vanished ones.
 ///
 /// On macOS the temp base also holds a `TemporaryItems` folder for the login
 /// and for many system services. Opening a protected one blocks for about ten
@@ -1321,17 +1331,42 @@ __gc_apple=
 if [ "$(uname -s)" = Darwin ]; then __gc_apple=$__tmpscan; fi
 __gc_walk_once() {
   if [ "$__gc_prune_denied" -eq 1 ]; then
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+    LC_ALL=C find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \
       -o \( ! -readable -o ! -executable \) -prune \)
   else
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+    LC_ALL=C find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \)
   fi
+}
+__gc_walk_lost_only_gone() {
+  [ "$(cd "$__gc_walk_root" 2>/dev/null && pwd -P)" = "$__gc_walk_root" ] || return 1
+  printf '%s\n' "$__gc_walk_err" | (
+    __gc_gone=0
+    while IFS= read -r __gc_line; do
+      case "$__gc_line" in
+        RCH_GC_DISCOVERY_SKIPPED_PATH) continue ;;
+        'find: '*': Transport endpoint is not connected') continue ;;
+        'find: '*': No such file or directory') ;;
+        *) exit 1 ;;
+      esac
+      __gc_line=${__gc_line#find: }
+      __gc_line=${__gc_line%: No such file or directory}
+      case "$__gc_line" in "'"*"'") __gc_line=${__gc_line#?}; __gc_line=${__gc_line%?} ;; esac
+      case "$__gc_line" in
+        *[\'\\]*) exit 1 ;;
+        "$__gc_walk_root"/?*) ;;
+        *) exit 1 ;;
+      esac
+      if [ -e "$__gc_line" ] || [ -L "$__gc_line" ]; then exit 1; fi
+      __gc_gone=1
+    done
+    [ "$__gc_gone" -eq 1 ]
+  )
 }
 __gc_walk() {
   __gc_walk_root=$1; __gc_walk_depth=$2; shift 2
@@ -1345,6 +1380,11 @@ __gc_walk() {
     if printf '%s\n' "$__gc_walk_err" | grep -q "$__gc_walk_dead" &&
        ! printf '%s\n' "$__gc_walk_err" |
          grep -qvE "$__gc_walk_dead|^RCH_GC_DISCOVERY_SKIPPED_PATH\$"; then break; fi
+    if __gc_walk_lost_only_gone; then
+      __gc_walk_err=$(printf '%s\n' "$__gc_walk_err" |
+        grep -E "$__gc_walk_dead|^RCH_GC_DISCOVERY_SKIPPED_PATH\$")
+      break
+    fi
     __gc_walk_left=$((__gc_walk_left - 1))
     if [ "$__gc_walk_left" -eq 0 ] || [ -z "$__gc_walk_err" ] ||
        printf '%s\n' "$__gc_walk_err" |
@@ -1991,10 +2031,46 @@ enum PressureLine {
 const PRESSURE_CLASSES: &str = "\".rch-target-*-job-*\" \".rch-target-*-pid-*\" \
     \".rch-target-*-pool-*\" \".rch-target\" \"rch_target_*\"";
 
+/// Shell command that removes the tree at `root`, a word the shell already
+/// expands to one path. Its status is that of the last `rm`.
+///
+/// Go leaves its module cache read-only (0555 directories), so a non-root
+/// worker user cannot unlink inside it and `rm -rf` fails. Every retry failed
+/// the same way and the lease never settled (hz3, lumera_ai .rch-go,
+/// 2026-10-15). Tests leave 0600 and 0000 ones, which the owner cannot even
+/// enter (GH #185). On failure, give the owner full permission on the tree's
+/// real directories only (find never follows a symlink, and a symlinked root is
+/// never traversed), then retry. find enters a directory right after its tests,
+/// so one that cannot be entered needs its chmod at once; a batch would run too
+/// late. The thousands of a Go cache can be entered and share a chmod. `--`
+/// stands before the mode: after it, macOS takes it for a file.
+///
+/// On an NFS share, macOS asks the server who may remove a file, but decides
+/// itself for a pipe or socket, by the folder's mode and its own uid. The server
+/// keeps the files under another uid, so `rm` got "Permission denied" for good
+/// (bd-p1pes). Such a folder must be open to everyone, without a sticky bit.
+/// Where the pipe is our own, nothing more is opened.
+///
+/// `find -xdev` keeps this repair on the tree's own filesystem (bd-lpmnt).
+#[must_use]
+pub fn tree_removal_fragment(root: &str) -> String {
+    format!(
+        "rm -rf -- {root} 2>/dev/null || \
+         {{ [ -L {root} ] || {{ find {root} -xdev -type d \
+         \\( ! -perm -u=rx -exec chmod -- u+rwx {{}} ';' \
+         -o ! -perm -u=w -exec chmod -- u+w {{}} + \\); \
+         find {root} -xdev \\( -type p -o -type s \\) ! -user \"$(id -u)\" \
+         -exec sh -c 'for f do chmod 777 \"${{f%/*}}\"; done' sh {{}} +; }}; \
+         rm -rf -- {root}; }}"
+    )
+}
+
 /// The daemon runs this after its normal source-cache age pass. Reuse its
 /// scratch list and source-claim helpers. Only direct project target stores
 /// on the staging filesystem qualify, never source snapshots or Cargo homes.
 /// Skip the process census entirely if the age pass already made enough room.
+/// `rm_failures` of its errors are folders that `rm` could not remove. They say
+/// nothing about the registry or the disk, so they do not stop this pass.
 #[must_use]
 pub fn admission_pool_eviction_pass() -> String {
     let (snapshot, cleanup) = gc_liveness_guard_fragments();
@@ -2004,7 +2080,7 @@ pub fn admission_pool_eviction_pass() -> String {
     );
     format!(
         r#"
-if [ "$remove_errors" -eq 0 ] && [ "$pressure_trigger_kb" -gt 0 ] &&
+if [ "$remove_errors" -eq "$rm_failures" ] && [ "$pressure_trigger_kb" -gt 0 ] &&
    rch_cleanup_measure_disk && [ "$available_kb" -lt "$pressure_trigger_kb" ]; then
   __rt=$base; __tmpbase=$base
   {DISCOVERY_PATH_RECORDS}
@@ -3099,11 +3175,13 @@ pub fn with_gc_recovery_reserve(registry: &str, command: &str) -> String {
 /// behind, and it fences every build of that tree from then on. The claim is
 /// kept on purpose after a KILL, because the `rm` child may still be deleting
 /// (see [`source_claim_gate_fragment`]), so a free metadata lock does not
-/// prove the deletion is over. A claim counts as abandoned only when, under
-/// the registry's metadata lock, all of these hold:
+/// prove the deletion is over. A claim counts as abandoned only when all of
+/// these hold. Processes are listed before the registry's metadata lock is
+/// taken; the record and its age are checked under it, right before the move:
 /// - it is at least `min_age_minutes` old;
 /// - its record is intact (regular file, digest matches);
-/// - no process has its cwd, root or an open descriptor at or under the path;
+/// - no process has its cwd, root or an open descriptor at or under the path
+///   (from `/proc`, on macOS from the `lsof` listing the sweeps use);
 /// - no process's argv names the path.
 ///
 /// Release is the move to `released/` that `__gc_source_end` performs.
@@ -3128,22 +3206,31 @@ pub fn abandoned_gc_claims_command_with_registry(
     let registry = shell_escape::escape(registry.into());
     let apply = u8::from(apply);
     format!(
-        r#"{scratch}{capture}r={registry}; min={min_age_minutes}; apply={apply};
+        r#"{scratch}{capture}{REGISTRY_SYNC}r={registry}; min={min_age_minutes}; apply={apply}; moved=0;
 if [ ! -d "$r" ] || [ -L "$r" ]; then printf 'RCH_GC_CLAIMS none\n'; exit 0; fi;
 if [ -L "$r/metadata.lock" ]; then printf 'RCH_GC_CLAIMS unsafe-lock\n'; exit 0; fi;
 if ! command -v flock >/dev/null 2>&1; then printf 'RCH_GC_CLAIMS no-flock\n'; exit 0; fi;
-exec 8>"$r/metadata.lock" || exit 1;
-if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
-if [ ! -d /proc/self/fd ]; then printf 'RCH_GC_CLAIMS no-proc\n'; exit 0; fi;
+census=linux;
+if [ ! -d /proc/self/fd ]; then
+  if [ "$(uname -s 2>/dev/null)" = Darwin ]; then census=lsof;
+  else printf 'RCH_GC_CLAIMS no-proc\n'; exit 0; fi;
+fi;
 refs=$(rch_gc_mktemp) && args=$(rch_gc_mktemp) || exit 1;
 trap 'rm -f -- "$refs" "$args"' EXIT;
 # A nonempty prefix is not a complete inventory. Avoid pipelines that mask
 # producer errors and refuse retirement if either capture could be partial.
-if ! __gc_linux_references "$refs" claims; then
+if [ "$census" = lsof ]; then __gc_capture "$refs" lsof -w -n -P -F n && [ -s "$refs" ];
+else __gc_linux_references "$refs" claims; fi || {{
   printf 'RCH_GC_CLAIMS incomplete-handles\n'; exit 0;
-fi;
+}};
 if __gc_capture "$args" ps -ww -eo pid=,args= && [ -s "$args" ]; then :;
 else printf 'RCH_GC_CLAIMS incomplete-processes\n'; exit 0; fi;
+# The listings take seconds on a busy worker, and every build waits for this
+# lock, so they come first. They cannot miss an owner: the claim itself keeps
+# new builds and sweeps out of its folder, so whoever still works in there
+# started hours ago.
+exec 8>"$r/metadata.lock" || exit 1;
+if ! flock -x -w 30 8; then printf 'RCH_GC_CLAIMS busy\n'; exit 0; fi;
 printf 'RCH_GC_CLAIMS ok\n';
 now=$(date +%s);
 for c in "$r"/fc-*.claim; do
@@ -3154,27 +3241,59 @@ for c in "$r"/fc-*.claim; do
   if [ -n "${{RCH_RECOVERY_GC_CLAIM-}}" ] && [ "$n" != "$RCH_RECOVERY_GC_CLAIM" ]; then continue; fi;
   if [ -L "$c" ] || [ ! -f "$c" ]; then why=unsafe-record;
   else
-    m=$(stat -c %Y -- "$c" 2>/dev/null) || m=$now; age=$(( (now - m) / 60 ));
+    # GNU first, then BSD. A time neither can read counts as now, so as young.
+    m=$(stat -c %Y -- "$c" 2>/dev/null || stat -f %m -- "$c" 2>/dev/null) || m=$now;
+    case "$m" in ''|*[!0-9]*) m=$now;; esac;
+    age=$(( (now - m) / 60 ));
     p=$(head -n 1 -- "$c"); d=${{n#*.}}; d=${{d%%.*}}; a=$(sha256sum -- "$c");
     if [ "${{a%% *}}" != "$d" ] || [ -z "$p" ]; then why=unsafe-record;
     elif [ "$age" -lt "$min" ]; then why=young;
-    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{q=ENVIRON["RCH_GC_MATCH_PATH"]; p=q "/"}} index($0,p)==1 || $0==q {{f=1; exit}} END{{print(f?"held":"free")}}' "$refs"); then why=unreadable-handles;
+    elif ! h=$(RCH_GC_MATCH_PATH="$p" awk -v census="$census" 'BEGIN {{q=ENVIRON["RCH_GC_MATCH_PATH"]; p=q "/"}} census=="lsof" {{if (substr($0,1,1)!="n") next; $0=substr($0,2)}} index($0,p)==1 || $0==q {{f=1; exit}} END{{print(f?"held":"free")}}' "$refs"); then why=unreadable-handles;
     elif [ "$h" != free ]; then why=open-handle;
     elif ! h=$(RCH_GC_MATCH_PATH="$p" awk 'BEGIN {{p=ENVIRON["RCH_GC_MATCH_PATH"]}} index($0,p)>0 {{f=1; exit}} END{{print(f?"held":"free")}}' "$args"); then why=unreadable-processes;
     elif [ "$h" != free ]; then why=live-process;
     elif [ "$apply" = 1 ]; then
       dest="$r/released/$n";
       if [ ! -L "$r/released" ] && (umask 077; mkdir -p -- "$r/released") && [ ! -e "$dest" ] && [ ! -L "$dest" ] \
-        && mv -- "$c" "$dest" && sync -f "$dest" && sync -f "$r/released"; then v=released; why=abandoned;
+        && mv -- "$c" "$dest" && moved=1 && sync -f "$dest" && sync -f "$r/released"; then v=released; why=abandoned;
       else why=release-failed; fi;
     else v=would-release; why=abandoned; fi;
   fi;
   printf 'RCH_GC_CLAIM %s %s %s %s %s\n' "$v" "$why" "$age" "$n" "$p";
 done;
-sync -f "$r" 2>/dev/null || :;
+if [ "$moved" = 1 ]; then sync -f "$r" 2>/dev/null || :; fi;
 "#,
         capture = GC_SNAPSHOT_CAPTURE,
         scratch = crate::recovery_reserve::GC_SHELL_HELPERS,
+    )
+}
+
+/// Release abandoned GC reservations as part of the daemon's periodic sweep
+/// (bd-mxp3v). Most workers have no claim old enough to judge, and builds wait
+/// for the registry lock, so this looks for one before it takes any lock.
+#[must_use]
+pub fn abandoned_gc_claims_sweep_command() -> String {
+    abandoned_gc_claims_sweep_command_with_registry(
+        SOURCE_CLAIM_REGISTRY,
+        ABANDONED_GC_CLAIM_MIN_MINUTES,
+    )
+}
+
+/// [`abandoned_gc_claims_sweep_command`] against an explicit registry and age.
+#[must_use]
+pub fn abandoned_gc_claims_sweep_command_with_registry(
+    registry: &str,
+    min_age_minutes: u64,
+) -> String {
+    let release = with_gc_recovery_reserve(
+        registry,
+        &abandoned_gc_claims_command_with_registry(true, registry, min_age_minutes),
+    );
+    let registry = shell_escape::escape(registry.into());
+    format!(
+        "if [ -n \"$(find {registry} -maxdepth 1 -type f -name 'fc-*.claim' \
+         -mmin +{min_age_minutes} 2>/dev/null | head -n 1)\" ]; then {release}; \
+         else printf 'RCH_GC_CLAIMS none\\n'; fi"
     )
 }
 
@@ -3228,8 +3347,9 @@ pub fn parse_gc_claim_reports(stdout: &str) -> (Option<String>, Vec<GcClaimRepor
 
 /// Least age, by both root mtime and ctime, before a retained source copy may be
 /// removed automatically. The owner approved "over 3 days" (bd-psywj,
-/// 2026-12-21), so this is a constant and not a setting.
-pub const RETAINED_SOURCE_MIN_AGE_MINUTES: u64 = 3 * 24 * 60;
+/// 2026-12-21) and left a shorter limit to us on 2026-12-25 (bd-rk4tn). It is
+/// the owner's decision, so this is a constant and not a setting.
+pub const RETAINED_SOURCE_MIN_AGE_MINUTES: u64 = 12 * 60;
 
 /// No copy is started once a pass has run this long. The daemon visits workers
 /// one at a time, so a backlog on a slow disk must not hold up the others; the
@@ -4678,9 +4798,8 @@ exit "$TEST_CYGPATH_STATUS"
     /// An entry that vanishes between readdir and stat must not abort the
     /// sweep (bd-putwo). The wrapper reproduces what find does then: every
     /// walk run without `-ignore_readdir_race` reports the entry and exits 1.
-    /// A find that rejects the option keeps the strict walk, which still
-    /// lists everything when nothing vanishes and still aborts when something
-    /// does.
+    /// A find that rejects the option lists everything too: the entry its walk
+    /// complains about is gone.
     #[cfg(unix)]
     #[test]
     fn posix_inventory_ignores_entries_that_vanish_mid_walk() {
@@ -4695,11 +4814,7 @@ exit "$TEST_CYGPATH_STATUS"
              /usr/bin/find \"$@\" || exit $?\n\
              echo \"find: '$1/recovery.done.started': No such file or directory\" >&2; exit 1\n\
              fi\n";
-        for (support, race, complete) in [
-            (SUPPORTED, RACE, true),
-            (UNSUPPORTED, "", true),
-            (UNSUPPORTED, RACE, false),
-        ] {
+        for (support, race) in [(SUPPORTED, RACE), (UNSUPPORTED, ""), (UNSUPPORTED, RACE)] {
             let fixture = posix_inventory_fixture();
             let root = fixture.path();
             let base = root.join("projects");
@@ -4717,45 +4832,56 @@ exit "$TEST_CYGPATH_STATUS"
             let output = posix_inventory_fixture_output(root, &base, &temp, Some(&wrapper));
             let stdout = String::from_utf8_lossy(&output.stdout);
             let entries = parse_target_entries(&stdout);
-            if complete {
-                assert!(output.status.success(), "{wrapper}: {output:?}");
-                assert_eq!(entries.len(), candidates.len(), "{wrapper}: {stdout}");
-                for candidate in &candidates {
-                    let physical = fs::canonicalize(candidate).unwrap();
-                    assert!(
-                        entries
-                            .iter()
-                            .any(|entry| entry.path == physical.to_str().unwrap()),
-                        "{wrapper}: {stdout}"
-                    );
-                }
-            } else {
-                assert!(!output.status.success(), "{wrapper}: {output:?}");
-                assert!(entries.is_empty(), "{wrapper}: {stdout}");
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
-                );
-            }
+            assert!(output.status.success(), "{wrapper}: {output:?}");
+            assert_eq!(entries.len(), candidates.len(), "{wrapper}: {stdout}");
             for candidate in &candidates {
+                let physical = fs::canonicalize(candidate).unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry.path == physical.to_str().unwrap()),
+                    "{wrapper}: {stdout}"
+                );
                 assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
             }
         }
     }
 
     /// `-ignore_readdir_race` does not cover a directory removed just before
-    /// find opens it (bd-lvebw). Only that complaint repeats a walk, at most
-    /// twice, and only a walk without any error counts.
+    /// find opens it (bd-lvebw). A walk whose only complaints name such
+    /// directories below its root is used at once, however many there are: a
+    /// busy worker loses one during every walk. When a name reported missing
+    /// is there again, or cannot be read back, the walk is repeated, at most
+    /// twice. Everything else aborts.
     #[cfg(unix)]
     #[test]
-    fn posix_inventory_repeats_a_walk_only_for_a_vanished_directory() {
+    fn posix_inventory_uses_a_walk_that_lost_only_vanished_directories() {
         use std::fs;
 
         const VANISHED: &str = "No such file or directory";
-        for (failures, error, complete, walks) in [
-            (1, VANISHED, true, 2),
-            (2, VANISHED, true, 3),
-            (9, VANISHED, false, 3),
-            (1, "Input/output error", false, 1),
+        const GONE: &str = "find: '$1/.tmpGone': No such file or directory";
+        let two_gone = format!("{GONE}\\nfind: $1/deep er/.tmpToo: {VANISHED}");
+        let back = format!("find: '$1/repo': {VANISHED}");
+        let gone_and_back = format!("{GONE}\\n{back}");
+        let quoted = format!("find: '$1/it\\\\\\\\'s gone': {VANISHED}");
+        let outside = format!("find: '$1-other/.tmpGone': {VANISHED}");
+        let itself = format!("find: '$1': {VANISHED}");
+        let mixed = format!("{GONE}\\nfind: '$1/bad': Input/output error");
+        // A FUSE mount without its process, which complains in every walk.
+        const DEAD: &str = "find: '$1/mnt': Transport endpoint is not connected";
+        let gone_and_dead = format!("{GONE}\\n{DEAD}");
+        for (failures, errors, complete, walks) in [
+            (9, GONE, true, 1),
+            (9, two_gone.as_str(), true, 1),
+            (9, gone_and_dead.as_str(), true, 1),
+            (1, back.as_str(), true, 2),
+            (2, gone_and_back.as_str(), true, 3),
+            (9, gone_and_back.as_str(), false, 3),
+            (9, quoted.as_str(), false, 3),
+            (9, outside.as_str(), false, 3),
+            (9, itself.as_str(), false, 3),
+            (9, mixed.as_str(), false, 1),
+            (1, "find: '$1/bad': Input/output error", false, 1),
         ] {
             let fixture = posix_inventory_fixture();
             let root = fixture.path();
@@ -4764,7 +4890,7 @@ exit "$TEST_CYGPATH_STATUS"
             let candidate = base.join("repo/.rch-target-worker-job-1");
             fs::create_dir_all(&candidate).unwrap();
             fs::create_dir_all(&temp).unwrap();
-            // Its note beside the error must not decide whether to repeat.
+            // Its note beside the error must not decide what happens next.
             fs::create_dir_all(base.join("odd\n/.rch-target-worker-job-2")).unwrap();
             let log = root.join("walks");
             // The walk of the configured root lists its candidate and then
@@ -4775,7 +4901,7 @@ exit "$TEST_CYGPATH_STATUS"
                  echo walk >> '{log}'\n\
                  /usr/bin/find \"$@\" || exit $?\n\
                  [ \"$(grep -c walk '{log}')\" -gt {failures} ] || {{\n\
-                 echo \"find: '$1/.tmpGone': {error}\" >&2; exit 1; }}\n\
+                 printf '%b\\n' \"{errors}\" >&2; exit 1; }}\n\
                  exit 0\n\
                  fi\n\
                  exec /usr/bin/find \"$@\"\n",
@@ -4787,12 +4913,12 @@ exit "$TEST_CYGPATH_STATUS"
             assert_eq!(
                 output.status.success(),
                 complete,
-                "{failures} {error}: {output:?}"
+                "{failures} {errors}: {output:?}"
             );
             assert_eq!(
                 fs::read_to_string(&log).unwrap().lines().count(),
                 walks,
-                "{failures} {error}"
+                "{failures} {errors}: {stderr}"
             );
             // Repeating a walk must not list its candidate twice.
             assert_eq!(
@@ -4800,10 +4926,17 @@ exit "$TEST_CYGPATH_STATUS"
                 usize::from(complete),
                 "{stdout}"
             );
-            if !complete {
-                assert!(stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"), "{stderr}");
-                assert!(stderr.contains(error), "{stderr}");
-            }
+            assert_eq!(
+                stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"),
+                !complete,
+                "{stderr}"
+            );
+            // An aborted sweep says why; a walk that was used names a dead
+            // mount and the folder whose name no record can hold, no more.
+            let dead = errors.ends_with(DEAD);
+            assert_eq!(stderr.contains("find: "), !complete || dead, "{stderr}");
+            assert!(!complete || !stderr.contains(VANISHED), "{stderr}");
+            assert!(stderr.contains("RCH_GC_DISCOVERY_SKIPPED_PATH"), "{stderr}");
         }
     }
 
@@ -8225,14 +8358,161 @@ esac
         assert_eq!(std::fs::read_to_string(calls).unwrap(), "legacy\nargs\n");
     }
 
-    #[cfg(target_os = "linux")]
+    /// bd-mxp3v: a macOS worker has no `/proc` and a BSD `stat`. The sweep left
+    /// every claim of an interrupted removal there, and each fenced its tree
+    /// for good. Stand-ins for `uname`, `stat` and the snapshot worker let this
+    /// run anywhere; the test below runs the real tools on Linux and macOS.
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_claims_are_released_on_a_worker_without_proc() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("claims");
+        std::fs::create_dir(&registry).unwrap();
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let tool = |name: &str, body: &str| {
+            let path = tools.join(name);
+            std::fs::write(&path, body).unwrap();
+            // Executable for everyone: on a network share the file can belong to
+            // another user, and the shell would then run the real tool instead.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        tool("uname", "#!/bin/sh\nprintf '%s\\n' \"$RCH_TEST_OS\"\n");
+        tool(
+            "stat",
+            r#"#!/bin/sh
+[ "$1 $2 $3" = '-f %m --' ] || { echo 'stat: illegal option -- c' >&2; exit 1; }
+printf '%s\n' "$RCH_TEST_MTIME"
+"#,
+        );
+        let worker = tool(
+            "rch-wkr",
+            r#"#!/bin/sh
+case "$2" in
+snapshot-probe) printf 'rch-wkr control-capture snapshot v1\n' ;;
+snapshot)
+    out=$4; shift 4
+    case "$*" in
+    'lsof -w -n -P -F n')
+        flock -n -x "$RCH_TEST_LOCK" true || { echo 'listed under the lock' >&2; exit 7; }
+        if [ "$RCH_TEST_LSOF" = empty ]; then : > "$out"; exit 0; fi
+        printf 'p7\nfcwd\nn/unrelated\n%s\n' "$RCH_TEST_HANDLE" > "$out"
+        [ "$RCH_TEST_LSOF" = complete ] ;;
+    ps\ *) printf '123 sleep\n' > "$out" ;;
+    *) exit 125 ;;
+    esac ;;
+sync) [ "$1" = file-sync ] && printf '%s\n' "$3" >> "$RCH_TEST_SYNCED" ;;
+*) exit 125 ;;
+esac
+"#,
+        );
+        // Every build on the worker waits while the claim is moved, so the move
+        // must not wait for what other builds have written.
+        tool(
+            "sync",
+            "#!/bin/sh\nprintf 'whole file system\\n' >> \"$RCH_TEST_SYNCED\"\n",
+        );
+        let synced = tmp.path().join("synced");
+        let record = tmp.path().join("record");
+        std::fs::write(&record, b"/fixture-owned-target\n").unwrap();
+        let digest = Command::new("sha256sum").arg(&record).output().unwrap();
+        assert!(digest.status.success());
+        let digest = String::from_utf8(digest.stdout).unwrap();
+        let digest = digest.split_whitespace().next().unwrap();
+        let name = format!("fc-00000000-0000-4000-8000-000000000001.{digest}.claim");
+        let claim = registry.join(&name);
+        std::fs::rename(record, &claim).unwrap();
+        let command =
+            abandoned_gc_claims_command_with_registry(true, registry.to_str().unwrap(), 360)
+                .replace("/proc/self/fd", "/nonexistent/proc/self/fd");
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ago = |minutes: u64| (now - minutes * 60).to_string();
+        let run = |os: &str, lsof: &str, handle: &str, mtime: &str| {
+            let output = Command::new("sh")
+                .args(["-c", &command])
+                .env("PATH", &path)
+                .env("RCH_WKR_BIN", &worker)
+                .env("RCH_RECOVERY_RESERVE_WKR", &worker)
+                .env("RCH_GC_SCRATCH", tmp.path())
+                .env_remove("RCH_RECOVERY_GC_CLAIM")
+                .env("RCH_TEST_SYNCED", &synced)
+                .env("RCH_TEST_OS", os)
+                .env("RCH_TEST_LSOF", lsof)
+                .env("RCH_TEST_HANDLE", handle)
+                .env("RCH_TEST_LOCK", registry.join("metadata.lock"))
+                .env("RCH_TEST_MTIME", mtime)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let (status, claims) =
+                parse_gc_claim_reports(&String::from_utf8(output.stdout).unwrap());
+            let verdict = claims
+                .first()
+                .map(|claim| format!("{} {}", claim.verdict, claim.reason));
+            (status.unwrap(), verdict)
+        };
+        let keep = |reason: &str| ("ok".to_string(), Some(format!("keep {reason}")));
+        // A longer name, and the path itself in a record that is not a file name.
+        let free = "n/fixture-owned-target-of-another-build\n/fixture-owned-target";
+        let old = ago(420);
+
+        // No census at all, an empty one or only its start proves nothing.
+        assert_eq!(
+            run("FreeBSD", "complete", free, &old),
+            ("no-proc".into(), None)
+        );
+        for lsof in ["failed", "empty"] {
+            assert_eq!(
+                run("Darwin", lsof, free, &old),
+                ("incomplete-handles".into(), None)
+            );
+        }
+        for young in [ago(300).as_str(), "not a time", ""] {
+            assert_eq!(run("Darwin", "complete", free, young), keep("young"));
+        }
+        for held in ["n/fixture-owned-target", "n/fixture-owned-target/debug"] {
+            assert_eq!(run("Darwin", "complete", held, &old), keep("open-handle"));
+        }
+        assert!(claim.is_file());
+        assert!(!synced.exists(), "nothing was moved, so nothing to flush");
+
+        assert_eq!(
+            run("Darwin", "complete", free, &old),
+            ("ok".into(), Some("released abandoned".into()))
+        );
+        assert!(!claim.exists());
+        let released = registry.join("released").join(name);
+        assert!(released.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&synced).unwrap(),
+            format!(
+                "{}\n{}\n{}\n",
+                released.display(),
+                registry.join("released").display(),
+                registry.display()
+            ),
+            "only the moved record and the two folders are flushed"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn abandoned_gc_claims_respect_age_integrity_and_live_references() {
         use std::process::{Command, Stdio};
 
         let tmp = tempfile::tempdir().unwrap();
-        let registry = tmp.path().join("claims");
-        let tree = tmp.path().join(".rch-target-w-pool-stranded");
+        // macOS keeps its temporary folder behind a link; lsof prints the real path.
+        let root = tmp.path().canonicalize().unwrap();
+        let registry = root.join("claims");
+        let tree = root.join(".rch-target-w-pool-stranded");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&registry).unwrap();
         let record = format!("{}\n", tree.display());
