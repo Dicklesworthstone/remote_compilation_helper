@@ -70,6 +70,7 @@ rch exec --require-remote -- cargo check --workspace
 | Did this job publish the report on disk? | [Save the digest](#saving-a-report-digest), [look it up by job](#looking-up-a-published-digest) or [check the current file](#checking-a-single-delivered-job-result) |
 | When a warm worker can skip a compiler invocation | [Worker-local Rust dependency caching](#worker-local-rust-dependency-caching) |
 | What a cache cleanup would actually touch | [Inspecting a RABS store](#inspecting-a-rabs-store) |
+| How to save and verify the coordinator's publication history | [Backing up the RABS index](#backing-up-the-rabs-index) |
 | How to test a small edit in a busy checkout | [Clean Git overlays for shared working trees](#clean-git-overlays-for-shared-working-trees) |
 
 ### Companion skill
@@ -873,6 +874,7 @@ rch gc --scratch [--apply]                      # include idle build temp folder
 rch cache warm|status [--workers <id>...]       # remote source/target caches
 rch cache clean [--older 24h] [--base DIR]... [--execute]  # preview local staging cleanup by default
 rch rabs gc plan|run|history [--cas-root DIR] [--mode normal|emergency]
+rch rabs backup create|status|verify --dir DIR
 rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
@@ -1531,6 +1533,37 @@ with two recorded action keys and the matching `--cas-root`. The comparison
 identifies which input components differ. If the key matched but serving
 was refused, use the recorded outcome instead, for example
 `rch why refusal --outcome trust-refused`.
+
+### Backing up the RABS index
+
+The coordinator keeps publication decisions, pins and quarantines in
+`meta.sqlite`. A copy of that file alone can miss commits still in SQLite's
+write-ahead log. Run the following as the store owner on the coordinator
+host, with the same `RABS_STATE_DIR` as `rabsd`. The daemon can keep running.
+Choose a private directory outside the store, preferably on another disk.
+
+```bash
+set -o pipefail
+export RABS_BACKUP_DIR=/backups/rabs
+generation=$(rch --json rabs backup create | jq -er '.data.backup.generation') &&
+  rch rabs backup verify --generation "$generation" &&
+  rch --json rabs backup status
+```
+
+`create` can make the final directory if its parent exists. `status` reports
+the newest generation, its age and the last failure. It checks file sizes.
+`verify` reads the whole copy and checks it against its manifest. Naming the
+generation checks the exact copy you just made, even if a scheduled backup
+finishes in the meantime.
+
+To schedule backups, give `rabsd` the same `RABS_BACKUP_DIR` in its service
+environment and create the directory before starting the service. The
+defaults are one backup per hour, up to three readable generations and
+10 GiB in total. The byte limit can reduce the count. Manual backups keep
+older generations unless you pass `--keep` or `--max-bytes`.
+Keep separate copies of the blobs and private keys. The manifest detects
+damage but cannot authenticate a replacement of both files. See the
+[backup settings and failure handling](docs/rabs-cas-maintenance.md#back-up-the-metadata-index).
 
 ### Inspecting a RABS store
 
