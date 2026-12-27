@@ -5252,8 +5252,15 @@ fn os_gate_admits_worker(
         )
 }
 
-/// The pinned case of [`os_gate_admits_worker`]. Jobs and isolated sources keep
-/// the strict rule: a job's fresh result folders need Linux.
+/// The pinned case of [`os_gate_admits_worker`]. Jobs keep the strict rule: a
+/// job's fresh result folders need Linux (`validate_fresh_result_command`).
+///
+/// An isolated source (a clean overlay, or a project outside the canonical
+/// root) is admitted like any other build. Selection checks each worker's
+/// `remote_base` for it already (`source_topology_for_worker`), and Mac workers
+/// run clean-overlay builds that target darwin. Excluding it left out the case
+/// this rule was written for: all 571 refusals of franken_electrician's builds
+/// pinned to mac-mini-max (12-24 and 12-25) were clean-overlay builds (bd-0586t).
 ///
 /// Only a list of exactly one name is a pin, as in `ExecutionRequirements::pins`.
 /// `rch` also names workers itself: a retry asks for one untried worker as
@@ -5270,7 +5277,6 @@ fn pin_admits_native_worker(
 ) -> bool {
     required_os.is_none()
         && !request.job_mode
-        && !request.isolated_source
         && declared_os.is_some_and(|declared| declared.eq_ignore_ascii_case(dispatcher_os))
         && matches!(request.preferred_workers.as_slice(), [pinned] if pinned.as_str() == worker_id)
 }
@@ -8873,13 +8879,18 @@ printf 'cargo 1.99.0\n'
             None,
             "darwin"
         ));
-        // Jobs and isolated sources keep the strict rule.
+        // Jobs keep the strict rule: their fresh result folders need Linux.
         let mut job = request.clone();
         job.job_mode = true;
         assert!(!on_darwin(&job, Some("darwin"), None));
+        // A clean overlay is an isolated source. franken_electrician's pinned
+        // builds were all clean overlays, so the rule must admit them.
         let mut isolated = request.clone();
         isolated.isolated_source = true;
-        assert!(!on_darwin(&isolated, Some("darwin"), None));
+        assert!(on_darwin(&isolated, Some("darwin"), None));
+        let mut isolated_job = isolated.clone();
+        isolated_job.job_mode = true;
+        assert!(!on_darwin(&isolated_job, Some("darwin"), None));
         // Only a single name is the caller's pin. A retry sends rch's own choice
         // of one worker twice, and a list of several may be a queued wait.
         let mut retried = request.clone();
@@ -8931,6 +8942,43 @@ printf 'cargo 1.99.0\n'
                 .any(|code| code == "os.declared_mismatch"),
             "diagnostics must agree with selection: {:?}",
             native.reason_codes
+        );
+
+        // The same pin from a clean overlay: an isolated source, staged under the
+        // worker's remote_base. Every franken_electrician build pinned to
+        // mac-mini-max was one of these (bd-0586t), so it must be taken too.
+        let staged = pool.get(&WorkerId::new("native-worker")).await.unwrap();
+        staged.config.write().await.remote_base = Some("/mnt/native/rch".into());
+        let mut caps = staged.capabilities().await;
+        caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/mnt/native/rch".into(),
+            free_gb: Some(100.0),
+            total_gb: Some(200.0),
+        });
+        staged.set_capabilities(caps).await;
+        let mut overlay = request.clone();
+        overlay.isolated_source = true;
+        overlay.source_topology = Some(rch_common::SourceTopology {
+            canonical_root: "/fallback/staging".into(),
+            alias_root: "/fallback/staging".into(),
+        });
+        let result = selector.select(&pool, &overlay).await;
+        let selected = result
+            .worker
+            .expect("a pinned worker of this dispatcher's OS takes a clean overlay");
+        assert_eq!(selected.config.read().await.id.as_str(), "native-worker");
+        // A job keeps the strict rule even when pinned.
+        let mut job = overlay.clone();
+        job.job_mode = true;
+        let result = selector.select(&pool, &job).await;
+        let chosen = match result.worker {
+            Some(worker) => Some(worker.config.read().await.id.as_str().to_string()),
+            None => None,
+        };
+        assert_ne!(
+            chosen.as_deref(),
+            Some("native-worker"),
+            "a pinned job must not reach a worker of the dispatcher's OS"
         );
 
         // A retry of an unpinned build names the worker twice. That is rch's
