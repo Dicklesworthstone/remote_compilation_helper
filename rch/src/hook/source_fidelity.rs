@@ -1018,9 +1018,10 @@ fn create_clean_overlay_source_namespace(
         "clean-overlay source namespace cap exceeded"
     );
     let namespace = tempfile::Builder::new()
-        .prefix("rch-source-namespace-")
+        .prefix(&crate::transfer::source_namespace_prefix())
         .tempdir()
         .context("create private clean-overlay namespace skeleton")?;
+    super::overlay_copy::remove_on_exit(namespace.path().to_owned());
     for directory in directories {
         let relative = selected_source_path(
             directory
@@ -5696,6 +5697,48 @@ exit "$status"
         .unwrap();
         assert!(complete.path().join("src/file").is_file());
         assert!(complete.path().join("symlink-placeholder").is_file());
+    }
+
+    /// bd-k4nsx: `rch exec` ends through `process::exit`, which drops nothing.
+    /// One folder per source root stayed in the temp folder each time.
+    #[cfg(unix)]
+    #[test]
+    fn exit_process_leaves_no_source_namespace_behind() {
+        const CHILD: &str = "RCH_TEST_SOURCE_NAMESPACE_EXIT";
+        const NAME: &str = "exit_process_leaves_no_source_namespace_behind";
+        if std::env::var_os(CHILD).is_some() {
+            let _held = ["first", "second"].map(|name| {
+                let namespace = create_clean_overlay_source_namespace(
+                    &[PathBuf::from("src").join(name)],
+                    &[PathBuf::from("src")],
+                )
+                .unwrap();
+                assert!(namespace.path().join("src").join(name).is_file());
+                println!("made {}", namespace.path().display());
+                namespace
+            });
+            super::super::exit_process(7);
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{}::{NAME}",
+                module_path!().split_once("::").unwrap().1
+            ))
+            .env(CHILD, "1")
+            .env("TMPDIR", temporary.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let made = text
+            .lines()
+            .filter_map(|line| line.split_once("made ").map(|(_, path)| Path::new(path)))
+            .collect::<Vec<_>>();
+        assert_eq!(made.len(), 2, "{text}");
+        assert!(made.iter().all(|path| path.starts_with(temporary.path())));
+        assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

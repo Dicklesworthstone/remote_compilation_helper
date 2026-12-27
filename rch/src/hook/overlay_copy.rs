@@ -11,16 +11,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// `rch exec` ends through `process::exit`, which drops nothing.
 static REMOVE_ON_EXIT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Leave the process without leaving a private copy behind. A killed client
-/// cannot do this; the next clean-overlay upload removes its copy.
+/// Have [`exit_process`] remove a private temporary folder of this client.
+pub(super) fn remove_on_exit(folder: PathBuf) {
+    REMOVE_ON_EXIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(folder);
+}
+
+/// Leave the process without leaving a private folder behind. A killed client
+/// cannot do this; the next clean-overlay upload removes its folders.
 pub(super) fn exit_process(code: i32) -> ! {
-    let copies = std::mem::take(
+    let folders = std::mem::take(
         &mut *REMOVE_ON_EXIT
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
     );
-    for copy in copies {
-        let _ = std::fs::remove_dir_all(copy);
+    for folder in folders {
+        let _ = std::fs::remove_dir_all(folder);
     }
     std::process::exit(code)
 }
@@ -53,10 +61,7 @@ impl OverlayCopy {
             .tempdir()
             .context("create a private folder for the selected clean-overlay files")?;
         let private = std::fs::canonicalize(directory.path())?;
-        REMOVE_ON_EXIT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(private.clone());
+        remove_on_exit(private.clone());
         // Only the outer folder is closed to other users. The tree inside has
         // the checkout's modes, which rsync applies to the worker's root too.
         let root = private.join("source");
