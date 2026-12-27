@@ -8769,6 +8769,12 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "rabs operation list" => (path, "--cas-root missing", Failure),
         "rabs backup create" => (path, "--dir backups --cas-root missing", Failure),
         "rabs backup status" | "rabs backup verify" => (path, "--dir missing", Failure),
+        "rabs backup inspect" => (
+            path,
+            "--dir missing --generation 1 --source-root /offline --cluster-id local \
+             --database-sha256 0000000000000000000000000000000000000000000000000000000000000000",
+            Failure,
+        ),
         "why miss" => (path, "--prior missing --current absent", Failure),
         "why refusal" => (path, "--outcome first-seen", Success),
         "why fragmentation"
