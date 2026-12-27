@@ -122,7 +122,16 @@ fn render_snapshot(snapshot: &FootprintSnapshot, out: &mut impl Write) -> io::Re
             || "no fresh measurement".into(),
             |gib| format!("{gib:.2} GiB"),
         );
-        if let (FootprintSource::Family, Some(kind), Some(packages)) =
+        if record.source == FootprintSource::Family
+            && record.version == 7
+            && let Some(script) = &record.command
+        {
+            writeln!(
+                out,
+                "  script family: {} — {high_water}",
+                script.escape_debug()
+            )?;
+        } else if let (FootprintSource::Family, Some(kind), Some(packages)) =
             (record.source, &record.kind, &record.command)
         {
             writeln!(
@@ -305,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn footprint_project_listing_labels_the_kind_of_each_package_family() {
+    fn footprint_project_listing_labels_each_package_and_script_family() {
         let snapshot: FootprintSnapshot = serde_json::from_value(serde_json::json!({
             "project": "project",
             "observed_unix": 1_800_000_000,
@@ -324,6 +333,13 @@ mod tests {
                     "sample_count": 1, "valid_sample_count": 1, "complete_sample_count": 0,
                     "high_water_gib": 18.0, "latest_observed_unix": 1_800_000_000,
                     "pool_count": 0, "qualified_pool_count": 0
+                },
+                {
+                    "source": "family", "version": 7, "retired": false,
+                    "kind": "other", "scope": null, "command": "gate.sh",
+                    "sample_count": 2, "valid_sample_count": 2, "complete_sample_count": 0,
+                    "high_water_gib": 38.0, "latest_observed_unix": 1_800_000_000,
+                    "pool_count": 0, "qualified_pool_count": 0
                 }
             ]
         }))
@@ -333,6 +349,7 @@ mod tests {
         let rendered = String::from_utf8(bytes).unwrap();
         assert!(rendered.contains("package family: CargoCheck -p core — 2.00 GiB"));
         assert!(rendered.contains("package family: CargoTest -p core — 18.00 GiB"));
+        assert!(rendered.contains("script family: gate.sh — 38.00 GiB"));
         assert!(!rendered.contains("cold admission growth budget"));
     }
 

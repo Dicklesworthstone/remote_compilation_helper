@@ -289,3 +289,31 @@ fn daemon_toml_log_level_is_the_base_level_below_rch_log_level() {
         }
     }
 }
+
+/// A journal or a file stores color codes as text. On one host they were a
+/// sixth of what the daemon wrote to syslog (bd-vg4tj).
+#[test]
+fn the_daemon_log_has_no_color_codes_without_a_terminal() {
+    for (force_color, colored) in [(None, false), (Some("1"), true)] {
+        let root = fixture();
+        let mut command = daemon_command(&root);
+        command.env_remove("RCH_LOG_LEVEL").env_remove("RUST_LOG");
+        if let Some(value) = force_color {
+            command.env("FORCE_COLOR", value);
+        }
+        let mut child = OwnedDaemon(command.spawn().unwrap());
+        assert_serving(&mut child, &root.join("runtime/rch.sock"), &root);
+        drop(child);
+        let log = fs::read_to_string(root.join("daemon.stdout")).unwrap();
+        assert!(
+            log.contains("Starting RCH daemon"),
+            "FORCE_COLOR={force_color:?}: {log}"
+        );
+        assert_eq!(
+            log.contains('\x1b'),
+            colored,
+            "FORCE_COLOR={force_color:?}: {log}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

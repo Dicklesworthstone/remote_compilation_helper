@@ -16712,9 +16712,8 @@ fn test_explicit_workspace_owner_survives_staged_cargo_execution() {
 #[cfg(unix)]
 #[test]
 fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
-    use super::dependency_closure::{
-        build_owned_sync_closure_layout, workspace_metadata_sync_patterns,
-    };
+    use super::dependency_closure::build_owned_sync_closure_layout;
+    use super::transfer_orchestration::select_workspace_root;
     use rch_common::cargo_path_deps::{SelectedCargoEntry, validate_selected_cargo_tree_at};
     use std::collections::BTreeMap;
     use std::fs;
@@ -16877,16 +16876,24 @@ fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
         let mut rsync = Command::new("rsync");
         rsync.arg("-a");
         if entry.mode == SyncClosureMode::WorkspaceMetadata {
-            // Exercise real rsync selection with the production filters. Full
-            // roots contain only these source files and Cargo's lockfile.
-            let selection = TransferPipeline::new(
-                entry.local_root.clone(),
-                "foreign-owner".into(),
-                entry.root_hash.clone(),
-                rch_common::TransferConfig::default(),
-            )
-            .with_workspace_metadata_selection(workspace_metadata_sync_patterns())
-            .with_workspace_root_files();
+            // Exercise real rsync selection with the filters a build sets up.
+            // Full roots contain only these source files and Cargo's lockfile.
+            let pipeline = || {
+                TransferPipeline::new(
+                    entry.local_root.clone(),
+                    "foreign-owner".into(),
+                    entry.root_hash.clone(),
+                    rch_common::TransferConfig::default(),
+                )
+            };
+            let overlay = select_workspace_root(pipeline(), true);
+            let overlay = overlay.source_content_filter_policy().0.unwrap();
+            assert!(overlay.iter().any(|pattern| pattern.contains("Cargo.toml")));
+            assert!(
+                !overlay.iter().any(|pattern| pattern.contains("pins.lock")),
+                "a clean overlay takes that file from its base commit: {overlay:?}"
+            );
+            let selection = select_workspace_root(pipeline(), false);
             for pattern in selection.source_content_priority_excludes() {
                 rsync.arg("--exclude").arg(pattern);
             }

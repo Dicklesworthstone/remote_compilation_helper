@@ -1927,6 +1927,10 @@ esac
 
 /// Send a request to the daemon via Unix socket and get the response body
 fn send_request(socket_path: &Path, request: &str) -> std::io::Result<String> {
+    read_response(&open_request(socket_path, request)?)
+}
+
+fn open_request(socket_path: &Path, request: &str) -> std::io::Result<UnixStream> {
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -1934,9 +1938,12 @@ fn send_request(socket_path: &Path, request: &str) -> std::io::Result<String> {
     // Send request
     writeln!(stream, "{}", request)?;
     stream.flush()?;
+    Ok(stream)
+}
 
+fn read_response(stream: &UnixStream) -> std::io::Result<String> {
     // Read response
-    let reader = BufReader::new(&stream);
+    let reader = BufReader::new(stream);
     let mut response = String::new();
     let mut in_body = false;
 
@@ -4673,6 +4680,105 @@ total_slots = 4
             send_request(&socket_path, "GET /health").is_err()
         },
     )?;
+
+    harness.mark_passed();
+    Ok(())
+}
+
+/// A cache cleaner takes the folder with the socket and the state files while
+/// one build runs and another one waits (bd-c4chd). The same daemon must go on
+/// with both, be reachable again, and have its files back.
+#[test]
+fn test_daemon_survives_the_removal_of_its_folder() -> HarnessResult<()> {
+    let _guard = rch_common::test_guard!();
+    let harness = TestHarnessBuilder::new("daemon_folder_removed")
+        .cleanup_on_success(true)
+        .cleanup_on_failure(false)
+        .rchd_binary(rchd_binary_path())
+        .env("RCH_MOCK_SSH", "1")
+        .env("RCH_MOCK_SSH_STDOUT", "health_check")
+        .build()?;
+    harness.create_workers_config(
+        r#"
+[[workers]]
+id = "test-worker"
+host = "localhost"
+user = "test"
+total_slots = 4
+"#,
+    )?;
+    let folder = harness.socket_path("cache");
+    std::fs::create_dir(&folder)?;
+    let socket_path = folder.join("rch.sock");
+    let socket_arg = socket_path.to_string_lossy().to_string();
+    harness.start_daemon(&["--socket", &socket_arg, "--foreground"])?;
+    harness.wait_for_socket(&socket_path, Duration::from_secs(10))?;
+
+    let json = |request: &str| -> serde_json::Value {
+        serde_json::from_str(&send_request(&socket_path, request).unwrap()).unwrap()
+    };
+    let long = Duration::from_secs(60);
+    let often = Duration::from_millis(50);
+    let select = |project: &str, wrapper: &str| {
+        format!(
+            "GET /select-worker?project={project}&command=make&runtime=none&cores=4\
+             &hook_pid={}&local_wrapper_id={wrapper}",
+            std::process::id()
+        )
+    };
+    let wrapper = || rch_common::job_identity::JobIdentity::new_local().local_wrapper_id;
+    harness.wait_for("the worker to become ready", long, often, || {
+        let probe = format!("{}&dry_run=1", select("probe", &wrapper()));
+        !json(&probe)["worker"].is_null()
+    })?;
+    let running_wrapper = wrapper();
+    let running = json(&select("running", &running_wrapper));
+    let running_id = running["build_id"].as_u64().expect("a running build");
+    let waiting_wrapper = wrapper();
+    let waiting = open_request(
+        &socket_path,
+        &format!("{}&wait=1", select("waiting", &waiting_wrapper)),
+    )?;
+    waiting.set_read_timeout(Some(long))?;
+    harness.wait_for("the second build to wait", long, often, || {
+        !admission_snapshot(&socket_path).queued_build_ids.is_empty()
+    })?;
+    let before = admission_snapshot(&socket_path);
+    let pid = json("GET /status")["daemon"]["pid"].clone();
+
+    std::fs::rename(&folder, harness.socket_path("removed"))?;
+
+    harness.wait_for("the daemon to be reachable again", long, often, || {
+        send_request(&socket_path, "GET /health").is_ok_and(|body| body.contains("healthy"))
+    })?;
+    assert_eq!(json("GET /status")["daemon"]["pid"], pid);
+    let after = admission_snapshot(&socket_path);
+    assert_eq!(after.daemon_incarnation, before.daemon_incarnation);
+    assert_eq!(after.active_build_ids, [running_id]);
+    assert_eq!(after.queued_build_ids, before.queued_build_ids);
+    let history = socket_path.with_extension("history.jsonl");
+    harness.wait_for("the state files to be back", long, often, || {
+        [
+            "jsonl",
+            "ownership.json",
+            "footprints.json",
+            "live_checkouts.json",
+        ]
+        .iter()
+        .all(|extension| history.with_extension(extension).is_file())
+    })?;
+    let ownership = std::fs::read_to_string(history.with_extension("ownership.json"))?;
+    for wrapper in [&running_wrapper, &waiting_wrapper] {
+        assert!(ownership.contains(wrapper.as_str()), "{ownership}");
+    }
+
+    // The build that waited all along gets the worker on its old connection.
+    json(&format!(
+        "POST /release-worker?worker=test-worker&slots=4&build_id={running_id}\
+         &local_wrapper_id={running_wrapper}&exit_code=0"
+    ));
+    let answer: serde_json::Value = serde_json::from_str(&read_response(&waiting)?).unwrap();
+    assert_eq!(answer["worker"]["id"], "test-worker", "{answer}");
 
     harness.mark_passed();
     Ok(())

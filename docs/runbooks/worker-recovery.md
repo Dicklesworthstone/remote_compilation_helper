@@ -328,6 +328,17 @@ only 2 GB, the same as for new builds, unless the worker was bypassed because
 keep a worker with a small tmpfs out until space is freed there or you run
 `rch workers enable <worker-id>`.
 
+**`/tmp` in memory with a limit per user:** systemd lets each user fill at most
+80 % of a tmpfs `/tmp`. At that limit nothing can be written there, although `df`
+still shows free space. Workers newer than 2.1.52 try a 16 MB reservation in such a
+`/tmp` for every report. When it is refused they report 0 GB free, builds stay
+away, and `rch workers probe <worker-id>` shows the reason as a warning. The worker
+takes builds again by itself once files there are gone. To see who holds the room:
+
+```bash
+ssh worker 'du -xsk /tmp/* 2>/dev/null | sort -rn | head'
+```
+
 The recovery inventory also queries every installed Rust toolchain. A manual
 worker probe can succeed while the daemon's shorter recovery probe times out.
 If logs show that timeout, measure the complete inventory and give it enough
@@ -378,6 +389,11 @@ pass and its absence from the dispatcher queue does not prove remote termination
 ### Abandoned GC claims on non-root Linux workers
 
 A worker can retire an abandoned claim only after checking every process's working directory, root, open descriptors and command line. `incomplete-handles` means the claim remains in place. On Linux, an ordinary login often cannot inspect descriptors held by other users, including root.
+
+The daemon's periodic stale-target sweep releases such claims by itself once they
+are six hours old, on Linux and macOS workers. It logs every claim it releases,
+and every old one it has to keep with the reason. `rch gc --apply` does the same
+at once.
 
 Target GC, local staging cleanup and upload scratch pruning also need reliable
 process visibility. On Linux they use the system reader below when present.

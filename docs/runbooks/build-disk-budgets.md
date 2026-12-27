@@ -131,27 +131,41 @@ Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`
 or `--package` also has a family for exactly that package set, in any order.
 When the command needs family evidence, its package family takes precedence
-over the project's narrow family. The project family applies if the package's
-largest sample hit the growth limit. A package set without a fresh sample gets
+over the project's narrow family. A package set without a fresh sample gets
 the default, or less if the project's eight measurements are all below it. The
-project's heaviest test does not raise it.
+project's heaviest test does not raise it, not even after a stop.
 `rch footprints show --command` lists the package family as a version 6 family
 row whose command column shows its `-p` arguments. At startup the daemon builds
 any missing package family from the measurements it already holds for that
 package set's exact commands.
 
+A job that runs a shell script has a family for that script. The file name
+counts, not the folder or the arguments, because both often name a new commit.
+A script without a measurement of its own starts from the 16 GiB default, or
+less than the largest job of the project if that is smaller. A command measured
+before keeps its own figure, and new arguments get the largest measurement of
+the script. `rch footprints show` lists these as version 7 script families, and
+the daemon builds missing ones at startup too. A command that names no `.sh`
+file still gets the largest measurement of the project's unclassified commands.
+Releases up to 2.1.52 use that largest measurement for new scripts as well.
+
 If a command hits its budget at the largest observed growth, its next cold
-estimate is the largest of the project family, the default prior and 1.6 times
+estimate is the largest of its package family, the default prior and 1.6 times
 the growth it was stopped at, even after an earlier success. With the 25%
 margin, 1.6 times makes the next budget twice that growth. For example, a
 2 GiB cold success gets a 4 GiB allowance.
-If the next run stops at 5 GiB and the project family measured 32 GiB,
-the next allowance is 40 GiB before worker limits. In a project without
-measurements, a `cargo test` stopped at its 15 GiB budget gets 30 GiB next,
-then 60 GiB. A tie at 5 GiB retains
+If the next run of a `cargo test -p core` stops at 5 GiB, the default of 10 GiB
+is the largest of the three, and the next allowance is 13 GiB before worker
+limits. In a project without measurements, a `cargo test` stopped at its 15 GiB
+budget gets 30 GiB next, then 60 GiB. A tie at 5 GiB retains
 the stop. The fallback ends when a larger measurement supersedes the stop
 or the stop expires. Hitting a growth limit does not trigger an automatic
 retry.
+
+A command without a package set takes the project family instead: if that
+measured 32 GiB, its next allowance is 40 GiB. Releases up to 2.1.52 do this for
+package sets too. On 25 December 2026 a set stopped at 14 GiB waited that way for
+49 GiB, which no Linux worker could promise, so no run could correct the figure.
 
 ### A build that outgrows its budget
 
@@ -672,6 +686,11 @@ Before launch only the first output scan may run on, up to five minutes: every
 30,000 entries it has looked up allow it another 30 seconds. A disk that hardly
 answers does not get that far, so the build is refused there and can go to
 another worker.
+
+A network share mounted `soft` reports a late answer as an error of the one
+lookup that waited for it (`Operation timed out`). Probes and walks then look
+again until their deadline, so only a share that stays away longer ends the
+build.
 
 A complete usage receipt certifies that execution ended, remaining writers
 stopped, and the final output scan passed. It also binds the original exit

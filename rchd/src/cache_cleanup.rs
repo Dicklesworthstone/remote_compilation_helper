@@ -366,7 +366,7 @@ fn build_cleanup_command_with_source_guard(
          fi; \
          ratio_kb=$((total_kb / 1000 * low_disk_permille)); \
          if [ \"$ratio_kb\" -gt \"$threshold_kb\" ]; then threshold_kb=$ratio_kb; fi; \
-         removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; held=0; \
+         removed=0; freed_kb=0; low_disk=0; remove_errors=0; rm_failures=0; orphans_killed=0; held=0; \
          rch_cleanup_report() {{ \
            printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s held=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$1\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\" \"$held\"; \
          }}; \
@@ -463,7 +463,7 @@ fn build_cleanup_command_with_source_guard(
            dir=$__gc_candidate; \
            size_kb=$(du -sk \"$dir\" 2>/dev/null | awk '{{print $1}}'); \
            if [ -z \"$size_kb\" ]; then size_kb=0; fi; \
-         if rm -rf \"$dir\" 2>/dev/null; then \
+         if {{ {remove_dir}; }} 2>/dev/null; then \
            removed=$((removed + 1)); \
            freed_kb=$((freed_kb + size_kb)); \
          elif [ ! -d \"$dir\" ]; then \
@@ -475,11 +475,11 @@ fn build_cleanup_command_with_source_guard(
              freed_kb=$((freed_kb + size_kb)); \
              printf 'RCH_CLEANUP_HUSK_REAPED dir=%s\\n' \"$dir\" >&2; \
            else \
-             remove_errors=$((remove_errors + 1)); \
+             remove_errors=$((remove_errors + 1)); rm_failures=$((rm_failures + 1)); \
              printf 'RCH_CLEANUP_RM_FAILURE dir=%s kb=%s\\n' \"$dir\" \"$size_kb\" >&2; \
            fi; \
          else \
-           remove_errors=$((remove_errors + 1)); \
+           remove_errors=$((remove_errors + 1)); rm_failures=$((rm_failures + 1)); \
            printf 'RCH_CLEANUP_RM_FAILURE dir=%s kb=%s\\n' \"$dir\" \"$size_kb\" >&2; \
          fi; \
            if ! rch_cleanup_source_candidate_end \"$dir\"; then \
@@ -507,6 +507,7 @@ fn build_cleanup_command_with_source_guard(
         empty_run_dir_minutes = empty_run_dir_minutes,
         identity = rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
         disk_measurement = CLEANUP_DISK_MEASUREMENT,
+        remove_dir = rch_common::stale_target_reap::tree_removal_fragment("\"$dir\""),
         activity_guard = CLEANUP_SOURCE_ACTIVITY_GUARD,
         source_guard = source_guard,
         source_transaction = CLEANUP_SOURCE_TRANSACTION,
@@ -2687,7 +2688,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         assert!(command.contains("active_grace_minutes=5"));
         assert!(command.contains("-mmin -\"$active_grace_minutes\""));
         assert!(command.contains("case \"$dir\" in \"$base\"/*)"));
-        assert!(command.contains("if rm -rf \"$dir\""));
+        assert!(command.contains("if { rm -rf -- \"$dir\""));
         assert!(command.contains("remove_errors=$((remove_errors + 1))"));
         assert!(command.contains("if [ \"$remove_errors\" -gt 0 ]; then exit 1; fi"));
         assert!(command.contains("RCH_CLEANUP_METRICS"));
@@ -2988,7 +2989,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             .find("if rch_cleanup_source_activity \"$__gc_candidate\"")
             .unwrap();
         let claimed = command.find("dir=$__gc_candidate; ").unwrap();
-        let removal = command.find("if rm -rf \"$dir\"").unwrap();
+        let removal = command.find("if { rm -rf -- \"$dir\"").unwrap();
         let retired = command
             .find("if ! rch_cleanup_source_candidate_end \"$dir\"")
             .unwrap();
@@ -3220,7 +3221,7 @@ case "$MODE" in
       [ "$MODE" != lost ] || exit 1
       free=40
     done ;;
-  evict)
+  evict|stuck)
     [ -d "$FIXTURE/cache/z project/.rch-target-w-pool-old" ] || free=35
     [ -d "$FIXTURE/cache/a/.rch-target" ] || free=40 ;;
 esac
@@ -3231,7 +3232,31 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .unwrap();
-        for mode in ["above", "line", "incomplete", "concurrent", "lost", "evict"] {
+        // An old source folder that no `rm` can remove (bd-rdn1y).
+        write_shim(
+            &root,
+            "rm",
+            r#"#!/bin/sh
+case "$*" in *"/cache/stuck/source") exit 1 ;; esac
+for real in /usr/bin/rm /bin/rm; do [ -x "$real" ] && exec "$real" "$@"; done
+exit 127
+"#,
+        );
+        for mode in [
+            "above",
+            "line",
+            "incomplete",
+            "concurrent",
+            "lost",
+            "evict",
+            "stuck",
+        ] {
+            let evicts = matches!(mode, "evict" | "stuck");
+            let stuck = (mode == "stuck").then(|| {
+                pool("z project/.rch-target-w-pool-old", 4);
+                pool("a/.rch-target", 3);
+                pool("stuck/source", 80)
+            });
             let output = run_cleanup_script(&command, |shell| {
                 shell
                     .env("FIXTURE", &root)
@@ -3243,9 +3268,17 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert_eq!(
                 output.status.success(),
-                mode != "lost",
+                !matches!(mode, "lost" | "stuck"),
                 "{mode}: {output:?}"
             );
+            if let Some(folder) = &stuck {
+                assert!(folder.is_dir());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains(&format!("RCH_CLEANUP_RM_FAILURE dir={}", folder.display())),
+                    "{output:?}"
+                );
+            }
             let result = rch_common::CommandResult {
                 exit_code: output.status.code().unwrap(),
                 stdout: stdout.to_string(),
@@ -3254,7 +3287,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
             };
             assert_eq!(
                 audit_admission_pass(&WorkerId::new("test"), &result).is_ok(),
-                !matches!(mode, "lost" | "incomplete"),
+                !matches!(mode, "lost" | "incomplete" | "stuck"),
                 "{mode}: {result:?}"
             );
             if mode == "lost" {
@@ -3265,7 +3298,10 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
             }
             let metrics = parse_cleanup_metrics(&stdout).unwrap();
             assert!(!metrics.low_disk_mode);
-            assert_eq!(metrics.remove_errors, u64::from(mode == "lost"));
+            assert_eq!(
+                metrics.remove_errors,
+                u64::from(matches!(mode, "lost" | "stuck"))
+            );
             assert_eq!(
                 stdout.contains("reason=admission_line"),
                 !matches!(mode, "above" | "line"),
@@ -3281,7 +3317,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
                 }),
                 "{mode}: leaked GC claim"
             );
-            if mode == "evict" {
+            if evicts {
                 let mut truncated = result.clone();
                 truncated
                     .stdout
@@ -3637,6 +3673,66 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(stdout.contains("removed=1"), "{stdout}");
         assert!(stdout.contains("remove_errors=0"), "{stdout}");
+    }
+
+    /// A job's Go cache or copied Git data is read-only, and the worker's user
+    /// may not be root (bd-rdn1y).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_command_opens_read_only_folders_to_remove_an_old_source() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let _guard = test_guard!();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let source = root.join("cache/offroot/repo with ' quote");
+        let objects = source.join("lane/git-input/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join("pack"), b"read-only").unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"foreign").unwrap();
+        symlink(&outside, objects.join("link")).unwrap();
+        age_dir(&objects.join("pack"));
+        age_dir(&source.join("lane"));
+        for folder in [&outside, &objects, &source.join("lane/git-input")] {
+            mode(folder, 0o555);
+        }
+        // Permissions do not stop root, so this `rm` fails once and then names
+        // what is still closed.
+        let shim_dir = root.join("bin");
+        std::fs::create_dir(&shim_dir).unwrap();
+        write_shim(
+            &shim_dir,
+            "rm",
+            "#!/bin/sh\ncase \"$*\" in *git-input*|*/lane) \
+             [ -e \"${0%/*}/tried\" ] || { : > \"${0%/*}/tried\"; exit 1; }; \
+             find \"$3\" -type d ! -perm -u=rwx > \"${0%/*}/closed\" ;; esac\n\
+             for real in /usr/bin/rm /bin/rm; do [ -x \"$real\" ] && exec \"$real\" \"$@\"; done\n\
+             exit 127\n",
+        );
+        let (stdout, stderr, code) =
+            run_sweep(&root.join("cache"), std::slice::from_ref(&shim_dir));
+        let kept = outside.metadata().unwrap().permissions().mode() & 0o777;
+        mode(&outside, 0o755);
+        for folder in [&source.join("lane/git-input"), &objects] {
+            if folder.exists() {
+                mode(folder, 0o755);
+            }
+        }
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(stdout.contains("removed=1"), "{stdout}{stderr}");
+        assert!(stdout.contains("remove_errors=0"), "{stdout}{stderr}");
+        assert!(!source.join("lane").exists());
+        assert_eq!(
+            std::fs::read_to_string(shim_dir.join("closed")).unwrap(),
+            ""
+        );
+        // The linked folder keeps its mode and content.
+        assert_eq!(kept, 0o555);
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"foreign");
     }
 
     #[cfg(target_os = "linux")]

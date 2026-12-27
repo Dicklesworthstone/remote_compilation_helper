@@ -381,7 +381,14 @@ USAGE:
     Check,
 
     /// Inspect, follow, cancel or retrieve an existing durable job (never replay it)
+    ///
+    /// Without a subcommand: every job that is not settled, and the settled
+    /// jobs of the last 24 hours, without their recovery data.
     Jobs {
+        /// List every job ever kept, with its recovery data (can be hundreds of megabytes)
+        #[arg(long)]
+        all: bool,
+
         #[command(subcommand)]
         action: Option<commands::jobs::JobsAction>,
     },
@@ -1635,9 +1642,10 @@ Each invocation measures a fresh compile. Use 'rch workers compare' for stored S
     /// By default a drained worker completes active builds but refuses new ones,
     /// including jobs that request it by name (RCH_WORKER=<id>): those are
     /// refused, not queued. Use this before maintenance or when you want to
-    /// gracefully stop a worker. Use 'rch workers enable' to resume normal operation.
+    /// gracefully stop a worker. The drain also holds after a daemon restart.
+    /// Use 'rch workers enable' to resume normal operation.
     #[command(after_help = r#"EXAMPLES:
-    rch workers drain css     # Drain worker 'css' (completes active builds)
+    rch workers drain css    # Drain worker 'css' (completes active builds)
 
 The worker will transition: HEALTHY → DRAINING → DRAINED (when jobs finish)
 Use 'rch workers list' to monitor the drain progress.
@@ -2849,7 +2857,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
             } => handle_status(workers, jobs, fleet, remediation, &ctx).await,
             Commands::Check => commands::check(&ctx).await,
             Commands::Queue { watch, follow } => commands::queue_status(watch, follow, &ctx).await,
-            Commands::Jobs { action } => commands::jobs::run(action, &ctx).await,
+            Commands::Jobs { all, action } => commands::jobs::run(action, all, &ctx).await,
             Commands::Cancel {
                 build_id,
                 all,
@@ -3630,6 +3638,7 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             "queue_depth":{"type":"integer"}, "workers_total":{"type":"integer"},
             "slots_available":{"type":"integer"}, "slots_total":{"type":"integer"}
         }),
+        // The counts are not required: `jobs --all` has every job instead.
         "jobs" | "jobs pending" => json!({
             "complete":{"type":"boolean"}, "jobs":{"type":"array"}, "journal_errors":{"type":"array"}
         }),
@@ -7706,10 +7715,11 @@ fn print_retained_sources(report: &serde_json::Value, style: &ui::Theme) {
     let total_mb = report["total_kb"].as_u64().unwrap_or(0) / 1024;
     let unclaimed_mb = report["unclaimed_kb"].as_u64().unwrap_or(0) / 1024;
     println!(
-        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; --apply keeps them, rchd removes unclaimed ones after 3 days):",
+        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; --apply keeps them, rchd removes unclaimed ones after {} hours):",
         trees.len(),
         total_mb,
         unclaimed_mb,
+        rch_common::stale_target_reap::RETAINED_SOURCE_MIN_AGE_MINUTES / 60,
     );
     for tree in trees {
         println!(

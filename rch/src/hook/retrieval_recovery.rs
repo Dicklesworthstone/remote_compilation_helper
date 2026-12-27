@@ -21290,12 +21290,16 @@ esac
                 let bin = root.join("bin");
                 std::fs::create_dir(&bin).unwrap();
                 let ssh = bin.join("ssh");
+                // The umask is that of a login on many workers. The lock folder
+                // does not exist yet, so the first command creates it, and the
+                // reserve refuses one that is group-writable.
                 // sed passes the worker's lock session on line by line. It must not
                 // hold the session's stderr open after the remote command ended.
                 std::fs::write(
                     &ssh,
                     r#"#!/bin/sh
 set -eu
+umask 002
 root=$RCH_TEST_WITHOUT_OUTPUTS_ROOT
 while [ "$#" -gt 0 ]; do
     case $1 in fixture.invalid | worker@fixture.invalid) break ;; esac

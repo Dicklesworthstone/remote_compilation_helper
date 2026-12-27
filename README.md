@@ -2776,7 +2776,8 @@ rch jobs cancel "$id"                       # stops the build
 ### Same-identity job recovery
 
 ```bash
-rch jobs                                      # list durable local job leases
+rch jobs                                      # list unsettled jobs and those of the last 24 hours
+rch jobs --all                                # list every job ever kept, with its recovery data
 rch jobs pending                              # find wrappers still awaiting settlement
 rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
@@ -2784,6 +2785,13 @@ rch jobs recover <wrapper-id> --timeout-secs 300
 rch jobs recover --without-outputs <wrapper-id> # end a finished job, copy nothing
 rch jobs forget <wrapper-id>                   # retire an eligible phantom build
 ```
+
+`rch jobs` lists every job that is not settled, whatever its age, and the settled
+jobs that were last heard from in the past 24 hours. `has_recovery` says whether a
+job has recovery data, which this list leaves out. `older_settled_count` and
+`retained_evidence_count` say how many settled jobs and replaced journals it leaves
+out. `rch jobs --all` prints all of them with their recovery data, which can be
+hundreds of megabytes on a busy dispatcher.
 
 New job leases record the canonical socket of the daemon that receives their
 admission. `attach`, `cancel`, `recover`, and `forget` use that recorded daemon
@@ -2875,8 +2883,8 @@ job before retrying.
 
 Use the exact `rchw-` prefix and lowercase, hyphenated UUID from the receipt.
 The CLI checks the 64 MiB limit before allocating the document and while reading it.
-The full `rch jobs --json` listing reports unreadable entries in `journal_errors`
-and still includes readable neighbors.
+`rch jobs --json`, with or without `--all`, reports unreadable entries in
+`journal_errors` and still includes readable neighbors.
 
 Single-job lookup errors still exit 1. Read `error.code` and
 `error.context.reason` in JSON or TOON. `rch --schema jobs show` describes
@@ -3043,8 +3051,8 @@ the command prints the readable rows, sets `complete` to `false` and exits 1.
 Check that flag before treating an empty array as an all-clear.
 
 `acknowledged_terminal_count` includes acknowledged failures. For example,
-a finished job with exit 102 can have missing outputs. Use the full `rch jobs`
-listing to investigate those jobs. A terminal state without
+a finished job with exit 102 can have missing outputs. Use `rch jobs`, or
+`rch jobs --all` for older ones, to investigate those jobs. A terminal state without
 acknowledgement stays visible in `pending`, as does a nonterminal state with
 an unexpected acknowledgement. Neither observation authorizes a fresh run.
 
@@ -3804,7 +3812,7 @@ The resulting growth allowance includes at least 2 GiB or 25% above the estimate
 worker reserve floors and active reservations are accounted for separately.
 Recent high-water measurements are retained for 30 days in
 `history.footprints.json` beside the build history. When that is a runtime
-directory that a reboot empties, `rchd` also keeps
+directory that a reboot empties, or the user's cache folder, `rchd` also keeps
 [copies in the state directory](docs/runbooks/daemon-restart.md#daemon-state-after-a-reboot).
 
 On a worker where you have measured smaller builds, set `max_build_growth_gib = 12`
@@ -3853,7 +3861,7 @@ rch footprints forget franken_engine-5d919732
 ```
 
 With `--command`, the reset removes that command's exact measurements, warm
-pool evidence and matching copies in the current project and package families.
+pool evidence and matching copies in the current project, package and script families.
 It preserves legacy observations and unrelated family samples. Without
 `--command`, the reset removes recognized evidence for that project. Project
 IDs are literal and unknown schemas are preserved. The daemon persists a reset
@@ -4745,7 +4753,7 @@ an interrupted move without replacing an existing retained tree. The native Rust
 checked before source ownership is acquired.
 
 While the worker target reaper is enabled, `rchd` removes these siblings once
-they are more than three days old. A sibling stays, at any age, while a source
+they are more than 12 hours old. A sibling stays, at any age, while a source
 claim covers it, a process uses it, something is mounted in it, or it contains
 a `.sbh-protect` marker or a Git repository. A check that cannot be completed
 also keeps it. The daemon log names every removal and counts what was kept.
