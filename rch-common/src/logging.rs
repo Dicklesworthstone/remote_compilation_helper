@@ -144,7 +144,29 @@ pub struct LoggingGuards {
 /// Returns guards that must be kept alive for the duration of the program
 /// (particularly when file logging is enabled).
 pub fn init_logging(config: &LogConfig) -> Result<LoggingGuards> {
-    init_logging_with_options(config, None::<Identity>, true)
+    init_logging_with_options(config, None::<Identity>, console_color(config))
+}
+
+/// Whether the console log gets colors: only on a terminal, because a journal,
+/// a pipe and a file store the escape codes as text (bd-vg4tj).
+fn console_color(config: &LogConfig) -> bool {
+    use std::io::IsTerminal as _;
+    let terminal = if config.use_stderr {
+        std::io::stderr().is_terminal()
+    } else {
+        std::io::stdout().is_terminal()
+    };
+    color_allowed(
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var("FORCE_COLOR").ok().as_deref(),
+        terminal,
+    )
+}
+
+/// `NO_COLOR` and `FORCE_COLOR` decide before the terminal does, as in
+/// `OutputContext`.
+fn color_allowed(no_color: bool, force_color: Option<&str>, terminal: bool) -> bool {
+    !no_color && force_color.map_or(terminal, crate::ui::context::force_color_enables)
 }
 
 /// Initialize logging with an independently filtered event or span layer.
@@ -156,7 +178,7 @@ pub fn init_logging_with_layer<L>(config: &LogConfig, layer: L) -> Result<Loggin
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
-    init_logging_with_options(config, Some(layer), true)
+    init_logging_with_options(config, Some(layer), console_color(config))
 }
 
 fn build_writer(
@@ -355,6 +377,25 @@ mod tests {
             _context: tracing_subscriber::layer::Context<'_, Registry>,
         ) {
             self.0.lock().unwrap().push(event.metadata().target());
+        }
+    }
+
+    #[test]
+    fn only_a_terminal_or_force_color_turns_console_color_on() {
+        // (NO_COLOR is set, FORCE_COLOR, terminal, color)
+        for (no_color, force_color, terminal, color) in [
+            (false, None, true, true),
+            (false, None, false, false),
+            (false, Some("1"), false, true),
+            (false, Some("0"), true, false),
+            (true, None, true, false),
+            (true, Some("1"), true, false),
+        ] {
+            assert_eq!(
+                color_allowed(no_color, force_color, terminal),
+                color,
+                "NO_COLOR={no_color} FORCE_COLOR={force_color:?} terminal={terminal}"
+            );
         }
     }
 
