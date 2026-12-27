@@ -45,7 +45,8 @@ fn label(value: &Value) -> Option<u64> {
 fn admission(result: &Value, status: i32) -> Option<Value> {
     let reference = &result["admission"];
     let build = reference["remote_build_id"].as_str()?.parse::<u64>().ok()?;
-    if result["location"] != "remote"
+    if result["api_version"] != "1.0"
+        || result["location"] != "remote"
         || result["worker_id"] != reference["worker_id"]
         || result["remote_exit_code"] != status
         || reference["strict_remote"] != true
@@ -54,14 +55,30 @@ fn admission(result: &Value, status: i32) -> Option<Value> {
     {
         return None;
     }
-    Some(json!({
+    let reference = json!({
         "wrapper": label(&reference["local_wrapper_id"])?,
         "last": [label(&reference["worker_id"])?, build],
         "count": result["remote_attempts"].as_u64()?,
         "admission_ms": result["admission_ms"].as_u64()?,
         "pipeline_ms": result["pipeline_ms"].as_u64()?,
         "selection_us": result["selection_us"].as_u64(),
-    }))
+    });
+    valid_admission(&reference).then_some(reference)
+}
+
+fn valid_admission(reference: &Value) -> bool {
+    let Some([worker, build]) = reference["last"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    reference["wrapper"].is_u64()
+        && worker.is_u64()
+        && build
+            .as_u64()
+            .is_some_and(|id| (1..(1 << 63)).contains(&id))
+        && reference["count"].as_u64().is_some_and(|n| n > 0)
+        && reference["admission_ms"].is_u64()
+        && reference["pipeline_ms"].is_u64()
+        && (reference["selection_us"].is_null() || reference["selection_us"].is_u64())
 }
 
 pub(super) fn observe(command: &[String]) -> Result<String, String> {
@@ -271,12 +288,13 @@ pub(super) fn inspect(path: &Path, expected: usize, spool: &[&str]) -> Result<Va
                 && c["request"].is_u64()
                 && c["argv"].is_u64()
                 && c["elapsed_ns"].is_u64()
-                && matches!(
-                    (c["outcome"].as_str(), c["exit"].as_u64()),
-                    (Some("refused"), Some(1..=255))
-                        | (Some("delivered"), Some(0..=255))
-                        | (Some("unconfirmed"), _)
-                )
+                && match (c["outcome"].as_str(), c["exit"].as_u64()) {
+                    (Some("refused"), Some(1..=255)) => c["admission"].is_null(),
+                    (Some("delivered"), Some(0..=255)) => valid_admission(&c["admission"]),
+                    (Some("unconfirmed"), Some(0..=255)) => true,
+                    (Some("unconfirmed"), None) => c.get("exit").is_some_and(Value::is_null),
+                    _ => false,
+                }
         });
         if let Some(id) = call.as_ref().and_then(|c| c["request"].as_u64())
             && !requests.insert(id)
@@ -289,6 +307,7 @@ pub(super) fn inspect(path: &Path, expected: usize, spool: &[&str]) -> Result<Va
     // Keep only bounded records for the requested calls. A second copy of
     // the same prefix invalidates the request, irrespective of file order.
     let mut records: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+    let mut truncated = HashSet::new();
     for line in spool {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -296,10 +315,13 @@ pub(super) fn inspect(path: &Path, expected: usize, spool: &[&str]) -> Result<Va
         let Some(id) = value["timing"]["dispatch"]["request"].as_u64() else {
             continue;
         };
-        if requests.contains(&id) && !repeated.contains(&id) {
+        if requests.contains(&id) && !repeated.contains(&id) && !truncated.contains(&id) {
             let rows = records.entry(id).or_default();
             if rows.len() == MAX_ATTEMPTS || line.len() > 64 * 1024 {
-                repeated.insert(id);
+                // This disqualifies the dispatcher window alone. The parent
+                // still observed a result and measured its own elapsed time.
+                truncated.insert(id);
+                rows.clear();
             } else {
                 rows.push(value);
             }
@@ -493,6 +515,41 @@ mod tests {
         let report = inspect(&duplicates, 2, &spool).unwrap();
         assert_eq!(report["missing"], 2);
         assert_eq!(report["matched"], 0);
+
+        let overflow = vec![spool[0]; MAX_ATTEMPTS + 1];
+        let report = inspect(&path, 4, &overflow).unwrap();
+        assert_eq!(report["matched"], 0);
+        assert_eq!(report["delivered"], 1);
+        assert_eq!(report["samples"][0]["elapsed_ns"], call["elapsed_ns"]);
+
+        let invalid = scratch.path.join("invalid.ndjsonl");
+        refused["outcome"] = "delivered".into();
+        std::fs::write(&invalid, refused.to_string()).unwrap();
+        let report = inspect(&invalid, 1, &spool).unwrap();
+        assert_eq!(report["missing"], 1);
+        assert_eq!(report["delivered"], 0);
+    }
+
+    #[test]
+    fn observation_admission_requires_the_observed_exit_and_acknowledgement() {
+        let mut result = json!({
+            "api_version": "1.0", "location": "remote", "worker_id": "w",
+            "remote_exit_code": 101, "remote_attempts": 2, "admission_ms": 8, "pipeline_ms": 10,
+            "admission": {"local_wrapper_id": "private-wrapper", "worker_id": "w",
+                "remote_build_id": "9007199254740993", "strict_remote": true,
+                "terminal_acknowledged": true}
+        });
+        let verified = admission(&result, 101).unwrap();
+        assert_eq!(verified["last"][1], 9_007_199_254_740_993_u64);
+        assert!(!verified.to_string().contains("private"));
+        assert!(admission(&result, 0).is_none());
+        for field in ["worker_id", "strict_remote", "terminal_acknowledged"] {
+            let mut broken = result.clone();
+            broken["admission"][field] = false.into();
+            assert!(admission(&broken, 101).is_none());
+        }
+        result["remote_attempts"] = 0.into();
+        assert!(admission(&result, 101).is_none());
     }
 
     #[test]
