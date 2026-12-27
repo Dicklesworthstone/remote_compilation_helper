@@ -21561,6 +21561,19 @@ here="s#/var/tmp/rch-source-authority-locks#$root/locks#g
 s#/tmp/rch-source-authority-locks#$root/old-locks#g"
 command=$(printf '%s\n' "$*" | sed "$here")
 case $command in *rsync*) printf '%s\n' "$command" >> "$root/copies" ;; esac
+case $command in
+    *"command -v flock"*)
+        if [ -f "$root/pause-reclaim" ]; then
+            : > "$root/reclaiming"
+            i=0
+            while [ ! -f "$root/resume-reclaim" ]; do
+                i=$((i+1))
+                [ "$i" -lt 500 ] || exit 98
+                sleep 0.02
+            done
+        fi
+        ;;
+esac
 input=$root/input.$$
 mkfifo "$input"
 exec 3<&0
@@ -21704,6 +21717,7 @@ exit "$code"
             "changed",
             "cancelled",
             "journal",
+            "journal-during-reclaim",
         ];
         let Some(PrivateSourceJob {
             base,
@@ -21825,7 +21839,8 @@ exit "$code"
                 .await
                 .unwrap()
             );
-        } else if case == "journal" {
+        }
+        let change_admission = || {
             // The live handle still remembers this grant but the durable
             // journal now describes another admission.
             let mut other = client.snapshot();
@@ -21836,6 +21851,11 @@ exit "$code"
                 .unwrap()
                 .publish(&serde_json::to_vec_pretty(&other).unwrap())
                 .unwrap();
+        };
+        if case == "journal" {
+            change_admission();
+        } else if case == "journal-during-reclaim" {
+            std::fs::write(base.join("pause-reclaim"), b"").unwrap();
         }
         let logins = || {
             std::fs::read_to_string(base.join("logins"))
@@ -21847,20 +21867,42 @@ exit "$code"
         // The real caller also requires the independent supervisor evidence
         // checked by DiskUsageCapture::observed_exit_255. Exercise both
         // decisions with the same worker receipt, including false above.
-        let confirmed = session
-            .confirm_live_execution(
-                &pipeline,
-                result.exit_code,
-                own_255,
-                &mut sources,
-                &mut pair,
-            )
-            .await;
+        let confirm = session.confirm_live_execution(
+            &pipeline,
+            result.exit_code,
+            own_255,
+            &mut sources,
+            &mut pair,
+        );
+        let confirmed = if case == "journal-during-reclaim" {
+            // The first journal check passed. Hold the worker call open
+            // until the durable admission changes underneath this client.
+            let change = async {
+                while !base.join("reclaiming").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                change_admission();
+                std::fs::write(base.join("resume-reclaim"), b"").unwrap();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(confirm, change)
+            })
+            .await
+            .expect("worker did not reattach after the journal change");
+            outcome
+        } else {
+            confirm.await
+        };
         assert_eq!(std::fs::read(folder.join("starts")).unwrap(), b"start\n");
-        if case == "journal" {
+        if case == "journal" || case == "journal-during-reclaim" {
             let error = confirmed.unwrap_err();
             assert!(error.to_string().contains("original unfinished execution"));
-            assert_eq!(logins() - before, 1, "no reattachment attempted");
+            if case == "journal" {
+                assert_eq!(logins() - before, 1, "no reattachment attempted");
+            } else {
+                assert!(sources.is_none() && pair.is_none());
+                assert_eq!(client.snapshot().recovery, journal);
+            }
             let disk = DurableLeaseWriter::load(&session.recipe.wrapper_id).unwrap();
             assert_eq!(disk.snapshot().identity.remote_build_id, Some(42));
             assert!(!retained.exists() && !base.join("copies").exists());
