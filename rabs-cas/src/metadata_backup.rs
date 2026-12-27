@@ -492,10 +492,26 @@ fn add_generation(
             oldest += 1;
         }
     }
+    // A linked generation never counts as a readable copy. Once it is
+    // older than the retention window, move just the link out of the
+    // generation namespace. Its target must never be opened or pruned.
+    let bounded = retired > 0 || kept.len() >= limits.keep;
+    let mut unusable = 0;
+    for entry in entries.iter().filter(|entry| entry.manifest.is_err()) {
+        if bounded
+            && entry.generation < kept[0].generation
+            && generation_path(&place.path, entry.generation).is_symlink()
+            && place.retire(entry.generation, &mut problems)
+        {
+            retired += 1;
+        } else {
+            unusable += 1;
+        }
+    }
     Ok(BackupReport {
         kept: kept.len(),
         retired,
-        unusable: entries.iter().filter(|e| e.manifest.is_err()).count(),
+        unusable,
         problems,
         manifest,
     })
@@ -1343,6 +1359,15 @@ impl BackupDirectory {
         let doomed = self.path.join(format!(
             "{UNFINISHED_PREFIX}retired-{generation:0GENERATION_DIGITS$}"
         ));
+        if !doomed
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            problems.push(format!(
+                "cannot retire generation {generation} over an existing entry"
+            ));
+            return false;
+        }
         if let Err(error) = fs::rename(&from, &doomed).map_err(io("retire", &from)) {
             problems.push(error.to_string());
             return false;
@@ -2420,6 +2445,28 @@ mod tests {
     }
 
     #[test]
+    fn a_generation_link_cannot_evict_a_copy_or_overwrite_a_retired_link() {
+        let world = World::new();
+        world.back_up(2).unwrap();
+        let link = generation_path(&world.backups, 2);
+        let target = world.temp.path().join("unavailable");
+        symlink(&target, &link).unwrap();
+        let report = world.back_up(2).unwrap();
+        assert_eq!((report.kept, report.retired, report.unusable), (2, 0, 1));
+        assert_eq!(world.listed(), (vec![1, 3], vec![2]));
+        let prior = world
+            .backups
+            .join(format!("{UNFINISHED_PREFIX}retired-{:020}", 2));
+        let original = world.temp.path().join("prior");
+        symlink(&original, &prior).unwrap();
+        let report = world.back_up(2).unwrap();
+        assert_eq!((report.kept, report.retired, report.unusable), (2, 1, 1));
+        assert_eq!(world.listed(), (vec![3, 4], vec![2]));
+        assert_eq!(fs::read_link(link).unwrap(), target);
+        assert_eq!(fs::read_link(prior).unwrap(), original);
+    }
+
+    #[test]
     fn a_stray_file_or_link_in_an_old_generation_stops_neither_backups_nor_bounds() {
         let world = World::new();
         for _ in 0..3 {
@@ -2430,21 +2477,30 @@ mod tests {
         let moved = world.temp.path().join("moved");
         fs::rename(generation(2), &moved).unwrap();
         symlink(&moved, generation(2)).unwrap();
+        assert_eq!(world.listed(), (vec![1, 3], vec![2]));
+        assert!(world.verify(Some(2)).is_err());
 
         // Both leave the list. Only what a backup wrote here is removed.
         let report = world.back_up(2).unwrap();
         assert_eq!((report.kept, report.retired), (2, 2));
+        assert_eq!(report.unusable, 0);
         assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
         assert_eq!(world.listed(), (vec![3, 4], vec![]));
         let retired = world
             .backups
             .join(format!("{UNFINISHED_PREFIX}retired-{:020}", 1));
         assert_eq!(names(&retired), ["notes"]);
+        let link = world
+            .backups
+            .join(format!("{UNFINISHED_PREFIX}retired-{:020}", 2));
+        assert_eq!(fs::read_link(&link).unwrap(), moved);
         assert_eq!(names(&moved), [BACKUP_MANIFEST, BACKUP_DATABASE]);
         let report = world.back_up(2).unwrap();
         assert_eq!((report.kept, report.retired), (2, 1));
         assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
         assert_eq!(fs::read(retired.join("notes")).unwrap(), b"mine");
+        assert_eq!(fs::read_link(link).unwrap(), moved);
+        assert_eq!(names(&moved), [BACKUP_MANIFEST, BACKUP_DATABASE]);
         fs::rename(&retired, world.temp.path().join("handled")).unwrap();
         assert_eq!(world.back_up(2).unwrap().problems.len(), 1);
     }

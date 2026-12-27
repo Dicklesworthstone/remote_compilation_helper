@@ -488,6 +488,11 @@ Only files that a backup wrote are removed. If you put something else into an ol
 backup, it stays behind in a `.unfinished-retired-N` directory. The `problems` of
 each later backup mention it until you move it away.
 
+A symbolic link in place of a generation is unusable. It never counts
+toward the number of readable copies. When it ages out of the retention
+window, rotation moves the link itself to `.unfinished-retired-N` and
+reports it. The target stays untouched.
+
 A backup with a missing file or a wrong size is unusable. It is neither counted nor
 removed, and the daemon's events and `backup status` report it. Use `backup verify`
 for a full read of one copy or `backup inspect` for all retained copies.
