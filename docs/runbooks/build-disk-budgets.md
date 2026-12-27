@@ -476,12 +476,17 @@ on both. What a build writes to a share does not train its disk estimate,
 because other hosts write there too; its supervisor's own measurement still
 does.
 
+On Linux the same holds for a `remote_base` on a tmpfs, so a worker can take
+isolated builds in memory for which its projects disk has no room. What lies
+there takes RAM, and the worker's memory limit for builds does not know that:
+give the tmpfs a size (`size=`) that leaves the running builds enough.
+
 Without that field every build is held to the smaller of the two disks and to
 the reservations on both. This is the case with an older `rch-wkr`, and on
-purpose when both folders are on local disks or both on shares: ZFS datasets,
-Btrfs subvolumes and APFS volumes look like separate devices but share one pool
-of free space. The pressure levels still follow whichever disk is tighter, so a
-nearly full projects disk takes the whole worker out of the pool.
+purpose when both folders are on local disks, both on shares or both in memory.
+ZFS datasets, Btrfs subvolumes and APFS volumes look like separate devices but
+share one pool of free space. The pressure levels still follow whichever disk is
+tighter, so a nearly full projects disk takes the whole worker out of the pool.
 
 A build that uses Cargo also needs its whole budget on the filesystem of the
 worker's shared Cargo cache: its `$TMPDIR`, else `/data/tmp`, else `/tmp`. If

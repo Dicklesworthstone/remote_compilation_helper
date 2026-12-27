@@ -3,7 +3,7 @@
 #[cfg(unix)]
 use anyhow::Result;
 #[cfg(unix)]
-pub(crate) use sizes::on_network;
+pub(crate) use sizes::{on_network, on_tmpfs};
 use std::path::Path;
 
 /// Native cache discovery and observation, before logging or Tokio.
@@ -941,6 +941,18 @@ mod sizes {
     pub(crate) fn on_network(path: &Path) -> bool {
         const MNT_LOCAL: u32 = 0x1000;
         rustix::fs::statfs(path).is_ok_and(|fs| fs.f_flags & MNT_LOCAL == 0)
+    }
+
+    /// Whether the path is known to lie in memory, on a tmpfs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_tmpfs(path: &Path) -> bool {
+        const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+        rustix::fs::statfs(path).is_ok_and(|fs| fs.f_type == TMPFS_MAGIC)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn on_tmpfs(_: &Path) -> bool {
+        false
     }
 
     fn folder(path: String) -> Option<Folder> {

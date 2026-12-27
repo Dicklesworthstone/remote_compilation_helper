@@ -1025,16 +1025,42 @@ pub(crate) struct BuildRoots {
     pub cargo_cache: Option<PathBuf>,
 }
 
+/// Where a folder's free space comes from, as far as that is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Space {
+    /// This host's drives, which can all share one pool.
+    Drive,
+    /// Another host.
+    Share,
+    /// This host's memory. A page that is swapped out goes to swap space that
+    /// was set aside before.
+    Memory,
+}
+
+impl Space {
+    fn of(path: &Path) -> Self {
+        if crate::cache::on_network(path) {
+            Self::Share
+        } else if crate::cache::on_tmpfs(path) {
+            Self::Memory
+        } else {
+            Self::Drive
+        }
+    }
+}
+
 impl BuildRoots {
     /// The staging root, if filling it takes nothing from a project root and
     /// the other way round. Different device numbers do not show that: ZFS
     /// datasets, Btrfs subvolumes and APFS volumes have their own and share
-    /// one pool. Only a share is known to have its space on another host.
-    fn separate_staging(&self, on_share: impl Fn(&Path) -> bool) -> Option<&PathBuf> {
+    /// one pool. Only a share and a tmpfs are known to take nothing from a
+    /// drive, and two of a kind can be the same one.
+    fn separate_staging(&self, space: impl Fn(&Path) -> Space) -> Option<&PathBuf> {
         self.staging.as_ref().filter(|staging| {
-            !self.projects.is_empty()
-                && on_share(staging)
-                && !self.projects.iter().any(|root| on_share(root))
+            let own = space(staging);
+            own != Space::Drive
+                && !self.projects.is_empty()
+                && !self.projects.iter().any(|root| space(root) == own)
         })
     }
 }
@@ -1045,7 +1071,7 @@ pub(crate) fn probe_build_reservations(roots: &BuildRoots) -> Result<BuildReserv
     probe_at(
         Registry::root_path(),
         roots,
-        crate::cache::on_network,
+        Space::of,
         // The same figures admission uses. Without them, report disk alone.
         (build_slots().ok(), memory_capacity()),
         Instant::now() + Duration::from_millis(250),
@@ -1055,11 +1081,11 @@ pub(crate) fn probe_build_reservations(roots: &BuildRoots) -> Result<BuildReserv
 fn probe_at(
     root: PathBuf,
     roots: &BuildRoots,
-    on_share: impl Fn(&Path) -> bool,
+    space: impl Fn(&Path) -> Space,
     (cpu_capacity, memory_capacity): (Option<u32>, Option<u64>),
     deadline: Instant,
 ) -> Result<BuildReservations> {
-    let separate = roots.separate_staging(on_share);
+    let separate = roots.separate_staging(space);
     let cpu = |entries: &[Entry]| {
         cpu_capacity.map(|capacity| {
             let (capacity_slots, reserved_slots) = cpu_charges(entries, capacity);
@@ -1992,7 +2018,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let worker = (Some(6), Some(30 * GIB));
         let probe = |root: PathBuf, worker, deadline| {
-            probe_at(root, &BuildRoots::default(), |_| false, worker, deadline)
+            let space = |_: &Path| Space::Drive;
+            probe_at(root, &BuildRoots::default(), space, worker, deadline)
         };
         let idle = |root: PathBuf| {
             let report = probe(root, worker, deadline).unwrap();
@@ -2151,21 +2178,28 @@ mod tests {
             staging: Some(folder("staging")),
             cargo_cache: None,
         };
-        let probe = |roots: &BuildRoots, shares: &[&str]| {
-            let on_share = |path: &Path| shares.iter().any(|share| path.ends_with(share));
+        let probe_in = |roots: &BuildRoots, projects: Space, staging: Space| {
+            let space = |path: &Path| {
+                if path.ends_with("staging") {
+                    staging
+                } else {
+                    projects
+                }
+            };
             let deadline = Instant::now() + Duration::from_secs(60);
             probe_at(
                 fixture.registry.root.clone(),
                 roots,
-                on_share,
+                space,
                 (Some(6), None),
                 deadline,
             )
             .unwrap()
         };
+        let probe = |roots: &BuildRoots| probe_in(roots, Space::Drive, Space::Share);
         let row = |reservation_row| Some(SeparateStagingDisk { reservation_row });
         // Known before the first build, or that one is held to the wrong disk.
-        let idle = probe(&both, &["staging"]);
+        let idle = probe(&both);
         assert_eq!((idle.disk.len(), idle.separate_staging), (0, row(None)));
 
         let samples = super::super::scan::filesystem_sample(&both.projects).unwrap();
@@ -2175,17 +2209,25 @@ mod tests {
         live.group = rustix::process::getpgrp().as_raw_nonzero().get() as u64;
         fixture.write_entries(vec![live.clone()]);
         // The test's two folders are on one device, so both rows show the build.
-        let apart = probe(&both, &["staging"]);
-        assert_eq!(
-            (apart.disk.len(), apart.separate_staging),
-            (2, row(Some(0)))
-        );
-        let none: &[&str] = &[];
-        for shares in [none, &["projects"], &["projects", "staging"]] {
-            let report = probe(&both, shares);
-            assert_eq!(report.separate_staging, None, "{shares:?}");
-            assert_eq!(report.disk.len(), 1, "{shares:?}");
-            assert_eq!(report.disk[0].reserved_bytes, 3 * GIB, "{shares:?}");
+        for (projects, staging, apart) in [
+            (Space::Drive, Space::Share, true),
+            // A worker that builds in memory (bd-zlu8t).
+            (Space::Drive, Space::Memory, true),
+            (Space::Memory, Space::Share, true),
+            (Space::Share, Space::Memory, true),
+            (Space::Drive, Space::Drive, false),
+            (Space::Share, Space::Drive, false),
+            (Space::Memory, Space::Drive, false),
+            // These can be the same share, or the same tmpfs.
+            (Space::Share, Space::Share, false),
+            (Space::Memory, Space::Memory, false),
+        ] {
+            let report = probe_in(&both, projects, staging);
+            let (rows, mark) = if apart { (2, row(Some(0))) } else { (1, None) };
+            let case = format!("projects {projects:?}, staging {staging:?}");
+            assert_eq!(report.separate_staging, mark, "{case}");
+            assert_eq!(report.disk.len(), rows, "{case}");
+            assert_eq!(report.disk[0].reserved_bytes, 3 * GIB, "{case}");
         }
         for roots in [
             BuildRoots {
@@ -2197,18 +2239,29 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let report = probe(&roots, &["staging"]);
+            let report = probe(&roots);
             assert_eq!(report.separate_staging, None, "{roots:?}");
             assert_eq!(report.disk.len(), 1, "{roots:?}");
         }
         // A build elsewhere leaves both disks without a row.
         live.devices = vec![device + 1];
         fixture.write_entries(vec![live]);
-        let elsewhere = probe(&both, &["staging"]);
+        let elsewhere = probe(&both);
         assert_eq!(
             (elsewhere.disk.len(), elsewhere.separate_staging),
             (0, row(None))
         );
+    }
+
+    /// bd-zlu8t: a build in memory was held to the free space of the projects
+    /// drive, which it does not write to. This asks the kernel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_in_memory_is_told_from_one_on_a_drive() {
+        // Linux keeps /dev in memory on every host and in containers.
+        assert_eq!(Space::of(Path::new("/dev")), Space::Memory);
+        assert_eq!(Space::of(Path::new("/usr")), Space::Drive);
+        assert_eq!(Space::of(Path::new("/does/not/exist")), Space::Drive);
     }
 
     /// bd-q7cdr: trj keeps the Cargo cache on a drive of its own. Admission
@@ -2233,7 +2286,13 @@ mod tests {
                     staging: staging.map(Path::to_owned),
                     cargo_cache: Some(cache.to_owned()),
                 },
-                |path| on_share && path == elsewhere,
+                |path| {
+                    if on_share && path == elsewhere {
+                        Space::Share
+                    } else {
+                        Space::Drive
+                    }
+                },
                 (Some(6), None),
                 Instant::now() + Duration::from_secs(60),
             )
