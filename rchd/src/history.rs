@@ -7447,11 +7447,12 @@ mod tests {
         assert_eq!(learned(filtered), raised);
         for later in 1..=5 {
             let sibling = format!("cargo test -p core --lib -- filter_{later}");
-            let growth = DiskGrowth::Reached(later * GIB);
+            // Even runs that write next to nothing count.
+            let growth = DiskGrowth::Reached((later - 1) * GIB / 5);
             run(&sibling, &format!("finished-{later}"), growth, 0);
             assert_eq!(learned(filtered), raised, "after {later}");
         }
-        run(filtered, "finished-6", DiskGrowth::Reached(2 * GIB), 0);
+        run(filtered, "finished-6", DiskGrowth::Reached(5 * GIB), 0);
         // The prior again: the set's largest run wrote 5 GiB. The stopped
         // command itself keeps its budget.
         assert_eq!(learned(filtered), Some(10.0));
