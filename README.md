@@ -1565,6 +1565,13 @@ Keep separate copies of the blobs and private keys. The manifest detects
 damage but cannot authenticate a replacement of both files. See the
 [backup settings and failure handling](docs/rabs-cas-maintenance.md#back-up-the-metadata-index).
 
+If `rabsd` reports `CAS recovery required`, preserve the entire store,
+including the SQLite journal files. The daemon refuses to start a new
+authority over incomplete publication history or to create a missing index
+beside an existing blob store. A backup generation is read-only. Pointing
+the daemon at it or copying its index over the live one cannot establish
+which coordinator owns the next publication.
+
 ### Inspecting a RABS store
 
 Start by identifying the storage you care about. `rch cache status` and

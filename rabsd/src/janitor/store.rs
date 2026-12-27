@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rabs_asupersync::daemon_runtime::SubsystemWork;
 use rabs_cas::blob_store::BlobStoreLayout;
-use rabs_cas::metadata_store::{RabsMetadataStore, RusqliteEngine, SqlMetadataStore};
+use rabs_cas::metadata_store::{RabsMetadataStore, RusqliteEngine, SqlEngine, SqlMetadataStore};
 use rabs_cas::startup_reconciliation::{ServingDecision, reconcile_startup};
 
 pub use rabs_cas::filesystem_inventory::OsFilesystem;
@@ -96,6 +96,48 @@ impl std::fmt::Debug for LiveCas {
     }
 }
 
+/// SQLite creates an empty database on a writable open. Never let that
+/// turn the loss of a previous index into an ordinary first boot.
+fn open_mount_index(root: &Path) -> Result<SqlMetadataStore<RusqliteEngine>, String> {
+    let index = root.join("meta.sqlite");
+    let exists = match index.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() != 0 => true,
+        Ok(_) => return Err("CAS recovery required for an empty or non-regular index".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("inspect CAS index: {error}")),
+    };
+    for name in [
+        "blobs",
+        "meta.sqlite-wal",
+        "meta.sqlite-shm",
+        "meta.sqlite-journal",
+    ] {
+        match root.join(name).symlink_metadata() {
+            Ok(_) if !exists => {
+                return Err("CAS recovery required for a missing index".into());
+            }
+            Ok(meta) if name != "blobs" && !meta.is_file() => {
+                return Err("CAS index sidecar is not a regular file".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect CAS {name}: {error}")),
+        }
+    }
+    let mut engine = RusqliteEngine::open(&index).map_err(|e| format!("metadata engine: {e:?}"))?;
+    // A valid SQLite file with no RABS schema is also not a fresh store.
+    // Use SQLite's view so a committed schema still in the WAL counts.
+    if exists
+        && engine
+            .query("SELECT version FROM schema_epochs LIMIT 1", &[])
+            .map_err(|_| "CAS recovery required for unavailable schema history")?
+            .is_empty()
+    {
+        return Err("CAS recovery required for empty schema history".into());
+    }
+    SqlMetadataStore::open(engine).map_err(|e| format!("metadata store: {e:?}"))
+}
+
 /// Exclusively mount the store and reconcile before any authority may be
 /// acquired. A failed mount never touches SQLite or blob metadata without the
 /// lock. The lock is released on every startup error and at the last owner drop.
@@ -123,15 +165,11 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     let cas_root =
         std::fs::canonicalize(cas_root).map_err(|e| format!("canonical CAS root: {e}"))?;
     let mount_lock = MountLock::acquire(&cas_root)?;
+    // Initialize the index before the blob layout. A crash between these
+    // steps must not leave a new layout looking like a lost index.
+    let mut store = open_mount_index(&cas_root)?;
     let layout = BlobStoreLayout::open(&cas_root.join("blobs"))
         .map_err(|e| format!("blob layout: {e:?}"))?;
-    let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite"))
-        .map_err(|e| format!("metadata engine: {e:?}"))?;
-    let mut store = SqlMetadataStore::open(engine).map_err(|e| format!("metadata store: {e:?}"))?;
-    // Secondary read indexes are installed once under exclusive mount ownership,
-    // never lazily on a compiler's consultation or while a writer is admitted.
-    rabs_cas::read_indexes::prepare_serving_indexes(&mut store)
-        .map_err(|e| format!("metadata query indexes: {e:?}"))?;
 
     // Finish every fallible filesystem observation before reconciliation is
     // allowed to remove a single location or tombstone. The mount lock spans
@@ -153,12 +191,22 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     let filesystem = OsFilesystem::new(vec![layout.root().to_path_buf()], &claimed)?;
     let report =
         reconcile_startup(&mut store, &filesystem).map_err(|e| format!("reconcile: {e:?}"))?;
+    // Every successful mount is shared with the coordinator. Returning a
+    // handle here would allow it to acquire a term over incomplete history.
+    let serving_refused = matches!(report.serving, ServingDecision::Refused(_));
+    if serving_refused {
+        return Err("CAS recovery required for incomplete authority or publication history".into());
+    }
+    // Install secondary read indexes once, before admitting any writer.
+    rabs_cas::read_indexes::prepare_serving_indexes(&mut store)
+        .map_err(|e| format!("metadata query indexes: {e:?}"))?;
+    mount_lock.verify(&cas_root)?;
 
     Ok(LiveCas {
         store: Mutex::new(store),
         layout,
         cas_root,
-        serving_refused: matches!(report.serving, ServingDecision::Refused(_)),
+        serving_refused,
         repaired: report.repaired.len(),
         reported: report.reported.len(),
         gc_seq: std::sync::atomic::AtomicU64::new(1),
@@ -290,6 +338,83 @@ mod tests {
         drop(first);
         let second = mount_and_reconcile(&cas_root).expect("re-mount");
         assert!(!second.serving_refused);
+    }
+
+    #[test]
+    fn existing_layout_or_journal_never_bootstraps_a_missing_index() {
+        let dir = private_tempdir();
+        let root = dir.path().join("cas");
+        let index = root.join("meta.sqlite");
+        drop(mount_and_reconcile(&root).unwrap());
+        let original = dir.path().join("retained-index");
+        std::fs::rename(&index, &original).unwrap();
+        for _ in 0..2 {
+            let reason = mount_and_reconcile(&root).unwrap_err();
+            assert!(reason.contains("missing index"), "{reason}");
+            assert!(!index.exists());
+        }
+        std::fs::File::create_new(&index).unwrap();
+        assert!(mount_and_reconcile(&root).unwrap_err().contains("empty"));
+        assert_eq!(index.metadata().unwrap().len(), 0);
+
+        for name in ["meta.sqlite-wal", "meta.sqlite-shm", "meta.sqlite-journal"] {
+            let other = private_tempdir();
+            let sidecar = other.path().join(name);
+            std::fs::write(&sidecar, b"preserve").unwrap();
+            let reason = mount_and_reconcile(other.path()).unwrap_err();
+            assert!(reason.contains("missing index"), "{reason}");
+            assert_eq!(std::fs::read(sidecar).unwrap(), b"preserve");
+            assert!(!other.path().join("meta.sqlite").exists());
+            assert!(!other.path().join("blobs").exists());
+        }
+    }
+
+    #[test]
+    fn a_foreign_sqlite_database_never_acquires_a_cas_schema() {
+        use rabs_cas::metadata_store::SqlValue;
+
+        let dir = private_tempdir();
+        let index = dir.path().join("meta.sqlite");
+        {
+            let mut engine = RusqliteEngine::open(&index).unwrap();
+            engine
+                .execute("CREATE TABLE unrelated (n INTEGER)", &[])
+                .unwrap();
+        }
+        let reason = mount_and_reconcile(dir.path()).unwrap_err();
+        assert!(reason.contains("schema history"), "{reason}");
+        assert!(!dir.path().join("blobs").exists());
+        let mut engine = RusqliteEngine::open(&index).unwrap();
+        let tables = engine
+            .query("SELECT name FROM sqlite_master WHERE type = 'table'", &[])
+            .unwrap();
+        assert_eq!(tables, vec![vec![SqlValue::Text("unrelated".into())]]);
+    }
+
+    #[test]
+    fn a_backup_generation_is_never_opened_as_a_live_store() {
+        use rabs_cas::metadata_backup::{
+            BackupLimits, create_backup, create_backup_directory, generation_path, verify_backup,
+        };
+        let dir = private_tempdir();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("cas");
+        let backups = base.join("backups");
+        drop(mount_and_reconcile(&root).unwrap());
+        create_backup_directory(&root, &backups).unwrap();
+        let limits = BackupLimits {
+            keep: 1,
+            max_total_bytes: 1 << 30,
+        };
+        let manifest = create_backup(&root, &backups, limits, &|| false)
+            .unwrap()
+            .manifest;
+        let generation = generation_path(&backups, manifest.generation);
+        let reason = mount_and_reconcile(&generation).unwrap_err();
+        assert!(reason.contains("metadata backup"), "{reason}");
+        assert!(!generation.join(MOUNT_LOCK).exists());
+        assert!(!generation.join("blobs").exists());
+        assert_eq!(verify_backup(&backups, None, &|| false).unwrap(), manifest);
     }
 
     #[test]

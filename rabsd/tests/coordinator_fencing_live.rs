@@ -229,6 +229,57 @@ fn coordinator_dies_after_prepare_before_commit() {
 }
 
 #[test]
+fn incomplete_generation_history_never_reaches_boot_authority() {
+    use rabs_cas::metadata_store::{RusqliteEngine, SqlEngine, SqlMetadataStore};
+
+    let dir = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = dir.path().join("cas");
+    let index = root.join("meta.sqlite");
+    {
+        let cas = Arc::new(mount_and_reconcile(&root).unwrap());
+        let coord = CoordLive::with_cas(Arc::clone(&cas));
+        let authority = coord.acquire_boot_authority(&cluster_id()).unwrap();
+        assert_eq!(authority.term, 1);
+        install_admission_world(&mut *cas.store().lock().unwrap(), &authority);
+    }
+
+    // Hide only the durable generation floor. Keep the generation, active
+    // authority, admitted attempt and original value for the positive control.
+    let change = |sql| {
+        let mut engine = RusqliteEngine::open(&index).unwrap();
+        assert_eq!(engine.execute(sql, &[]).unwrap(), 1);
+    };
+    change("UPDATE generation_high_water SET kind = 'held' WHERE kind = 'action-generation'");
+    let snapshot = || {
+        SqlMetadataStore::open_inspection(&index)
+            .unwrap()
+            .differential_snapshot()
+            .unwrap()
+    };
+    let before = snapshot();
+    for _ in 0..2 {
+        let reason = mount_and_reconcile(&root).unwrap_err();
+        assert!(reason.contains("incomplete authority"), "{reason}");
+        let boot = boot_binary(dir.path(), "800");
+        let stdout = String::from_utf8_lossy(&boot.stdout);
+        assert!(!boot.status.success(), "{stdout}");
+        assert!(stdout.contains(&reason), "{stdout}");
+        assert!(!stdout.contains("coord-authority-acquired"), "{stdout}");
+        assert_eq!(snapshot(), before);
+    }
+
+    change("UPDATE generation_high_water SET kind = 'action-generation' WHERE kind = 'held'");
+    let boot = boot_binary(dir.path(), "800");
+    assert!(boot.status.success(), "{boot:?}");
+    let mut store = SqlMetadataStore::open_inspection(&index).unwrap();
+    assert_eq!(store.authority_term_high_water(&cluster_id()).unwrap(), 2);
+    assert!(store.generation_state(11).unwrap().unwrap().tombstoned);
+}
+
+#[test]
 fn coordinator_recovers_released_authority_without_reusing_term() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let cas_root = dir.path().join("cas");

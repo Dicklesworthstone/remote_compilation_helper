@@ -516,8 +516,26 @@ backup together with its manifest, so compare the digest with the one in the
 daemon's event when that matters. Backups do not contain the blobs, and a
 published result is only usable while its blobs exist.
 
-There is no restore command yet. Do not copy a backup over `meta.sqlite` by hand:
-an older index brings back older authority terms and generation numbers.
+### If the daemon refuses to mount the store
+
+On startup the daemon checks for a missing index beside a blob layout or
+SQLite sidecars, an empty index and missing schema history. It checks the
+authority, generation and publication records before repairing missing
+replica locations or clearing stale GC tombstones. An incomplete history
+stops the mount before the coordinator can acquire a term. A readable
+store with an ordinary missing replica can still start and repair its
+location records.
+
+On `CAS recovery required`, keep the database, sidecars, blobs, backup
+generations and coordinator events together for inspection. Leave the
+mount lock in place. A directory containing the backup manifest
+`manifest.txt` cannot be mounted for writes.
+
+Do not install an older index over `meta.sqlite`. It can pass the integrity
+check while missing a later publication or quarantine. A local mount lock
+cannot establish that another host has stopped publishing. Keep the
+store offline if the latest authoritative state or the former writer's
+status is unknown.
 
 ## Explicitly enable physical reclamation
 

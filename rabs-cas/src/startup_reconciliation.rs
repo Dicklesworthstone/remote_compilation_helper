@@ -88,6 +88,23 @@ impl MountLock {
             }
             hold(dir)?
         };
+        // A completed backup has the same index filename as a live store.
+        // Never install a mount lock or open it for writes, even when the
+        // manifest is unreadable. Shared inspection remains available.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(feature = "reference-sqlite", test)
+        ))]
+        if exclusive {
+            match root
+                .join(crate::metadata_backup::BACKUP_MANIFEST)
+                .symlink_metadata()
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("check CAS backup manifest: {error}")),
+                Ok(_) => return Err("refusing writable mount of a metadata backup".into()),
+            }
+        }
         let path = root.join(MOUNT_LOCK);
         let mut options = OpenOptions::new();
         options.read(true);
@@ -334,9 +351,8 @@ pub(crate) fn physical_location_path(
     }
 }
 
-/// Run startup reconciliation: repair location/tombstone drift against
-/// filesystem reality, report orphans, and evaluate authoritative
-/// completeness fail-closed.
+/// Check authoritative completeness before repairing location/tombstone
+/// drift or reporting orphans. Preserve the original index on refusal.
 ///
 /// # Errors
 /// Store errors from the underlying queries/repairs.
@@ -346,6 +362,18 @@ pub fn reconcile_startup(
 ) -> Result<StartupReport, StoreError> {
     let mut repaired = Vec::new();
     let mut reported = Vec::new();
+
+    // Missing replicas may be a consequence of looking at the wrong
+    // generation. Preserve their bindings and pending GC evidence until
+    // the authority and publication records have been reconciled.
+    let incomplete = authoritative_incompleteness(store)?;
+    if !incomplete.is_empty() {
+        return Ok(StartupReport {
+            repaired,
+            reported,
+            serving: ServingDecision::Refused(incomplete),
+        });
+    }
 
     // Resolve every physical backing before repairing any metadata. A pack
     // location's #offset suffix is not part of its filesystem pathname, and a
@@ -412,17 +440,10 @@ pub fn reconcile_startup(
         }
     }
 
-    // 4. Authoritative completeness — fail-closed (R119).
-    let incomplete = authoritative_incompleteness(store)?;
-
     Ok(StartupReport {
         repaired,
         reported,
-        serving: if incomplete.is_empty() {
-            ServingDecision::Allowed
-        } else {
-            ServingDecision::Refused(incomplete)
-        },
+        serving: ServingDecision::Allowed,
     })
 }
 
@@ -834,6 +855,31 @@ mod tests {
         // Repairs are durable: a second pass finds nothing.
         let again = reconcile_startup(&mut store, &filesystem).unwrap();
         assert!(again.repaired.is_empty());
+    }
+
+    #[test]
+    fn refused_authority_preserves_location_and_tombstone_evidence() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        healthy(&mut store);
+        store
+            .add_gc_tombstone(&digest_key(&object(50)), "/cas/50", 1, 2)
+            .unwrap();
+        store
+            .engine_mut()
+            .execute("UPDATE generation_high_water SET kind = 'other'", &[])
+            .unwrap();
+        let before = store.differential_snapshot().unwrap();
+        for _ in 0..2 {
+            let report = reconcile_startup(&mut store, &SetFilesystem::default()).unwrap();
+            assert_eq!(
+                report.serving,
+                ServingDecision::Refused(vec![IncompleteState::GenerationHighWaterMissing])
+            );
+            assert!(report.repaired.is_empty());
+            assert_eq!(store.differential_snapshot().unwrap(), before);
+            assert!(store.object_located(&object(50)).unwrap());
+            assert_eq!(store.due_gc_tombstones(u64::MAX).unwrap().len(), 1);
+        }
     }
 
     #[test]
