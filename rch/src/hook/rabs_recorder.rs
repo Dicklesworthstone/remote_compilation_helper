@@ -167,6 +167,108 @@ fn benchmark_id(key: &str) -> Option<u64> {
     (!value.trim().is_empty()).then(|| correlation(&value))
 }
 
+/// One dispatcher clock. Keep admission identities independently of the
+/// observations made on return, including attempts that fail before launch.
+/// A lost append must be detectable from a later row and the caller receipt.
+#[derive(Clone, serde::Serialize)]
+pub(super) struct DispatchWindow {
+    version: u8,
+    request: u64,
+    wrapper: u64,
+    admissions: Vec<(u64, u64)>,
+    attempts: Vec<PipelineObservation>,
+    truncated: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct PipelineObservation {
+    ordinal: usize,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+    admission_ns: Option<u64>,
+    selection_us: Option<u64>,
+    /// Transport and transfer timings as observed by the dispatcher.
+    phases: Option<CommandTimingBreakdown>,
+    worker_timing: Option<crate::transfer::WorkerTiming>,
+    /// True when the append is scheduled, even if it later fails.
+    expects_row: bool,
+}
+
+pub(crate) fn benchmark_request() -> Option<u64> {
+    let request = std::env::var("RCH_BENCH_REQUEST").ok()?;
+    if request.trim().is_empty() || request.len() > 128 {
+        return None;
+    }
+    benchmark_id("RCH_BENCH_SESSION")?;
+    benchmark_id("RCH_BENCH_AGENT")?;
+    Some(rabs_protocol::redaction::correlation_hash(
+        request.as_bytes(),
+    ))
+}
+
+impl DispatchWindow {
+    const LIMIT: usize = 32;
+
+    pub(super) fn tagged(wrapper: &str) -> Option<Self> {
+        Some(Self {
+            version: 1,
+            request: benchmark_request()?,
+            wrapper: rabs_protocol::redaction::correlation_hash(wrapper.as_bytes()),
+            admissions: Vec::new(),
+            attempts: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    pub(super) fn admit(&mut self, worker: &str, build: u64) -> Boundary {
+        if self.admissions.len() < Self::LIMIT {
+            self.admissions.push((
+                rabs_protocol::redaction::correlation_hash(worker.as_bytes()),
+                build,
+            ));
+        } else {
+            self.truncated = true;
+        }
+        Boundary::now()
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        ordinal: usize,
+        boundaries: (Boundary, Boundary),
+        admission: Duration,
+        selection_us: Option<u64>,
+        result: Option<&remote_result::RemoteExecutionResult>,
+    ) {
+        if ordinal != self.admissions.len() || ordinal != self.attempts.len() + 1 {
+            self.truncated = true;
+        }
+        if !self.truncated {
+            self.attempts.push(PipelineObservation {
+                ordinal,
+                start_ns: boundaries.0.monotonic_ns,
+                end_ns: boundaries.1.monotonic_ns,
+                admission_ns: u64::try_from(admission.as_nanos()).ok(),
+                selection_us,
+                phases: result.map(|r| r.timing.clone()),
+                worker_timing: result
+                    .and_then(|r| r.worker_timing)
+                    .filter(|t| t.request == self.request),
+                expects_row: false,
+            });
+        }
+    }
+
+    pub(super) fn snapshot(&mut self) -> Self {
+        if !self.truncated
+            && let Some(last) = self.attempts.last_mut()
+        {
+            last.expects_row = true;
+        }
+        self.clone()
+    }
+}
+
 fn timing_json((start, end): (Boundary, Boundary)) -> Option<serde_json::Value> {
     let start_ns = start.monotonic_ns?;
     let end_ns = end.monotonic_ns?;
@@ -370,6 +472,7 @@ pub(super) fn record_invocation(
     completion: Completion,
     duration_ms: u64,
     boundaries: (Boundary, Boundary),
+    dispatch: Option<DispatchWindow>,
 ) {
     let Some(kind) = kind else {
         debug!("rabs-recorder: unclassified command, skipping");
@@ -399,7 +502,11 @@ pub(super) fn record_invocation(
         debug!("rabs-recorder: no cache dir, dropping record");
         return;
     };
-    let line = record_to_ndjson(&record, &SpoolMeta::now(boundaries), completion);
+    let mut meta = SpoolMeta::now(boundaries);
+    if let (Some(timing), Some(dispatch)) = (&mut meta.timing, dispatch) {
+        timing["dispatch"] = serde_json::json!(dispatch);
+    }
+    let line = record_to_ndjson(&record, &meta, completion);
     if let Err(e) = append_line(&path, &line, MAX_SPOOL_BYTES) {
         debug!("rabs-recorder: append failed (fail-open): {e}");
     }
@@ -408,6 +515,49 @@ pub(super) fn record_invocation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_window_retains_unrecorded_attempts_and_marks_overflow() {
+        let mut window = DispatchWindow {
+            version: 1,
+            request: 19,
+            wrapper: 31,
+            admissions: Vec::new(),
+            attempts: Vec::new(),
+            truncated: false,
+        };
+        let observe = |window: &mut DispatchWindow, i| {
+            let start = window.admit("private-worker", i as u64);
+            window.observe(
+                i,
+                (start, Boundary::now()),
+                Duration::from_nanos(31),
+                None,
+                None,
+            );
+        };
+        observe(&mut window, 1);
+        observe(&mut window, 2);
+        let prefix = window.snapshot();
+        assert!(!prefix.attempts[0].expects_row);
+        assert!(prefix.attempts[1].expects_row);
+        assert_eq!(prefix.attempts[0].admission_ns, Some(31));
+        assert!(prefix.attempts[1].phases.is_none());
+        assert!(!serde_json::to_string(&prefix).unwrap().contains("private"));
+        for i in 3..=DispatchWindow::LIMIT {
+            observe(&mut window, i);
+        }
+        assert!(!window.truncated);
+        observe(&mut window, DispatchWindow::LIMIT + 1);
+        assert!(window.snapshot().truncated);
+        assert_eq!(window.attempts.len(), DispatchWindow::LIMIT);
+        assert_eq!(window.admissions.len(), DispatchWindow::LIMIT);
+        assert!(!prefix.truncated);
+        assert_eq!(prefix.attempts.len(), 2);
+        let mut lost = prefix;
+        observe(&mut lost, 4);
+        assert!(lost.snapshot().truncated);
+    }
 
     #[test]
     fn b002_tool_mapping_covers_rust_path_and_skips_the_rest() {

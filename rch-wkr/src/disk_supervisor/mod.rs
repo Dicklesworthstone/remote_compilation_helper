@@ -172,6 +172,8 @@ mod unix {
         hold: Option<ledger::Hold>,
         /// The target pool whose source folder the build uses. Only reported.
         overlay_pool: Option<String>,
+        /// Opaque correlation for an opt-in benchmark. Never forwarded to the command.
+        benchmark_request: Option<u64>,
         command: Vec<OsString>,
     }
 
@@ -425,6 +427,7 @@ mod unix {
                     .and_then(Value::as_str)
                     .filter(|pool| rch_common::pooled_target_key::is_overlay_pool(pool))
                     .map(str::to_owned),
+                benchmark_request: plan.get("benchmark_request_v1").and_then(Value::as_u64),
                 command: if script_descriptor {
                     vec![
                         "sh".into(),
@@ -1645,6 +1648,7 @@ mod unix {
             let memory = invocation.memory;
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
+            let admission_start = invocation.benchmark_request.map(|_| Instant::now());
             let (admission, written, admitted) = asker
                 .run(
                     timing.admission,
@@ -1670,6 +1674,7 @@ mod unix {
                     },
                 )?
                 .wait(heartbeat, signals)?;
+            let admission_elapsed = admission_start.map(|start| start.elapsed());
             let accounting = accounting.as_mut().expect("initialized accounting");
             accounting.admit(admission.free, admission.floors, admission.sampled_at);
             let written = written.and_then(|written| Some((written, written_publisher(timing)?)));
@@ -1813,6 +1818,11 @@ mod unix {
                 }
                 thread::sleep(POLL);
             };
+            // End at the supervisor's wait observation, before descendant
+            // cleanup, the final disk walk and publishing the receipt.
+            let execution_elapsed = invocation
+                .benchmark_request
+                .map(|_| execution_started.elapsed());
             finish_descendants(
                 &owner,
                 heartbeat,
@@ -1856,6 +1866,18 @@ mod unix {
                 && wait.shell_status() == Some(code)
             {
                 usage["wait_v1"] = json!(wait);
+                if let (Some(request), Some(admission), Some(execution)) = (
+                    invocation.benchmark_request,
+                    admission_elapsed,
+                    execution_elapsed,
+                ) && let (Ok(admission_ns), Ok(execution_ns)) = (
+                    u64::try_from(admission.as_nanos()),
+                    u64::try_from(execution.as_nanos()),
+                ) {
+                    usage["worker_timing_v1"] = json!({
+                        "request": request, "admission_ns": admission_ns, "execution_ns": execution_ns,
+                    });
+                }
             }
             let receipts = vec![(format!("{}_DISK_USAGE:", invocation.prefix()), Some(usage))];
             finish_receipt(

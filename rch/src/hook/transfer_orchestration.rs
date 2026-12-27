@@ -405,6 +405,7 @@ fn capture_cpu_budget_diagnostic(
 #[derive(Default)]
 struct DiskUsageCapture {
     supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
+    worker_timing: Option<crate::transfer::WorkerTiming>,
     peak_output_bytes: Option<u64>,
     peak_growth_bytes: Option<u64>,
     observation: Option<rch_common::BuildDiskObservation>,
@@ -425,8 +426,14 @@ impl DiskUsageCapture {
         // Never upgrade missing evidence or pick a side on disagreement.
         if self.is_missing() {
             self.supervisor_wait = wait;
-        } else if self.supervisor_wait != wait {
-            self.supervisor_wait = None;
+            self.worker_timing = usage.worker_timing();
+        } else {
+            if self.supervisor_wait != wait {
+                self.supervisor_wait = None;
+            }
+            if self.worker_timing != usage.worker_timing() {
+                self.worker_timing = None;
+            }
         }
         let peak = usage.peak_output_bytes;
         let status = usage.exit_code;
@@ -3724,6 +3731,7 @@ async fn execute_remote_compilation_inner(
         }
         return Ok(RemoteExecutionResult {
             supervisor_wait: None,
+            worker_timing: None,
             deadline_triggered: false,
             exit_code: 0,
             collection_failure: None,
@@ -5870,8 +5878,15 @@ async fn execute_remote_compilation_inner(
     disk_roots.sort();
     disk_roots.dedup();
     let (disk_peak_output_bytes, disk_observation) = disk_usage.borrow().learning_measurements();
+    let worker_timing = {
+        let usage = disk_usage.borrow();
+        usage
+            .worker_timing
+            .filter(|_| usage.supervisor_wait.is_some() && usage.matches_exit(result.exit_code))
+    };
     Ok(RemoteExecutionResult {
         supervisor_wait: disk_usage.borrow().supervisor_wait,
+        worker_timing,
         deadline_triggered: result.exit_code == 137 && deadline_triggered.get(),
         exit_code,
         collection_failure: collection_error.map(|code| CollectionFailure {
@@ -6493,6 +6508,36 @@ mod tests {
         let setup_marker = pipeline.remote_process_setup_marker();
         let deadline = setup_marker.strip_suffix("_IDENTITY_UNAVAILABLE").unwrap();
         format!("{deadline}_DISK_USAGE:{usage}\n")
+    }
+
+    #[test]
+    fn worker_timing_requires_a_consistent_wait_without_changing_completion() {
+        use super::*;
+        use serde_json::json;
+        let (pipeline, mut usage) = disk_usage_capture_fixture();
+        let timing = json!({"request": 91, "admission_ns": 10, "execution_ns": 30});
+        usage["worker_timing_v1"] = timing.clone();
+        let mut no_wait = DiskUsageCapture::default();
+        assert!(no_wait.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+        assert!(no_wait.worker_timing.is_none());
+        usage["wait_v1"] = json!({"exited": 0});
+        let good = disk_usage_capture_line(&pipeline, &usage);
+        for damaged in [
+            json!(null),
+            json!({"request": 91, "admission_ns": 10, "execution_ns": -1}),
+            json!({"request": 92, "admission_ns": 10, "execution_ns": 30}),
+        ] {
+            let mut observed = DiskUsageCapture::default();
+            assert!(observed.capture(&pipeline, &good));
+            assert!(observed.capture(&pipeline, &good));
+            assert_eq!(observed.worker_timing.unwrap().execution_ns, 30);
+            usage["worker_timing_v1"] = damaged;
+            assert!(observed.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+            assert!(observed.capture(&pipeline, &good));
+            assert!(observed.worker_timing.is_none());
+            assert!(observed.supervisor_wait.is_some());
+            assert!(observed.matches_exit(0));
+        }
     }
 
     #[test]

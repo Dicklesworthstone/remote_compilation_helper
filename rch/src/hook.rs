@@ -7104,6 +7104,7 @@ pub async fn run_exec(
         RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
     );
     let mut tried_workers: Vec<WorkerId> = Vec::new();
+    let mut dispatch = rabs_recorder::DispatchWindow::tagged(&wrapper_id);
     let mut attempts = Vec::new();
     let mut cold_disk_retried = false;
     // The worker set requested for the CURRENT `response`. Attempt 1 uses the
@@ -7419,6 +7420,9 @@ pub async fn run_exec(
 
         // Execute remote compilation pipeline (topology_policy was built earlier
         // from the loaded config so diagnostics reference configured roots).
+        let attempt_start = dispatch
+            .as_mut()
+            .map(|window| window.admit(worker.id.as_str(), remote_build_id));
         let remote_start = Instant::now();
         // On the heap: the wrappers around this future, below and in `observe`,
         // would otherwise hold further copies of it. A debug build overflowed
@@ -7470,6 +7474,15 @@ pub async fn run_exec(
         let remote_elapsed = remote_start.elapsed();
         let cleanup_start = Instant::now();
         let corpus_end = rabs_recorder::Boundary::now();
+        if let (Some(window), Some(start)) = (&mut dispatch, attempt_start) {
+            window.observe(
+                tried_workers.len(),
+                (start, corpus_end),
+                admission_elapsed,
+                worker.selection_us,
+                result.as_ref().ok(),
+            );
+        }
         // bd-uoh4x: snapshot for envelope emission — the match below may move
         // `result`, and transport-failure paths have no successful result at
         // all (their envelopes carry None for both).
@@ -7867,6 +7880,9 @@ pub async fn run_exec(
                     let kind_for_corpus = classification.kind;
                     let completion = rabs_recorder::Completion::from_result(&result);
                     let duration_ms = result.duration_ms;
+                    let window = dispatch
+                        .as_mut()
+                        .map(rabs_recorder::DispatchWindow::snapshot);
                     let recording = tokio::task::spawn_blocking(move || {
                         record_invocation(
                             rabs_recorder::Arguments::Words(&argv_for_corpus),
@@ -7875,6 +7891,7 @@ pub async fn run_exec(
                             completion,
                             duration_ms,
                             (corpus_start, corpus_end),
+                            window,
                         );
                     });
                     // process::exit below skips runtime teardown. Give the
@@ -9207,6 +9224,7 @@ pub(crate) use speed_gate::{SpeedGateDiagnosis, diagnose as diagnose_speed_gate}
 // RABS B002: redacted invocation recorder — every completed offloaded
 // build emits one B001 corpus record, off the SLO path, fail-open.
 mod rabs_recorder;
+pub(crate) use rabs_recorder::benchmark_request;
 use rabs_recorder::record_invocation;
 
 // The daemon IPC client (worker-selection / release / build-record requests
@@ -9582,6 +9600,7 @@ async fn handle_selection_response(
                         completion,
                         duration_ms,
                         (corpus_start, corpus_end),
+                        None,
                     );
                 });
             }

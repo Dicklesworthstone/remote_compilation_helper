@@ -1980,6 +1980,55 @@ can still reveal project details. Local fallback, unsupported tools and
 dropped writes leave gaps, so compare the record count with the workload
 you launched.
 
+#### Time a command from the caller
+
+`rabs-replay observe` starts `rch --json exec --require-remote` from your
+`PATH`, reads the result and waits for the wrapper to exit. It prints one
+JSON observation. Its exit code tells you whether it produced the observation.
+Read `outcome` and `exit` for the build. A compiler failure can have a
+delivered result. A refusal or a missing receipt cannot establish delivery.
+
+Use a fresh caller file per trial and keep the planned number of calls
+independently. Save the original JSON lines. Clock readings and identifiers
+can exceed the exact integer range of a JavaScript `Number`, so parsing and
+rewriting a file can break the match. This example measures two calls from
+one agent on Linux.
+
+```bash
+export RCH_BENCH_SESSION=workspace-trial-18 RCH_BENCH_AGENT=agent-03
+calls="$(mktemp)"
+rabs-replay observe -- cargo check --workspace >> "$calls"
+rabs-replay observe -- cargo test --workspace >> "$calls"
+spool="${XDG_CACHE_HOME:-$HOME/.cache}/rch/rabs-corpus/invocations.ndjsonl"
+rabs-replay inspect "$spool" --callers "$calls" --expected-calls 2 --json |
+  jq '.caller_observations'
+```
+
+The observer assigns a fresh request ID. The recorder associates each
+admission with its worker and build ID. Inspection compares the command,
+wrapper, final admission, attempt count, earlier records and clock domain.
+It matches calls independently of file order. A lost or duplicated record,
+a truncated history, or a mismatch leaves `dispatch` empty. The caller's
+`elapsed_ns` survives. Compare `matched`, `delivered`, `failed`, `refused`,
+`unconfirmed` and `missing` with `expected`. The `failed` count is the subset
+of delivered commands with nonzero exits. Missing counts include invalid
+or duplicated caller records. Inspection accepts up to 10,000 planned calls
+and checks at most 32 attempts per call.
+
+Each attempt reports the dispatcher's admission wait and pipeline duration.
+Admission includes communication with the daemon. The daemon supplies
+`selection_us` when available. `transport_ms` includes the remote command
+and output drain. On a Unix worker that reports supervisor timings,
+`worker_admission_ns` measures the worker's resource reservation and
+`worker_execution_ns` runs from the spawn request until the supervisor
+observes the child's exit. A missing measurement is `null`. These intervals
+can overlap. Use `pipeline_union_ns` for time inside any pipeline and
+`elapsed_ns` for the caller's total. `outside_dispatcher_ns` covers time
+outside the recorded wrapper interval, including process startup and work
+after the final pipeline such as release and result delivery.
+
+#### Inspect the invocation spool
+
 For `rch exec`, the recorder applies redaction to individual command
 arguments before writing a line. Each argument contributes its own byte
 sequence and a zero separator to the correlation digest. A shell string
@@ -2107,8 +2156,10 @@ percentiles to see how much work they leave out.
 `rabs-replay inspect invocations.ndjsonl --json | jq .intent_to_green.stage_breakdown`
 shows per-invocation percentiles for completed loops. A failed check and its
 successful retry count as two samples. The time between them contributes
-only to the whole loop. The standard hook recorder captures invocation
-boundaries, so this field normally reports `not_instrumented`.
+only to the whole loop. These historical loops use the recorder's pipeline
+boundaries. Caller observations report delivery separately. They do not
+provide all ten stage measurements, so the stage breakdown normally reports
+`not_instrumented`.
 
 To supply stage data, each invocation in a completed loop needs a
 `stage_timings_ms` object with nonnegative integer durations for

@@ -32,6 +32,8 @@ use super::*;
 pub(super) struct RemoteExecutionResult {
     /// Termination of the supervised command, which may be an outer shell.
     pub(super) supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
+    /// Optional worker-local measurements from the same supervisor wait.
+    pub(super) worker_timing: Option<crate::transfer::WorkerTiming>,
     /// This attempt's launcher reported deadline enforcement and exited 137.
     pub(super) deadline_triggered: bool,
     /// Effective status sent on release and returned to the caller.

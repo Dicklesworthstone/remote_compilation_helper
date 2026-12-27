@@ -9948,6 +9948,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
     ] {
         let result = remote_result::RemoteExecutionResult {
             supervisor_wait,
+            worker_timing: None,
             deadline_triggered,
             exit_code,
             collection_failure: None,
@@ -11306,6 +11307,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
     for exit_code in [0, 101] {
         let result = Ok(remote_result::RemoteExecutionResult {
             supervisor_wait: None,
+            worker_timing: None,
             deadline_triggered: false,
             exit_code,
             collection_failure: None,
@@ -11497,6 +11499,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
     };
     let completed = Ok(remote_result::RemoteExecutionResult {
         supervisor_wait: None,
+        worker_timing: None,
         deadline_triggered: false,
         exit_code: 0,
         collection_failure: None,
@@ -11596,6 +11599,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
     assert!(!remote_release_faults(&quoted, &worker).live_checkout_refused);
     let build = Ok(remote_result::RemoteExecutionResult {
         supervisor_wait: None,
+        worker_timing: None,
         deadline_triggered: false,
         exit_code: 101,
         collection_failure: None,
