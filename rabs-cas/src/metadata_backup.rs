@@ -389,6 +389,27 @@ fn add_generation(
             recorded: other.source_root.clone(),
         });
     }
+    // Rotation can discard the last proof of a credential or reset. Read
+    // these two small ledgers in order, even when a previous writer has
+    // already published a rollback and the live store agrees with it.
+    let mut kept: Vec<&BackupManifest> = readable().collect();
+    let mut total: u128 = kept.iter().map(|m| u128::from(m.database_bytes)).sum();
+    let over_limit = |count: usize, bytes: u128| {
+        count > limits.keep || bytes > u128::from(limits.max_total_bytes)
+    };
+    let mut fences = RecoveryFences::default();
+    for prior in &kept {
+        let folder = generation_path(&place.path, prior.generation);
+        check_no_journal(&folder)
+            .and_then(|()| fences.advance(&folder.join(BACKUP_DATABASE), cancelled))
+            .map_err(|error| match error {
+                BackupError::RecoveryRefused(reason) => BackupError::Unsound(format!(
+                    "retained generation {}: {reason}",
+                    prior.generation
+                )),
+                _ => error,
+            })?;
+    }
     let mut problems = place.clear_unfinished()?;
     let generation = entries
         .last()
@@ -407,9 +428,43 @@ fn add_generation(
         .map_err(io("create", &staging))?;
     let built = build_generation(root, &staging, generation, source_root, limits, cancelled)
         .and_then(|manifest| {
-            if let Some(newest) = readable().next_back() {
-                let copy = staging.join(BACKUP_DATABASE);
+            let copy = staging.join(BACKUP_DATABASE);
+            let previous = kept.last().copied();
+            if let Some(newest) = previous {
                 check_successor(&copy, &manifest.facts, newest, cancelled)?;
+            }
+            fences
+                .advance(&copy, cancelled)
+                .map_err(|error| match (error, previous) {
+                    (BackupError::RecoveryRefused(reason), Some(prior)) => {
+                        BackupError::NotASuccessor {
+                            generation: prior.generation,
+                            reason,
+                        }
+                    }
+                    (BackupError::RecoveryRefused(reason), None) => {
+                        BackupError::Unsound(reason.into())
+                    }
+                    (error, _) => error,
+                })?;
+            total += u128::from(manifest.database_bytes);
+            if over_limit(kept.len() + 1, total) {
+                // Before retiring any predecessor, prove that the retained
+                // publication history is continuous too. Avoid rereading
+                // these long prefixes on ordinary append-only backups.
+                for pair in kept.windows(2) {
+                    let later = generation_path(&place.path, pair[1].generation);
+                    check_successor(
+                        &later.join(BACKUP_DATABASE),
+                        &pair[1].facts,
+                        pair[0],
+                        cancelled,
+                    )
+                    .map_err(|error| match error {
+                        BackupError::Cancelled => error,
+                        _ => BackupError::Unsound("retained publication history diverges".into()),
+                    })?;
+                }
             }
             let published = generation_path(&place.path, generation);
             fs::rename(&staging, &published).map_err(io("publish", &published))?;
@@ -425,16 +480,12 @@ fn add_generation(
     };
     sync_directory(&place.path)?;
 
-    let mut kept: Vec<&BackupManifest> = readable().collect();
     kept.push(&manifest);
     let mut retired = 0;
     let mut oldest = 0;
-    while oldest + 1 < kept.len() && {
-        let total: u64 = kept.iter().map(|entry| entry.database_bytes).sum();
-        kept.len() > limits.keep || total > limits.max_total_bytes
-    } {
+    while oldest + 1 < kept.len() && over_limit(kept.len(), total) {
         if place.retire(kept[oldest].generation, &mut problems) {
-            kept.remove(oldest);
+            total -= u128::from(kept.remove(oldest).database_bytes);
             retired += 1;
         } else {
             // It still counts, so the next one goes in its place.
@@ -615,17 +666,7 @@ pub fn inspect_recovery(
             return Err(RecoveryRefused("the cluster differs from the receipt"));
         }
         let folder = generation_path(directory, manifest.generation);
-        for name in ["meta.sqlite-wal", "meta.sqlite-shm", "meta.sqlite-journal"] {
-            if !folder
-                .join(name)
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-            {
-                return Err(RecoveryRefused(
-                    "the backup may have a separate SQLite journal",
-                ));
-            }
-        }
+        check_no_journal(&folder)?;
         verify_manifest(directory, &manifest, cancelled).map_err(|error| match error {
             BackupError::Cancelled | BackupError::OtherSchema { .. } => error,
             _ => RecoveryRefused("a retained index failed verification"),
@@ -650,6 +691,21 @@ pub fn inspect_recovery(
     })
 }
 
+fn check_no_journal(folder: &Path) -> Result<(), BackupError> {
+    for name in ["meta.sqlite-wal", "meta.sqlite-shm", "meta.sqlite-journal"] {
+        if !folder
+            .join(name)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            return Err(BackupError::RecoveryRefused(
+                "the backup may have a separate SQLite journal",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A higher credential generation may restart at a lower term. Equal pairs
 /// must name the same incarnation, just as on live peer admission.
 #[derive(Default)]
@@ -663,6 +719,9 @@ impl RecoveryFences {
         use BackupError::RecoveryRefused;
         use SqlValue::{Blob, Int, Text};
 
+        if cancelled() {
+            return Err(BackupError::Cancelled);
+        }
         let unreadable = |_| RecoveryRefused("the authority fences cannot be read");
         let mut store = SqlMetadataStore::open_sealed(database).map_err(unreadable)?;
         let rows = store
@@ -673,6 +732,9 @@ impl RecoveryFences {
             .map_err(unreadable)?;
         let mut resets = Vec::new();
         for row in rows {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
             let [Int(generation), Int(seq)] = row.as_slice() else {
                 return Err(RecoveryRefused("an operator reset is malformed"));
             };
@@ -1843,8 +1905,17 @@ mod tests {
                 .store
                 .record_peer_authority_high_water(&coordinator, "private-peer", 2, 3, 5, 14)
                 .unwrap();
-            world.back_up(2).unwrap();
+            let first = world.back_up(2).unwrap().manifest;
             assert_eq!(world.writer().execute(mutation, []).unwrap(), 1);
+            // Even the tightest retention must leave the sound generation
+            // intact. A failed attempt must not consume a generation number.
+            for _ in 0..2 {
+                let error = world.back_up(1).unwrap_err();
+                assert_eq!(error.code(), "not-a-successor", "{mutation}: {error}");
+                assert!(!error.to_string().contains("private-peer"));
+                assert_eq!(world.listed(), (vec![1], vec![]));
+                assert_eq!(world.verify(None).unwrap(), first);
+            }
             // Write a second self-consistent snapshot without using the
             // scheduler's successor check. It models a foreign restore.
             let folder = generation_path(&world.backups, 2);
@@ -1867,6 +1938,11 @@ mod tests {
             assert_eq!(error.code(), "recovery-refused");
             assert!(error.to_string().contains(reason), "{mutation}: {error}");
             assert!(!error.to_string().contains("private-peer"));
+            // The new copy agrees with generation 2, which already lost
+            // history. Comparing only that pair would evict generation 1.
+            assert_eq!(world.back_up(1).unwrap_err().code(), "unsound");
+            assert_eq!(world.listed(), (vec![1, 2], vec![]));
+            assert_eq!(world.verify(Some(1)).unwrap(), first);
         }
     }
 

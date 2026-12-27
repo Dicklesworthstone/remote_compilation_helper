@@ -497,6 +497,13 @@ does not have the history that the newest backup recorded. The daemon then refus
 with `not-a-successor`, so that the backups of the lost store survive. Give a new
 store a new directory.
 
+Before publishing a copy, both manual and scheduled backups compare the
+peer authority and operator reset records of the readable generations
+in order. A higher credential generation can start at a lower term. A
+regression in the new copy returns `not-a-successor`. Inconsistent records
+already on disk return `unsound`. Neither failure rotates the backups.
+Keep the directory intact and inspect it against a separate receipt.
+
 A restart does not repeat a recent backup: the next one is due one interval after
 the newest. After a failure the daemon tries again after five minutes, then after
 twice as long each time, up to the interval. `janitor-metadata-backup` events
