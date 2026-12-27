@@ -1767,7 +1767,9 @@ impl BuildHistory {
     /// high-water (bd-e4yxe), except for a command or package set the worker
     /// stopped at its budget. Stopped work gets at least twice that budget. The
     /// project's heaviest run raises it further only if the command names
-    /// neither a package set (bd-r7stp) nor a script (bd-n8scr).
+    /// neither a package set (bd-r7stp) nor a script (bd-n8scr). In a row that
+    /// several commands share, an old heavy run stops counting after seven
+    /// newer ones (`FootprintBook::shared_estimate_gib`).
     /// An unclassified job measured under its exact command is funded from
     /// that history, never below the cold prior: its family pools unrelated
     /// jobs. While its largest sample is the worker stopping it at its budget,
@@ -1806,10 +1808,25 @@ impl BuildHistory {
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
         let package_key = package_family_footprint_key(project_id, command);
-        let stopped_at = std::iter::once(&exact_key)
-            .chain(package_key.as_ref())
-            .filter(|key| book.high_water_budget_stopped(key, now))
-            .filter_map(|key| book.estimate_gib(key, now))
+        // An old run of another command no longer speaks for a package set or a
+        // project (bd-xpan4.13). The arguments of a script can decide its work,
+        // so an unclassified job's rows keep their largest run for 30 days.
+        let shared_estimate = |key: &str| {
+            if unclassified_footprint_command(command) {
+                book.estimate_gib(key, now)
+            } else {
+                book.shared_estimate_gib(key, now)
+            }
+        };
+        let stopped_at = exact_stopped
+            .then(|| book.estimate_gib(&exact_key, now))
+            .flatten()
+            .into_iter()
+            .chain(
+                package_key
+                    .as_ref()
+                    .and_then(|key| book.shared_budget_stop_gib(key, now)),
+            )
             .reduce(f64::max);
         // The cold prior guesses for a project nobody has measured. A narrow
         // `cargo test` reserved 30 GiB for builds that grew 1 to 2 GiB, because
@@ -1843,10 +1860,9 @@ impl BuildHistory {
                 // got a measurement of their own (bd-n8scr).
                 let script_key = script_family_footprint_key(project_id, command);
                 let runs_script = script_key.is_some();
-                let project_family = book.estimate_gib(&family_key, now);
+                let project_family = shared_estimate(&family_key);
                 let mut family = match package_key.or(script_key) {
-                    Some(key) => book
-                        .estimate_gib(&key, now)
+                    Some(key) => shared_estimate(&key)
                         .or_else(|| project_family.map(|largest| largest.min(cold))),
                     None => project_family,
                 };
@@ -7467,6 +7483,71 @@ mod tests {
             137,
         );
         assert_eq!(learned("cargo test -p core --test other"), raised);
+    }
+
+    /// On 2026-12-27 a Clippy run asked for 52 GiB because another command
+    /// with the same package had grown 41.1 GiB on 12 December. The seven runs
+    /// since then had grown at most 7.4 GiB (bd-xpan4.13).
+    #[test]
+    fn an_old_heavy_run_no_longer_sets_the_price_of_other_commands() {
+        let project = "p";
+        let heavy = "cargo clippy -p engine --bin ctl --test resolver";
+        let lint = "cargo clippy -p engine --lib --bins";
+        let unmeasured = "cargo clippy -p other --lib";
+        let wide = "cargo clippy --workspace";
+        let script = |commit: &str| format!("bash scripts/gate.sh {commit}");
+        let now = Utc::now().timestamp();
+        let four_days = now - 4 * 24 * 60 * 60;
+        let learned = |book: &FootprintBook, command: &str| {
+            BuildHistory::learned_footprint_from_book(book, project, command, now)
+        };
+        let fill = |book: &mut FootprintBook, key: &str, heavy_at: i64, largest_newer: f64| {
+            book.record(key, 41.1, heavy_at, false);
+            for run in 1..=7 {
+                let growth = if run == 4 { largest_newer } else { 1.0 };
+                book.record(key, growth, heavy_at + run, false);
+            }
+        };
+        let package = package_family_footprint_key(project, lint).unwrap();
+
+        let mut book = FootprintBook::default();
+        fill(&mut book, &package, four_days, 7.4);
+        fill(&mut book, &footprint_key(project, heavy), four_days, 1.0);
+        assert_eq!(learned(&book, lint), Some(7.4));
+        // The heavy command itself still gets what it once needed.
+        assert_eq!(learned(&book, heavy), Some(41.1));
+        // A stopped run is now the set's largest one, and the next budget is
+        // at least twice that run's.
+        book.record_budget_stop(&package, 13.0, now - 60);
+        assert_eq!(learned(&book, lint), Some(13.0 * STOPPED_GROWTH_FACTOR));
+
+        let mut recent = FootprintBook::default();
+        fill(&mut recent, &package, now - 60, 7.4);
+        assert_eq!(learned(&recent, lint), Some(41.1));
+
+        // The same goes for the project's wide commands, and for the project
+        // figure that can lower the default of an unmeasured package set.
+        let mut book = FootprintBook::default();
+        fill(
+            &mut book,
+            &family_footprint_key(project, wide),
+            four_days,
+            12.0,
+        );
+        fill(
+            &mut book,
+            &family_footprint_key(project, lint),
+            four_days,
+            3.0,
+        );
+        assert_eq!(learned(&book, wide), Some(12.0));
+        assert_eq!(learned(&book, unmeasured), Some(3.0));
+
+        // The arguments of a script can decide its work.
+        let mut book = FootprintBook::default();
+        let gate = script_family_footprint_key(project, &script("a-commit")).unwrap();
+        fill(&mut book, &gate, four_days, 2.0);
+        assert_eq!(learned(&book, &script("another-commit")), Some(41.1));
     }
 
     #[test]

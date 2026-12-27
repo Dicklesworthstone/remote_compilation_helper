@@ -433,6 +433,9 @@ const RUNS_THAT_END_A_SET_STOP: usize = 6;
 const FOOTPRINT_POOLS: usize = 8;
 /// A footprint older than this no longer describes the project.
 const FOOTPRINT_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+/// How long the largest run of a shared row counts after `FOOTPRINT_SAMPLES - 1`
+/// newer ones ([`FootprintBook::shared_estimate_gib`]).
+const SHARED_FOOTPRINT_AGE_SECS: i64 = 3 * 24 * 60 * 60;
 /// Growth below this is measurement noise (free space is sampled in whole GiB).
 const FOOTPRINT_MIN_GROWTH_GIB: f64 = 1.0;
 
@@ -1558,12 +1561,51 @@ impl FootprintBook {
             .reduce(f64::max)
     }
 
-    /// `estimate_gib` for a key whose sample window is full of unexpired
-    /// samples. Fewer are too few to replace the cold estimate.
+    /// The largest run that counts for the next build of a row which several
+    /// commands share: one of its seven newest, or of the last three days.
+    fn shared_high_water(&self, key: &str, now_unix: i64) -> Option<&FootprintSample> {
+        self.entries
+            .get(key)?
+            .iter()
+            .rev()
+            .filter(|sample| sample.valid_at(now_unix))
+            .enumerate()
+            .filter(|(newer, sample)| {
+                *newer < FOOTPRINT_SAMPLES - 1
+                    || now_unix.saturating_sub(sample.observed_unix) <= SHARED_FOOTPRINT_AGE_SECS
+            })
+            .map(|(_, sample)| sample)
+            .max_by(|a, b| {
+                a.growth_gib
+                    .total_cmp(&b.growth_gib)
+                    .then(a.budget_stopped.cmp(&b.budget_stopped))
+            })
+    }
+
+    /// What a row that several commands share says about the next build of any
+    /// of them. `estimate_gib` keeps the largest run for 30 days, because the
+    /// same command may need that much again on a worker without a warm pool.
+    /// In a shared row it is the run of one command and sets the price of all
+    /// the others: 52 GiB for Clippy runs that wrote 1 to 7 (bd-xpan4.13).
+    pub fn shared_estimate_gib(&self, key: &str, now_unix: i64) -> Option<f64> {
+        self.shared_high_water(key, now_unix)
+            .map(|sample| sample.growth_gib)
+    }
+
+    /// The growth of a shared row's largest counted run if the worker stopped
+    /// that run at its reservation.
+    pub fn shared_budget_stop_gib(&self, key: &str, now_unix: i64) -> Option<f64> {
+        self.shared_high_water(key, now_unix)
+            .filter(|sample| sample.budget_stopped)
+            .map(|sample| sample.growth_gib)
+    }
+
+    /// `shared_estimate_gib` for a key whose sample window is full of
+    /// unexpired samples. Fewer are too few to replace the cold estimate.
     pub fn full_window_estimate_gib(&self, key: &str, now_unix: i64) -> Option<f64> {
         let samples = self.entries.get(key)?;
         let valid = samples.iter().filter(|sample| sample.valid_at(now_unix));
-        (valid.count() >= FOOTPRINT_SAMPLES).then(|| self.estimate_gib(key, now_unix))?
+        (valid.count() >= FOOTPRINT_SAMPLES).then(|| self.shared_estimate_gib(key, now_unix))?
     }
 
     pub fn has_complete_observation(&self, key: &str, now_unix: i64) -> bool {
@@ -2390,6 +2432,39 @@ mod tests {
                 .iter()
                 .any(|sample| sample.complete && sample.growth_gib == 21.0)
         );
+    }
+
+    #[test]
+    fn an_old_heavy_run_leaves_a_shared_row_after_seven_newer_ones() {
+        let now = 1_800_000_000;
+        let row = |heavy_at: i64, newer: i64| {
+            let mut book = FootprintBook::default();
+            book.record("set", 41.1, heavy_at, false);
+            for run in 1..=newer {
+                let growth = if run == 2 { 7.4 } else { 1.0 };
+                book.record("set", growth, heavy_at + run, false);
+            }
+            book
+        };
+        let old = now - SHARED_FOOTPRINT_AGE_SECS - 1;
+        let shared = |book: &FootprintBook| book.shared_estimate_gib("set", now);
+
+        assert_eq!(shared(&FootprintBook::default()), None);
+        assert_eq!(shared(&row(old, 6)), Some(41.1));
+        let mut book = row(old, 7);
+        assert_eq!(shared(&book), Some(7.4));
+        assert_eq!(book.full_window_estimate_gib("set", now), Some(7.4));
+        // For the command that wrote it, the run still counts.
+        assert_eq!(book.estimate_gib("set", now), Some(41.1));
+        // It counts for the row as well while it is at most three days old.
+        assert_eq!(shared(&row(old + 1, 7)), Some(41.1));
+
+        // A stop that the old run used to hide is the largest run now.
+        assert_eq!(book.shared_budget_stop_gib("set", now), None);
+        book.record_budget_stop("set", 13.0, now);
+        assert_eq!(shared(&book), Some(13.0));
+        assert_eq!(book.shared_budget_stop_gib("set", now), Some(13.0));
+        assert!(!book.high_water_budget_stopped("set", now));
     }
 
     #[test]

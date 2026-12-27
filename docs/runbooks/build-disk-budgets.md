@@ -139,12 +139,20 @@ row whose command column shows its `-p` arguments. At startup the daemon builds
 any missing package family from the measurements it already holds for that
 package set's exact commands.
 
+A measurement counts in full for 30 days only for the command it came from. For
+the other commands of its package set or project, the estimate is the largest of
+the seven newest runs and of all runs of the last three days. One heavy run
+therefore stops raising their budgets once it is three days old and seven newer
+runs have finished. `rch footprints show` still lists it as the family's
+high-water mark. Releases up to 2.1.52 count it for all of them for 30 days.
+
 A job that runs a shell script has a family for that script. The file name
 counts, not the folder or the arguments, because both often name a new commit.
 A script without a measurement of its own starts from the 16 GiB default, or
 less than the largest job of the project if that is smaller. A command measured
 before keeps its own figure, and new arguments get the largest measurement of
-the script. `rch footprints show` lists these as version 7 script families, and
+the script from the last 30 days, because the arguments can decide how much it
+writes. `rch footprints show` lists these as version 7 script families, and
 the daemon builds missing ones at startup too. A command that names no `.sh`
 file still gets the largest measurement of the project's unclassified commands.
 Releases up to 2.1.52 use that largest measurement for new scripts as well.
