@@ -2629,10 +2629,15 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     format!("reliability quarantined: {health_state}"),
                 )
-            // Selection waits for a slot on a worker with a low success rate,
-            // but not for reserved disk.
+            // A full-size fallback can wait for a fresh reading, but it
+            // cannot wait on somebody else's disk reservation.
             } else if disk_availability.rejection().is_some()
                 && success_rate < self.config.min_success_rate
+                && !self.waits_for_fallback_probe(
+                    disk_availability,
+                    total_slots < request.estimated_cores,
+                    success_rate,
+                )
             {
                 push_reason_code(&mut reason_codes, "health.below_min_success_rate");
                 (
@@ -3469,9 +3474,8 @@ impl WorkerSelector {
         let mut stale_disk_excluded: Vec<Arc<WorkerState>> = Vec::new();
         let mut filtered_by_convergence = 0usize;
         let mut filtered_by_pressure = 0usize;
-        // Workers that only recent critical pressure, the gate's cooldown after
-        // it, a report that lately left out a component, or a toolchain check
-        // without an answer keeps from a request that may wait for them.
+        // A temporary obstacle can spare a queued request a final refusal
+        // without qualifying the worker for a hold or admission.
         let mut recovering = 0usize;
         let mut filtered_by_os_gate = 0usize;
         let mut filtered_by_slots = 0usize;
@@ -3581,7 +3585,6 @@ impl WorkerSelector {
             let disk_availability = self
                 .disk_headroom_availability(&worker, worker_id.as_str(), request)
                 .await;
-            let disk_waiting = disk_availability.can_wait(self.wait.queued);
             if let Some(failure) = disk_availability.rejection() {
                 if failure == DiskHeadroomRejection::Stale {
                     // Waiting across a completion fence must also drive the
@@ -3589,7 +3592,7 @@ impl WorkerSelector {
                     // while an existing waiter can starve on the same sample.
                     stale_disk_excluded.push(Arc::clone(&worker));
                 }
-                if !disk_waiting {
+                if !disk_availability.can_wait(self.wait.queued) {
                     debug!("Worker {} excluded: {}", worker_id, failure);
                     filtered_by_disk_headroom += 1;
                     filtered_by_hard_preflight += 1;
@@ -3624,7 +3627,7 @@ impl WorkerSelector {
                 worker_id,
                 topology,
                 capabilities,
-                disk_waiting,
+                disk_availability,
             ));
         }
 
@@ -3649,7 +3652,7 @@ impl WorkerSelector {
             total_slots >= request.estimated_cores || (total_slots > 0 && !has_preferred)
         };
         for (
-            (worker, circuit_state, worker_id, topology, capabilities, disk_waiting),
+            (worker, circuit_state, worker_id, topology, capabilities, disk_availability),
             preflight_failure,
         ) in reached_preflight.into_iter().zip(preflight_failures)
         {
@@ -3694,6 +3697,7 @@ impl WorkerSelector {
             // degraded candidate has to earn its place like any other.
             let mut undersized_capacity = false;
             let mut waiting_for_slots = false;
+            let disk_waiting = disk_availability.can_wait(self.wait.queued);
             let total_slots = worker.effective_total_slots().await;
             let available_slots = worker.available_slots().await;
             // Preserve the disk-specific gate/audit reason when derating has
@@ -4100,8 +4104,14 @@ impl WorkerSelector {
                 // as it does for slots, but places no hold on the worker.
                 if total_slots == 0 || (undersized && (has_preferred || !passes_preflight)) {
                     filtered_by_capacity += 1;
-                } else if self.health_score(&worker).await < self.config.min_success_rate {
+                    continue;
+                }
+                let success_rate = self.health_score(&worker).await;
+                if success_rate < self.config.min_success_rate {
                     filtered_by_health += 1;
+                    if self.waits_for_fallback_probe(disk_availability, undersized, success_rate) {
+                        recovering += 1;
+                    }
                 } else {
                     if undersized {
                         // It passed the preflight, or it was dropped above.
@@ -4995,6 +5005,22 @@ impl WorkerSelector {
     fn meets_health_floor(&self, success_rate: f64) -> bool {
         success_rate >= self.config.min_success_rate
             || success_rate >= self.config.affinity.fallback_min_success_rate
+    }
+
+    // After one missed heartbeat a worker may qualify only as a fallback.
+    // Its next completion invalidates the disk reading. Keep existing waiters
+    // through that probe gap, just as when the worker still had no free slots
+    // (bd-jpfso). An undersized worker cannot serve as a health fallback.
+    fn waits_for_fallback_probe(
+        &self,
+        disk: DiskHeadroomAvailability,
+        undersized: bool,
+        success_rate: f64,
+    ) -> bool {
+        self.wait.queued
+            && matches!(disk, DiskHeadroomAvailability::AwaitingProbe(_))
+            && !undersized
+            && self.meets_health_floor(success_rate)
     }
 
     /// Include viable fallback candidates, but never spend a half-open probe
@@ -11786,6 +11812,7 @@ printf 'cargo 1.99.0\n'
                 "convergence failed",
                 "quarantined",
                 "low success rate",
+                "fallback success rate",
             ] {
                 let case = format!("full={full}, blocker={blocker}");
                 let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
@@ -11870,6 +11897,11 @@ printf 'cargo 1.99.0\n'
                         selector.set_reliability(Arc::new(reliability));
                     }
                     "low success rate" => worker.record_failure(None).await,
+                    "fallback success rate" => {
+                        worker.record_success().await;
+                        worker.record_failure(None).await;
+                        worker.record_success().await;
+                    }
                     _ => {}
                 }
 
@@ -11879,7 +11911,10 @@ printf 'cargo 1.99.0\n'
                 assert!(result.worker.is_none(), "{case}");
                 // A low success rate does not keep a build from waiting for a
                 // slot, so there the slots are the right thing to name.
-                let waits = matches!((blocker, full), ("none", _) | ("low success rate", "slots"));
+                let waits = matches!(
+                    (blocker, full),
+                    ("none", _) | ("low success rate" | "fallback success rate", "slots")
+                );
                 assert_eq!(
                     result.reason == SelectionReason::AllWorkersBusy,
                     waits,
@@ -11898,7 +11933,9 @@ printf 'cargo 1.99.0\n'
                     ("converging", _) => "convergence.in_progress",
                     ("convergence failed", _) => "convergence.failed",
                     ("quarantined", _) => "reliability.quarantined",
-                    ("low success rate", "disk") => "health.below_min_success_rate",
+                    ("low success rate" | "fallback success rate", "disk") => {
+                        "health.below_min_success_rate"
+                    }
                     (_, "disk") => "disk_headroom_reserved",
                     _ => "slots.insufficient",
                 };
@@ -12662,6 +12699,119 @@ printf 'cargo 1.99.0\n'
                 "reuse a post-release sample; probe again after a pre-release one"
             );
             prober.await.unwrap();
+        }
+    }
+
+    // bd-jpfso: shortly after startup, one missed probe can put the only
+    // worker between the preferred and fallback health thresholds. The first
+    // waiter runs, then its completion invalidates the disk reading.
+    #[tokio::test]
+    async fn a_second_waiter_outlasts_a_disk_probe_on_a_health_fallback() {
+        for pinned in [false, true] {
+            let pool = WorkerPool::new();
+            let state = make_worker("only", 1, 80.0);
+            prepare_fixture_worker(&state, Some("1.87.0"), PressureState::Healthy, "healthy").await;
+            pool.add_worker_state(state).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            let selector = crate::daemon_worker_selector(
+                &rch_common::RchConfig::default(),
+                Arc::clone(&history),
+                None,
+            );
+            let mut request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "second",
+                "estimated_cores": 1,
+                "disk_headroom_gib": 8,
+            }))
+            .unwrap();
+            if pinned {
+                request.preferred_workers.push(WorkerId::new("only"));
+            }
+            let excluded = HashSet::new();
+            worker.record_success().await;
+            worker.record_failure(None).await;
+            worker.record_success().await;
+            let first = history
+                .try_start_active_build_with_waiter(
+                    "first".into(),
+                    "only".into(),
+                    "cargo check".into(),
+                    0,
+                    Some("owner".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 8,
+                        floor_gib: 10,
+                        capacity: worker.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            history
+                .complete_durable(
+                    first.id,
+                    "only",
+                    Some("owner"),
+                    crate::history::BuildCompletion {
+                        exit_code: 0,
+                        duration_ms: None,
+                        bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
+                        timing: None,
+                        cancellation: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+
+            let (waiting, holds) = selector
+                .select_with_queue_candidates(&pool, &request, &excluded, true)
+                .await;
+            assert!(waiting.worker.is_none());
+            assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(
+                waiting.diagnostics.unwrap().workers[0].reason_codes,
+                ["disk_headroom_awaiting_probe"]
+            );
+            assert!(holds.is_empty());
+            assert_eq!(worker.used_slots(), 0);
+            assert_eq!(history.reserved_disk_headroom_gib("only"), 0);
+            let fresh = selector.select(&pool, &request).await;
+            assert!(fresh.worker.is_none());
+            assert_eq!(
+                fresh.diagnostics.unwrap().workers[0].reason_codes,
+                ["disk_headroom_stale"]
+            );
+
+            let sample = worker.capabilities().await;
+            worker.set_capabilities(sample).await;
+            let next = selector
+                .select_with_waiter(&pool, &request, &excluded, true)
+                .await;
+            assert!(next.worker.is_some(), "pinned={pinned}: {:?}", next.reason);
+
+            // A worker below the fallback floor cannot take the build even
+            // with fresh disk space. Another stale reading must not hide that.
+            worker.record_failure(None).await;
+            worker.record_failure(None).await;
+            let config = worker.config.read().await.clone();
+            worker.update_config(config).await;
+            let refused = selector
+                .select_with_waiter(&pool, &request, &excluded, true)
+                .await;
+            assert!(refused.worker.is_none());
+            assert_eq!(refused.reason, SelectionReason::NoWorkersPassedHealth);
+            assert_eq!(
+                refused.diagnostics.unwrap().workers[0].reason_codes,
+                ["health.below_min_success_rate"]
+            );
         }
     }
 

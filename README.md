@@ -4317,6 +4317,13 @@ full, the client reports both causes. The daemon logs the first full-queue
 refusal immediately and groups subsequent refusals into at most one warning
 per minute.
 
+A missed health check keeps a worker out of selection while the daemon
+checks the connection again. A queued build keeps its place through that
+miss. If two builds are waiting for one slot, the first can run once the
+worker recovers. The second may still see `disk_headroom_awaiting_probe`
+after the first finishes. The daemon needs a fresh disk reading before
+it can assign that slot again. The original queue deadline still applies.
+
 A build that must run remotely also waits when another build of its project
 holds the only eligible worker. It keeps its place while that worker is out
 of memory or its disk stalls, unless the problem has lasted longer than both
