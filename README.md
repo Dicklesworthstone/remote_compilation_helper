@@ -1541,13 +1541,18 @@ The coordinator keeps publication decisions, pins and quarantines in
 write-ahead log. Run the following as the store owner on the coordinator
 host, with the same `RABS_STATE_DIR` as `rabsd`. The daemon can keep running.
 Choose a private directory outside the store, preferably on another disk.
+Keep the receipt on separate storage. This example uses a new private file
+in your home directory for each run.
 
 ```bash
 set -o pipefail
 backups=/backups/rabs
-generation=$(rch --json rabs backup create --dir "$backups" | jq -er '.data.backup.generation') &&
-  rch rabs backup verify --dir "$backups" --generation "$generation" &&
-  rch --json rabs backup status --dir "$backups"
+receipt=$(mktemp "$HOME/rabs-receipt.XXXXXXXX") &&
+rch --json rabs backup create --dir "$backups" | tee "$receipt" &&
+generation=$(jq -er '.data.backup.generation' "$receipt") &&
+rch rabs backup verify --dir "$backups" --generation "$generation" &&
+printf 'Backup verified. Receipt saved to %s\n' "$receipt" &&
+rch --json rabs backup status --dir "$backups"
 ```
 
 `create` can make the final directory if its parent exists. `status` reports
@@ -1556,11 +1561,14 @@ the newest generation, its age and the last failure. It checks file sizes.
 generation checks the exact copy you just made, even if a scheduled backup
 finishes in the meantime.
 
-Save the JSON from `backup create` separately from the backup disk. To
-check an offline copy, take `generation`, `source_root`, `cluster_id` and
-`database_sha256` from the latest independently saved `data.backup` record.
+To inspect an offline copy, set `receipt` to the path printed for the
+latest successful backup. The original source directory can be offline.
 
 ```bash
+generation=$(jq -er '.data.backup.generation' "$receipt") &&
+source_root=$(jq -er '.data.backup.source_root' "$receipt") &&
+cluster_id=$(jq -er '.data.backup.cluster_id' "$receipt") &&
+database_sha256=$(jq -er '.data.backup.database_sha256' "$receipt") &&
 rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
   --source-root "$source_root" --cluster-id "$cluster_id" --database-sha256 "$database_sha256"
 ```
@@ -1587,9 +1595,13 @@ and manifest, and a durable pin protecting that manifest. Evidence from a
 different attempt cannot fill a gap. Both `rabsd` and
 `rch rabs release-verdict record` refuse to create a missing index beside
 an existing blob directory or SQLite journal, WAL or shared memory file.
-A backup generation is read-only. Pointing the daemon at it or copying its
-index over the live one cannot establish which coordinator owns the next
-publication.
+An empty `meta.sqlite` also stops startup. A crash during initialization
+can leave the same empty file as a truncated database. Preserve it until
+you can account for the store's history.
+
+A backup generation is read-only. Pointing the daemon at it or copying
+its index over the live one cannot establish which coordinator owns the
+next publication.
 
 ### Inspecting a RABS store
 
