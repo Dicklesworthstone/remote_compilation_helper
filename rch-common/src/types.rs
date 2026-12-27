@@ -1402,11 +1402,9 @@ impl SelectionBlocker {
 impl SelectionDiagnostics {
     /// Group workers by their first denial, most common first. Use the specific
     /// project cause when the daemon supplied one. Omit ineligible workers.
+    /// Pass whether the request named workers, even when it named the whole pool.
     #[must_use]
-    pub fn blockers(&self) -> Vec<SelectionBlocker> {
-        let pinned = self.workers.iter().any(|worker| {
-            worker.reason_codes.first().map(String::as_str) == Some("selection.not_requested")
-        });
+    pub fn blockers(&self, pinned: bool) -> Vec<SelectionBlocker> {
         let mut groups = std::collections::BTreeMap::<String, Vec<WorkerId>>::new();
         for worker in &self.workers {
             let Some(code) = worker.reason_codes.first() else {
@@ -7169,7 +7167,7 @@ retry_max = 2
             },
             denied("unknown", &[]),
         ];
-        let blockers = diagnostics.blockers();
+        let blockers = diagnostics.blockers(true);
         assert_eq!(
             SelectionBlocker::describe(&blockers).as_deref(),
             Some(
@@ -7206,12 +7204,23 @@ retry_max = 2
             small("closed", 0, 0, too_small),
         ];
         assert_eq!(
-            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            SelectionBlocker::describe(&diagnostics.blockers(false)).as_deref(),
             Some(
                 "slots.insufficient (large, full), \
                  slots.request_exceeds_capacity (idle, closed)"
             )
         );
+
+        // Naming every worker leaves the exact same diagnostics, with no
+        // selection.not_requested entry to distinguish the pin (bd-071av).
+        assert_eq!(
+            SelectionBlocker::describe(&diagnostics.blockers(true)).as_deref(),
+            Some(
+                "slots.request_exceeds_capacity (full, idle, closed), \
+                 slots.insufficient (large)"
+            )
+        );
+        assert_eq!(diagnostics.workers[1].reason_codes, [too_small]);
 
         // A named worker that is too small never takes the build.
         diagnostics.workers = vec![
@@ -7219,7 +7228,7 @@ retry_max = 2
             small("full", 2, 0, too_small),
         ];
         assert_eq!(
-            SelectionBlocker::describe(&diagnostics.blockers()).as_deref(),
+            SelectionBlocker::describe(&diagnostics.blockers(true)).as_deref(),
             Some("slots.request_exceeds_capacity (full)")
         );
     }

@@ -872,7 +872,10 @@ async fn readmit_with_full_disk_budget<'a>(
         }
         // The caller retains the original worker refusal. Also explain why
         // the request for a larger disk reservation could not wait.
-        if wait && let Some(reason) = selection_blockers(&response, !workers.is_empty()) {
+        if wait
+            && let Some(reason) =
+                selection_blockers(&response, BlockerContext::for_refusal(!workers.is_empty()))
+        {
             report(&reason);
         }
         // The restart was already waited for, and it refuses every worker.
@@ -1587,7 +1590,7 @@ fn build_requested_worker_refusal_incident(
 /// toolchain refusal (bd-yyacx).
 fn with_refusal_cause(event: IncidentEvent, response: &SelectionResponse) -> IncidentEvent {
     let event = event.with_detail("reason", response.reason.to_string());
-    match selection_blockers(response, false) {
+    match selection_blockers(response, BlockerContext::Requested) {
         Some(blockers) => event.with_detail("blockers", blockers),
         None => event,
     }
@@ -1690,16 +1693,35 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
     ))
 }
 
+/// A retry and an incident need the full set of causes even for a pin.
+/// A caller that already has the requested-worker summary only needs the
+/// extra detail when the queue was full or the wait expired.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockerContext {
+    Automatic,
+    Requested,
+    RequestedWithSummary,
+}
+
+impl BlockerContext {
+    fn for_refusal(pinned: bool) -> Self {
+        if pinned {
+            Self::RequestedWithSummary
+        } else {
+            Self::Automatic
+        }
+    }
+}
+
 /// What stopped each worker, grouped by reason code: in the last round before
 /// the queue wait ran out (bd-ysq58), or when no worker was admissible at all
 /// (bd-lxo65), or when all were busy and the request does not wait. Without it
 /// the caller cannot tell a full fleet from one short of disk, memory or a
 /// Rust target: "at capacity" also covers a worker with free slots whose disk
 /// room is reserved (bd-eh0nw.11). Workers this request could never use are
-/// left out. The refusal of a `pinned` request already names its cause, except
-/// after a timeout. An older daemon sends no diagnostics with a timeout.
+/// left out. An older daemon sends no diagnostics with a timeout.
 /// Workers did not stop a request that found the wait queue full (bd-spkom).
-fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<String> {
+fn selection_blockers(response: &SelectionResponse, context: BlockerContext) -> Option<String> {
     let diagnostics = response.diagnostics.as_ref()?;
     if let Some(limit) = diagnostics.full_queue_limit {
         return Some(format!(
@@ -1710,12 +1732,14 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         SelectionReason::SelectionError(tag) if tag == "queue_timeout" => {
             "blocked when the queue wait ended"
         }
-        SelectionReason::NoAdmissibleWorkers(_) | SelectionReason::AllWorkersBusy if !pinned => {
+        SelectionReason::NoAdmissibleWorkers(_) | SelectionReason::AllWorkersBusy
+            if context != BlockerContext::RequestedWithSummary =>
+        {
             "blocked"
         }
         _ => return None,
     };
-    let blockers = diagnostics.blockers();
+    let blockers = diagnostics.blockers(context != BlockerContext::Automatic);
     let advice = if blockers.iter().any(SelectionBlocker::is_missing_target) {
         "; to install the target, list it in rust-toolchain.toml and run `rch workers sync-toolchain --all`"
     } else {
@@ -1729,11 +1753,11 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
 fn no_worker_reason(
     reason: String,
     response: &SelectionResponse,
-    pinned: bool,
+    context: BlockerContext,
     job_mode: bool,
 ) -> String {
     let advice = daemon_ipc::longer_wait_advice(&response.reason, job_mode).map(str::to_owned);
-    [selection_blockers(response, pinned), advice]
+    [selection_blockers(response, context), advice]
         .into_iter()
         .flatten()
         .fold(reason, |reason, more| format!("{reason}; {more}"))
@@ -2900,7 +2924,12 @@ async fn try_retry_on_bigger_worker(
             // nothing about the wait or how to make it longer (bd-3v3k1).
             reporter.summary_critical(&format!(
                 "[RCH] this build got no worker from the queue: {}",
-                no_worker_reason(response.reason.to_string(), &response, false, job_mode)
+                no_worker_reason(
+                    response.reason.to_string(),
+                    &response,
+                    BlockerContext::Requested,
+                    job_mode
+                )
             ));
         }
     }
@@ -7227,11 +7256,11 @@ pub async fn run_exec(
             }
             let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
                 .with_history(&wrapper_id, &attempts);
-            let pinned = requested_refusal.is_some();
+            let context = BlockerContext::for_refusal(requested_refusal.is_some());
             let reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
-            let mut reason = no_worker_reason(reason, &response, pinned, job);
+            let mut reason = no_worker_reason(reason, &response, context, job);
             // Issue #63(c): an explicit --job admission with no admissible
             // worker refuses instead of silently compiling locally on the
             // orchestrator. Preserve the admission retry class through this prefix.
@@ -10511,6 +10540,7 @@ pub(crate) async fn guarded_go_build_for_test(
 
 #[cfg(test)]
 mod requested_worker_retry_tests {
+    use super::BlockerContext::{Automatic, Requested, RequestedWithSummary};
     use super::*;
     use rch_common::{
         SelectionDiagnostics, WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision,
@@ -10585,9 +10615,9 @@ mod requested_worker_retry_tests {
                 usable,
             ],
         );
-        for pinned in [true, false] {
+        for context in [RequestedWithSummary, Requested, Automatic] {
             assert_eq!(
-                selection_blockers(&reply, pinned).as_deref(),
+                selection_blockers(&reply, context).as_deref(),
                 Some(
                     "blocked when the queue wait ended: \
                      disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)"
@@ -10598,26 +10628,26 @@ mod requested_worker_retry_tests {
         // "All workers at capacity" can mean disk room on a worker with free slots.
         reply.reason = SelectionReason::AllWorkersBusy;
         assert_eq!(
-            selection_blockers(&reply, false).as_deref(),
+            selection_blockers(&reply, Automatic).as_deref(),
             Some("blocked: disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)")
         );
         // A pinned refusal and any other reason carry their own explanation.
-        assert_eq!(selection_blockers(&reply, true), None);
+        assert_eq!(selection_blockers(&reply, RequestedWithSummary), None);
         reply.reason = SelectionReason::AllWorkersUnreachable;
-        assert_eq!(selection_blockers(&reply, false), None);
+        assert_eq!(selection_blockers(&reply, Automatic), None);
         // An older daemon sends the timeout alone.
         reply.reason = timeout();
         reply.diagnostics = None;
-        assert_eq!(selection_blockers(&reply, false), None);
+        assert_eq!(selection_blockers(&reply, Automatic), None);
         // Nothing to add when no worker the request could use was denied.
         let idle = response(timeout(), vec![blocked("x", "selection.not_requested")]);
-        assert_eq!(selection_blockers(&idle, false), None);
+        assert_eq!(selection_blockers(&idle, Automatic), None);
 
         let many = (0..10)
             .map(|n| blocked(&format!("w{n}"), "slots.insufficient"))
             .collect();
         assert_eq!(
-            selection_blockers(&response(timeout(), many), false).as_deref(),
+            selection_blockers(&response(timeout(), many), Automatic).as_deref(),
             Some(
                 "blocked when the queue wait ended: \
                  slots.insufficient (w0, w1, w2, w3, w4, w5, w6, w7 and 2 more)"
@@ -10629,9 +10659,9 @@ mod requested_worker_retry_tests {
     fn a_full_wait_queue_is_named() {
         let mut reply = response(SelectionReason::AllWorkersBusy, vec![]);
         reply.diagnostics.as_mut().unwrap().full_queue_limit = Some(100);
-        for pinned in [true, false] {
+        for context in [RequestedWithSummary, Requested, Automatic] {
             assert_eq!(
-                selection_blockers(&reply, pinned).as_deref(),
+                selection_blockers(&reply, context).as_deref(),
                 Some(
                     "this build asked to wait, but the daemon's wait queue is full \
                      (`[queue] max_depth` is 100)"
@@ -10675,6 +10705,27 @@ mod requested_worker_retry_tests {
              disk_headroom_reserved (disk), pressure.critical (ram)"
         );
 
+        // The incident and the caller must agree when the request names
+        // every worker. Only automatic selection can take fewer slots.
+        let reply = response(
+            SelectionReason::SelectionError("queue_timeout".to_owned()),
+            vec![
+                diagnostic("disk", Some(1), 1, 0, "slots.request_exceeds_capacity"),
+                diagnostic("ram", Some(2), 2, 0, "slots.insufficient"),
+            ],
+        );
+        let expected = "blocked when the queue wait ended: slots.insufficient (ram), \
+                        slots.request_exceeds_capacity (disk)";
+        assert_eq!(row(&reply)["blockers"], expected);
+        assert_eq!(
+            selection_blockers(&reply, RequestedWithSummary).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            selection_blockers(&reply, Automatic).as_deref(),
+            Some("blocked when the queue wait ended: slots.insufficient (disk, ram)")
+        );
+
         // Other reasons explain themselves.
         let details = row(&response(SelectionReason::AllWorkersUnreachable, vec![]));
         assert_eq!(
@@ -10707,7 +10758,7 @@ mod requested_worker_retry_tests {
         let mut reply = response(SelectionReason::AllWorkersBusy, vec![busy]);
         reply.diagnostics.as_mut().unwrap().full_queue_limit = Some(17);
         let refusal = requested_worker_refusal(&[WorkerId::new("busy")], &reply).unwrap();
-        let reason = no_worker_reason(refusal.summary, &reply, true, false);
+        let reason = no_worker_reason(refusal.summary, &reply, RequestedWithSummary, false);
         assert_eq!(refusal.retryable, Some(true));
         assert!(reason.contains("no_free_slots"), "{reason}");
         assert!(reason.contains("`[queue] max_depth` is 17"), "{reason}");
@@ -10720,9 +10771,9 @@ mod requested_worker_retry_tests {
             SelectionReason::SelectionError("queue_timeout".to_owned()),
             vec![diagnostic("busy", Some(4), 4, 0, "slots.insufficient")],
         );
-        for pinned in [true, false] {
+        for context in [RequestedWithSummary, Requested, Automatic] {
             assert_eq!(
-                no_worker_reason("why".to_owned(), &reply, pinned, true),
+                no_worker_reason("why".to_owned(), &reply, context, true),
                 "why; blocked when the queue wait ended: slots.insufficient (busy)"
             );
         }
@@ -10749,7 +10800,7 @@ mod requested_worker_retry_tests {
             ],
         );
         assert_eq!(
-            selection_blockers(&reply, false).as_deref(),
+            selection_blockers(&reply, Automatic).as_deref(),
             Some(
                 "blocked: Rust target wasm32-wasip1 missing for nightly-2026-08-31 (a, b), \
                  pressure.critical (full), toolchain.preflight_failed (odd); to install the \
@@ -10757,7 +10808,7 @@ mod requested_worker_retry_tests {
             )
         );
         // The refusal of a pinned worker names its cause already.
-        assert_eq!(selection_blockers(&reply, true), None);
+        assert_eq!(selection_blockers(&reply, RequestedWithSummary), None);
     }
 
     #[test]

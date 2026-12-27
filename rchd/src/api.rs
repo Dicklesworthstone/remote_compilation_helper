@@ -4591,8 +4591,10 @@ async fn handle_select_worker_request_inner(
     // A timeout reports what blocked each worker in the latest round. The
     // reason alone cannot tell a full fleet from one short of disk or memory.
     let mut last_diagnostics = initial.diagnostics;
+    let pinned = !request.preferred_workers.is_empty();
     if let Some(first) = &last_diagnostics {
-        ctx.history.note_queue_blockers(queued.id, first.blockers());
+        ctx.history
+            .note_queue_blockers(queued.id, first.blockers(pinned));
     }
     let mut rounds_to_skip = 0;
 
@@ -4840,7 +4842,7 @@ async fn handle_select_worker_request_inner(
         // A lost reservation race carries no diagnostics; keep the round before.
         if let Some(latest) = response.diagnostics {
             ctx.history
-                .note_queue_blockers(queued.id, latest.blockers());
+                .note_queue_blockers(queued.id, latest.blockers(pinned));
             last_diagnostics = Some(latest);
         }
 
@@ -13595,6 +13597,68 @@ mod tests {
         assert_eq!(selected.id.as_str(), "requested");
     }
 
+    /// With every worker named, no diagnostic says selection.not_requested.
+    /// The small worker still cannot take the pinned build (bd-071av).
+    #[tokio::test]
+    async fn queue_distinguishes_a_pin_to_the_whole_pool_from_automatic_selection() {
+        for pinned in [false, true] {
+            let pool = WorkerPool::new();
+            for (id, slots) in [("small", 2), ("large", 4)] {
+                pool.add_worker(make_test_worker(id, slots)).await;
+                let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+                assert!(worker.reserve_slots(slots).await);
+            }
+            let large = pool.get(&WorkerId::new("large")).await.unwrap();
+            let ctx = make_test_context(pool);
+            let mut request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "queued",
+                "estimated_cores": 4,
+            }))
+            .unwrap();
+            if pinned {
+                request.preferred_workers = vec![WorkerId::new("small"), WorkerId::new("large")];
+            }
+
+            let observe = async {
+                loop {
+                    let status = handle_status(&ctx).await.unwrap();
+                    if let Some(row) = status.queued_builds.into_iter().next()
+                        && !row.blocked_by.is_empty()
+                    {
+                        let cause = |id: &str| {
+                            row.blocked_by
+                                .iter()
+                                .find(|group| group.workers.contains(&WorkerId::new(id)))
+                                .unwrap()
+                                .cause
+                                .as_str()
+                        };
+                        assert_eq!(cause("large"), "slots.insufficient");
+                        assert_eq!(
+                            cause("small"),
+                            if pinned {
+                                "slots.request_exceeds_capacity"
+                            } else {
+                                "slots.insufficient"
+                            }
+                        );
+                        large.release_slots(4).await;
+                        break row.id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (response, id) = tokio::join!(
+                handle_select_worker(&ctx, request, true, Some(5)),
+                tokio::time::timeout(Duration::from_secs(3), observe),
+            );
+            let id = id.expect("a fully occupied pool should queue the build");
+            assert_eq!(response.unwrap().worker.unwrap().id.as_str(), "large");
+            assert_eq!(ctx.history.queue_depth(), 0);
+            assert!(ctx.history.queue_blockers_of(id).is_empty());
+        }
+    }
+
     /// bd-spkom: one dispatcher refused 216 builds in an hour as "all workers at
     /// capacity" while 13 of its slots were free. Its wait queue was full.
     #[tokio::test]
@@ -19274,7 +19338,7 @@ mod tests {
                     );
                     let diagnostics = denied.diagnostics.unwrap();
                     assert_eq!(
-                        diagnostics.blockers(),
+                        diagnostics.blockers(false),
                         [SelectionBlocker {
                             cause: "project.source_fenced".into(),
                             workers: vec![WorkerId::new("worker1")],

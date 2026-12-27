@@ -3678,7 +3678,7 @@ build_timeout_sec = 1800
 test_timeout_sec = 1800
 bun_timeout_sec = 600
 external_timeout_enabled = true
-# Keep `cargo run` on this machine; other builds still go to a worker (after v2.1.51).
+# Keep `cargo run` on this machine. Other builds still go to a worker.
 # cargo_run_local = true
 
 [transfer]
@@ -4293,8 +4293,17 @@ can hold one worker that is only short of free slots or disk space. Newer
 builds are kept off that worker until it fits. It holds no worker on which
 other dispatchers' builds alone reserve too much disk for it.
 A build first waits for a worker with all the slots it asks for. After two
-minutes in the queue it also takes a free smaller worker and runs there with
-fewer slots, unless `RCH_WORKER` names the worker.
+minutes in the queue, automatic selection can also use a smaller worker with
+a free slot. An explicit worker request (`--worker`, `RCH_WORKER`,
+`RCH_WORKERS` or `[routing] preferred_workers`) keeps the slot requirement
+even if the list names every worker.
+
+For example, suppose a four-slot build is waiting and both a two-slot worker
+and a four-slot worker are full. With automatic selection, `rch queue` lists
+both under `slots.insufficient`. With both workers explicitly requested,
+the smaller one shows `slots.request_exceeds_capacity`. Freeing its slots
+alone cannot admit that request.
+
 Asking again after a `queue_timeout` refusal starts at the back of the queue, so
 prefer one long wait to many short ones.
 A build that still has no worker after 30 seconds says so once on standard
