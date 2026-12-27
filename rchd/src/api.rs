@@ -147,6 +147,9 @@ enum ApiRequest {
         /// How long the build had been waiting before this request; zero if
         /// the client does not say (`queue_waited_secs`, bd-qk7wt).
         queue_waited: Duration,
+        /// Opaque correlation label for an optional observation. Never used
+        /// for eligibility, ordering, reservation or resume identity.
+        benchmark_request_v1: Option<u64>,
         /// A retry that waits with its next request if this one finds the
         /// worker busy (`asks_again=1`, bd-4uo9p).
         asks_again: bool,
@@ -994,6 +997,7 @@ async fn handle_connection_with_metrics(
             dry_run,
             resume_queued,
             queue_waited,
+            benchmark_request_v1,
             asks_again,
             default_job_cores,
             convergence_scope,
@@ -1022,6 +1026,7 @@ async fn handle_connection_with_metrics(
                         resume: resume_queued,
                         waited: queue_waited,
                         asks_again,
+                        benchmark_request_v1,
                     },
                     convergence_scope.as_ref(),
                 )
@@ -2667,6 +2672,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut wait_timeout_value = None;
     let mut batch_wait = false;
     let mut queue_waited = Duration::ZERO;
+    let mut benchmark_request_v1 = None;
     let mut asks_again = false;
     let mut remote_only = false;
     let mut toolchain = None;
@@ -2769,6 +2775,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 queue_waited = Duration::from_secs(secs.min(JOB_QUEUE_WAIT_CEILING_SECS));
             }
             "asks_again" => asks_again = value == "1",
+            "benchmark_request_v1" => benchmark_request_v1 = value.parse::<u64>().ok(),
             "remote_only" => {
                 remote_only = value == "1" || value.eq_ignore_ascii_case("true");
             }
@@ -2941,6 +2948,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         dry_run,
         resume_queued,
         queue_waited,
+        benchmark_request_v1,
         asks_again,
         // Only a job's estimate may be a default; a compilation keeps its
         // existing refusal on an undersized pin (rch#35).
@@ -3527,6 +3535,7 @@ async fn handle_select_worker_dry_run_with_options(
                 slots_available,
                 reserved_slots: None,
                 selection_us: None,
+                queue_timing_v1: None,
                 speed_score,
                 declared_os: rch_common::declared_os(&config.tags),
                 project_lane: 0,
@@ -3811,6 +3820,29 @@ async fn report_full_queue(
     Ok(())
 }
 
+/// Only a durable admission can carry this exchange's observation. A
+/// resumed waiter has no continuous daemon clock across the restart.
+fn attach_queue_timing(
+    response: &mut SelectionResponse,
+    request: Option<u64>,
+    queued: bool,
+    wait: Duration,
+) {
+    if let (Some(worker), Some(build_id), Some(request), Ok(wait_ns)) = (
+        response.worker.as_mut(),
+        response.build_id,
+        request,
+        u64::try_from(wait.as_nanos()),
+    ) {
+        worker.queue_timing_v1 = Some(Box::new(rch_common::types::SelectionQueueTiming {
+            request,
+            build_id,
+            queued,
+            wait_ns,
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_select_worker_request_inner(
     ctx: &DaemonContext,
@@ -3824,11 +3856,13 @@ async fn handle_select_worker_request_inner(
         resume: resume_queued,
         waited,
         asks_again,
+        benchmark_request_v1,
     }: QueueEntry,
     convergence_scope: Option<&SelectionConvergenceScope>,
     mut queue_obs: Option<&mut SelectionQueueObservation>,
 ) -> Result<(SelectionResponse, Option<&'static str>)> {
     let arrived = Instant::now();
+    let benchmark = benchmark_request_v1.filter(|_| !resume_queued && local_wrapper_id.is_some());
     if let Some(obs) = queue_obs.as_deref_mut() {
         obs.queue_depth = u32::try_from(ctx.history.queue_depth()).unwrap_or(u32::MAX);
     }
@@ -4307,6 +4341,7 @@ async fn handle_select_worker_request_inner(
                             slots_available,
                             reserved_slots: Some(state.slots),
                             selection_us: Some(selection_us),
+                            queue_timing_v1: None,
                             speed_score,
                             declared_os,
                             project_lane: state.project_lane,
@@ -4419,6 +4454,7 @@ async fn handle_select_worker_request_inner(
         .await?
     };
     if initial.worker.is_some() || !wait_for_worker {
+        attach_queue_timing(&mut initial, benchmark, false, Duration::ZERO);
         return Ok((initial, None));
     }
     if initial.reason != SelectionReason::AllWorkersBusy {
@@ -4460,6 +4496,9 @@ async fn handle_select_worker_request_inner(
     } else {
         arrived.elapsed()
     };
+    // queued_at_mono can include hours of credit from an earlier request.
+    // Measure this enqueue operation and its polls on a fresh clock instead.
+    let enqueue_start = benchmark.map(|_| Instant::now());
     let queued_result = if let Some(resumed) = resumed {
         Ok(resumed)
     } else {
@@ -4681,7 +4720,9 @@ async fn handle_select_worker_request_inner(
             tokio::time::sleep(QUEUE_POLL_INTERVAL.min(left)).await;
             continue;
         }
-        let response = attempt_select_and_reserve(
+        let queue_wait =
+            enqueue_start.and_then(|start| Instant::now().checked_duration_since(start));
+        let mut response = attempt_select_and_reserve(
             ctx,
             &request,
             default_job_cores,
@@ -4694,6 +4735,9 @@ async fn handle_select_worker_request_inner(
         )
         .await?;
         if response.worker.is_some() {
+            if let Some(wait) = queue_wait {
+                attach_queue_timing(&mut response, benchmark, true, wait);
+            }
             let _ = ctx.history.remove_queued_build(queued.id);
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
@@ -4878,6 +4922,7 @@ struct QueueEntry {
     waited: Duration,
     /// See [`crate::selection::WaitRules::asks_again`].
     asks_again: bool,
+    benchmark_request_v1: Option<u64>,
 }
 
 impl From<bool> for QueueEntry {
@@ -9724,7 +9769,7 @@ mod tests {
         let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
         let connection = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
         let line = format!(
-            "GET /select-worker/resume-queued?project=resume-project&command=cargo%20build&cores=2&worker=requested&classification_us=9&hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs=30\n",
+            "GET /select-worker/resume-queued?project=resume-project&command=cargo%20build&cores=2&worker=requested&classification_us=9&hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs=30&benchmark_request_v1=91\n",
             crate::history::observable_test_process_id(),
         );
         client.write_all(line.as_bytes()).await.unwrap();
@@ -9739,6 +9784,7 @@ mod tests {
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         let build_id = body["build_id"].as_u64().unwrap();
         assert_eq!(body["worker"]["id"], "requested");
+        assert!(body["worker"].get("queue_timing_v1").is_none());
         assert_eq!(worker.available_slots().await, 2);
         assert_eq!(ctx.history.queue_depth(), 0);
         assert_eq!(ctx.history.active_builds().len(), 1);
@@ -9913,6 +9959,69 @@ mod tests {
             waited(&format!("&queue_waited_secs={}", u64::MAX)),
             JOB_QUEUE_WAIT_CEILING_SECS
         );
+    }
+
+    #[tokio::test]
+    async fn benchmark_queue_timing_excludes_inherited_age_and_the_winning_poll() {
+        let _guard = test_guard!();
+        for (tag, busy) in [(None, false), (Some(90), false), (Some(91), true)] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            set_test_build_disk(&pool, "only", 100.0).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            if busy {
+                assert!(worker.reserve_slots(4).await);
+            }
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut ctx = make_test_context(pool);
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10).with_persistence(tmp.path().join("history.jsonl")),
+            );
+            let request = format!(
+                "GET /select-worker?project=measured&command=cargo%20check&cores=2&worker=only\
+                 &hook_pid={}&local_wrapper_id=rchw-{}&wait=1&wait_timeout_secs=60\
+                 &queue_waited_secs=5000{}\n",
+                crate::history::observable_test_process_id(),
+                Uuid::new_v4(),
+                tag.map(|id| format!("&benchmark_request_v1={id}"))
+                    .unwrap_or_default(),
+            );
+            let delay = Duration::from_millis(50);
+            let release = async {
+                if busy {
+                    tokio::time::timeout(HANG_LIMIT, async {
+                        while ctx.history.queue_depth() == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the busy worker must queue the measurement");
+                    tokio::time::sleep(delay).await;
+                    worker.release_slots(4).await;
+                }
+            };
+            let started = Instant::now();
+            let (answer, ()) = tokio::join!(send_socket_request(&ctx, &request), release);
+            let elapsed = started.elapsed();
+            assert_eq!(answer["worker"]["id"], "only", "{answer}");
+            assert_eq!(ctx.history.queue_depth(), 0);
+            let Some(request) = tag else {
+                assert!(answer["worker"].get("queue_timing_v1").is_none());
+                continue;
+            };
+            let timing = &answer["worker"]["queue_timing_v1"];
+            assert_eq!(timing["request"], request);
+            assert_eq!(timing["build_id"], answer["build_id"].as_u64().unwrap());
+            assert_eq!(timing["queued"], busy);
+            let wait = Duration::from_nanos(timing["wait_ns"].as_u64().unwrap());
+            assert!(wait <= elapsed, "{timing} vs {elapsed:?}");
+            if busy {
+                assert!(wait >= delay, "{timing}");
+            } else {
+                assert_eq!(wait, Duration::ZERO);
+            }
+        }
     }
 
     #[tokio::test]
@@ -28006,6 +28115,7 @@ mod tests {
             slots_available: 2,
             reserved_slots: Some(2),
             selection_us: None,
+            queue_timing_v1: None,
             speed_score: 50.0,
             declared_os: Some("linux".to_string()),
             project_lane: 0,

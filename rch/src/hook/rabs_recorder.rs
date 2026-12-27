@@ -187,6 +187,8 @@ struct PipelineObservation {
     end_ns: Option<u64>,
     admission_ns: Option<u64>,
     selection_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_timing_v1: Option<rch_common::types::SelectionQueueTiming>,
     /// Transport and transfer timings as observed by the dispatcher.
     phases: Option<CommandTimingBreakdown>,
     worker_timing: Option<crate::transfer::WorkerTiming>,
@@ -238,6 +240,7 @@ impl DispatchWindow {
         boundaries: (Boundary, Boundary),
         admission: Duration,
         selection_us: Option<u64>,
+        queue_timing: Option<rch_common::types::SelectionQueueTiming>,
         result: Option<&remote_result::RemoteExecutionResult>,
     ) {
         if ordinal != self.admissions.len() || ordinal != self.attempts.len() + 1 {
@@ -250,6 +253,15 @@ impl DispatchWindow {
                 end_ns: boundaries.1.monotonic_ns,
                 admission_ns: u64::try_from(admission.as_nanos()).ok(),
                 selection_us,
+                queue_timing_v1: queue_timing.filter(|t| {
+                    t.request == self.request
+                        && self
+                            .admissions
+                            .last()
+                            .is_some_and(|&(_, id)| id == t.build_id)
+                        && (t.queued || t.wait_ns == 0)
+                        && Duration::from_nanos(t.wait_ns) <= admission
+                }),
                 phases: result.map(|r| r.timing.clone()),
                 worker_timing: result
                     .and_then(|r| r.worker_timing)
@@ -533,6 +545,12 @@ mod tests {
                 (start, Boundary::now()),
                 Duration::from_nanos(31),
                 None,
+                Some(rch_common::types::SelectionQueueTiming {
+                    request: 19,
+                    build_id: 1,
+                    queued: true,
+                    wait_ns: 20,
+                }),
                 None,
             );
         };
@@ -542,6 +560,8 @@ mod tests {
         assert!(!prefix.attempts[0].expects_row);
         assert!(prefix.attempts[1].expects_row);
         assert_eq!(prefix.attempts[0].admission_ns, Some(31));
+        assert_eq!(prefix.attempts[0].queue_timing_v1.unwrap().wait_ns, 20);
+        assert!(prefix.attempts[1].queue_timing_v1.is_none());
         assert!(prefix.attempts[1].phases.is_none());
         assert!(!serde_json::to_string(&prefix).unwrap().contains("private"));
         for i in 3..=DispatchWindow::LIMIT {

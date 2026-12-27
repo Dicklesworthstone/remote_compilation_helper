@@ -1007,6 +1007,7 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
             slots_available: 3,
             reserved_slots: Some(1),
             selection_us: None,
+            queue_timing_v1: None,
             speed_score: 50.0,
             declared_os: None,
             project_lane: 0,

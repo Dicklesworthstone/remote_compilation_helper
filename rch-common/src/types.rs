@@ -1167,6 +1167,30 @@ impl BuildDiskBudget {
     }
 }
 
+/// Optional measurement from one daemon selection exchange. A queued
+/// selection measures entry through the start of the winning poll. The
+/// scheduler's inherited age is deliberately absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct SelectionQueueTiming {
+    pub request: u64,
+    pub build_id: u64,
+    pub queued: bool,
+    pub wait_ns: u64,
+}
+
+/// A malformed diagnostic must never turn a valid reservation into a lost
+/// admission. Decode it independently of the worker's required fields.
+fn optional_queue_timing<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<SelectionQueueTiming>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(SelectionQueueTiming::deserialize(value).ok().map(Box::new))
+}
+
 /// Details about a selected worker for remote compilation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -1191,6 +1215,13 @@ pub struct SelectedWorker {
     /// Previews and daemons predating this measurement omit the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_us: Option<u64>,
+    /// Only returned for an explicitly tagged, uninterrupted selection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_queue_timing"
+    )]
+    pub queue_timing_v1: Option<Box<SelectionQueueTiming>>,
     /// Worker's speed score (0-100).
     pub speed_score: f64,
     /// Operator-declared host OS (e.g. `windows`), if any. Propagated so the
@@ -7015,6 +7046,7 @@ retry_max = 2
                 slots_available: 8,
                 reserved_slots: Some(2),
                 selection_us: None,
+                queue_timing_v1: None,
                 speed_score: 75.0,
                 declared_os: None,
                 remote_base: None,
@@ -7234,6 +7266,12 @@ retry_max = 2
                 slots_available: 16,
                 reserved_slots: Some(3),
                 selection_us: Some(2_543),
+                queue_timing_v1: Some(Box::new(SelectionQueueTiming {
+                    request: u64::MAX,
+                    build_id: 24,
+                    queued: true,
+                    wait_ns: 491_123,
+                })),
                 speed_score: 90.5,
                 declared_os: None,
                 remote_base: None,
@@ -7257,6 +7295,10 @@ retry_max = 2
         assert_eq!(worker.reserved_slots, Some(3));
         assert_eq!(worker.selection_us, Some(2_543));
         assert_eq!(
+            worker.queue_timing_v1,
+            original.worker.unwrap().queue_timing_v1
+        );
+        assert_eq!(
             worker.disk_budget,
             BuildDiskBudget::cold_for_command("cargo test --workspace")
         );
@@ -7276,9 +7318,15 @@ retry_max = 2
         .unwrap();
         assert_eq!(worker.reserved_slots, None);
         assert_eq!(worker.selection_us, None);
-        let serialized = serde_json::to_value(worker).unwrap();
+        assert!(worker.queue_timing_v1.is_none());
+        let mut serialized = serde_json::to_value(worker).unwrap();
+        assert!(serialized.get("queue_timing_v1").is_none());
         assert!(serialized.get("selection_us").is_none());
         assert!(serialized.get("reserved_slots").is_none());
+        serialized["queue_timing_v1"] = serde_json::json!({"wait_ns": -1});
+        let worker: SelectedWorker = serde_json::from_value(serialized).unwrap();
+        assert!(worker.queue_timing_v1.is_none());
+        assert_eq!(worker.id.as_str(), "preview-or-legacy");
     }
 
     #[test]

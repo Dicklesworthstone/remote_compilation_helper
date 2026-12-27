@@ -2016,8 +2016,17 @@ or duplicated caller records. Inspection accepts up to 10,000 planned calls
 and checks at most 32 attempts per call.
 
 Each attempt reports the dispatcher's admission wait and pipeline duration.
-Admission includes communication with the daemon. The daemon supplies
-`selection_us` when available. `transport_ms` includes the remote command
+Admission includes communication with the daemon. For the selection request
+that reserved the worker, `daemon_queued` tells you whether it entered the
+queue. `daemon_queue_wait_ns` runs from the start of enqueueing to the start
+of the poll that won the reservation. It includes earlier unsuccessful
+polls and excludes any queue age carried over from another request. A direct
+admission reports `false` and zero. Both fields are `null` if the daemon
+resumed a queue entry after a restart or supplied no measurement.
+`selection_us` measures the winning selector round. These times fall within
+`admission_ns`, so adding them to it would count time twice.
+
+`transport_ms` includes the remote command
 and output drain. On a Unix worker that reports supervisor timings,
 `worker_admission_ns` measures the worker's resource reservation and
 `worker_execution_ns` runs from the spawn request until the supervisor

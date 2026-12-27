@@ -222,6 +222,23 @@ fn match_window(call: &Value, rows: &[Value]) -> Option<Value> {
                 return None;
             }
         }
+        // This is a subset of the dispatcher's admission interval. Older
+        // daemons and resumed selections cannot supply it.
+        let queue = &attempt["queue_timing_v1"];
+        let (queued, queue_wait) = if queue.is_null() {
+            (None, None)
+        } else {
+            let queued = queue["queued"].as_bool()?;
+            let wait = queue["wait_ns"].as_u64()?;
+            if queue["request"] != call["request"]
+                || queue["build_id"] != build
+                || (!queued && wait != 0)
+                || wait > admission_ns
+            {
+                return None;
+            }
+            (Some(queued), Some(wait))
+        };
         let phases = &attempt["phases"];
         let phase = |key: &str| phases[key].as_u64();
         let worker_timing = &attempt["worker_timing"];
@@ -240,6 +257,7 @@ fn match_window(call: &Value, rows: &[Value]) -> Option<Value> {
         };
         details.push(json!({
             "ordinal": ordinal, "admission_ns": admission_ns,
+            "daemon_queued": queued, "daemon_queue_wait_ns": queue_wait,
             "selection_us": selection.as_u64(), "pipeline_ns": end - start,
             "upload_ms": phase("sync_up"), "transport_ms": phase("exec"),
             "download_ms": phase("sync_down"),
@@ -441,6 +459,42 @@ mod tests {
         let report = match_window(&call, &[terminal]).unwrap();
         assert_eq!(report["pipeline_union_ns"], 9_000_000);
         assert!(report["attempts"][0]["recorded_exit"].is_null());
+    }
+
+    #[test]
+    fn observation_queue_wait_belongs_to_the_admitted_attempt() {
+        let (call, mut rows) = example();
+        let path = "/timing/dispatch/attempts/1";
+        let queue = |rows: &mut [Value], value: Value| {
+            rows[1].pointer_mut(path).unwrap()["queue_timing_v1"] = value;
+        };
+        let valid = json!({"request": 91, "build_id": 52, "queued": true, "wait_ns": 3_000_000});
+        queue(&mut rows, valid.clone());
+        let report = match_window(&call, &rows).unwrap();
+        assert!(report["attempts"][0]["daemon_queue_wait_ns"].is_null());
+        assert!(report["attempts"][0]["daemon_queued"].is_null());
+        assert_eq!(report["attempts"][1]["daemon_queue_wait_ns"], 3_000_000);
+        assert_eq!(report["attempts"][1]["daemon_queued"], true);
+        assert_eq!(report["dispatcher_ns"], 23_000_000);
+        for (key, value) in [
+            ("request", json!(90)),
+            ("build_id", json!(51)),
+            ("queued", json!(false)),
+            ("wait_ns", json!(3_900_001)),
+            ("wait_ns", json!(u64::MAX)),
+        ] {
+            let mut damaged = valid.clone();
+            damaged[key] = value;
+            queue(&mut rows, damaged);
+            assert!(match_window(&call, &rows).is_none(), "{key}");
+        }
+        queue(
+            &mut rows,
+            json!({"request": 91, "build_id": 52, "queued": false, "wait_ns": 0}),
+        );
+        let report = match_window(&call, &rows).unwrap();
+        assert_eq!(report["attempts"][1]["daemon_queue_wait_ns"], 0);
+        assert_eq!(report["attempts"][1]["daemon_queued"], false);
     }
 
     #[test]

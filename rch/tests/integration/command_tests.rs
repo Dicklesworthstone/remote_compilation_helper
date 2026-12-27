@@ -5759,6 +5759,12 @@ impl FallbackDaemonServer {
                                     "slots_available": 4,
                                     "reserved_slots": 1,
                                     "selection_us": 2543,
+                                    "queue_timing_v1": route.split('&').find_map(|param| {
+                                        let id = param.strip_prefix("benchmark_request_v1=")?
+                                            .parse::<u64>().ok()?;
+                                        Some(json!({"request": id, "build_id": 42,
+                                            "queued": false, "wait_ns": 0}))
+                                    }),
                                     "speed_score": 90.0,
                                 },
                                 "reason": "success",
@@ -7260,6 +7266,11 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     assert_eq!(receipt["remote_attempts"], attempts.len());
     let first = &attempts[0];
     assert_eq!(first["ordinal"], 1);
+    assert_eq!(
+        first["queue_timing_v1"],
+        serde_json::json!({"request": hash("fixture-private-request"),
+            "build_id": build, "queued": false, "wait_ns": 0})
+    );
     assert_eq!(first["expects_row"], true);
     assert!(first["start_ns"].as_u64().unwrap() >= timing["start_ns"].as_u64().unwrap());
     assert_eq!(first["end_ns"], timing["end_ns"]);

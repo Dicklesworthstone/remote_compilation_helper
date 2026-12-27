@@ -1013,6 +1013,9 @@ async fn query_daemon_with_mode_excluding(
             "&local_wrapper_id={}",
             urlencoding_encode(local_wrapper_id)
         ));
+        if !dry_run && let Some(request) = rabs_recorder::benchmark_request() {
+            query.push_str(&format!("&benchmark_request_v1={request}"));
+        }
     }
 
     intent.append_worker_selectors(&mut query, preferred_workers);
