@@ -395,6 +395,11 @@ are six hours old, on Linux and macOS workers. It logs every claim it releases,
 and every old one it has to keep with the reason. `rch gc --apply` does the same
 at once.
 
+The sweep is off by default. It runs only on dispatchers that set
+`reaper_enabled = true` under `[remediation.pooled_target]`, and only for the
+workers in that dispatcher's list. One such dispatcher per worker is enough. The
+daemon's log says at each start whether the sweep is on.
+
 Target GC, local staging cleanup and upload scratch pruning also need reliable
 process visibility. On Linux they use the system reader below when present.
 Without it, the worker's native census must succeed. A denied read, a broken
