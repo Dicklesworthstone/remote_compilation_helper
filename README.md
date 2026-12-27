@@ -1989,7 +1989,10 @@ Read `outcome` and `exit` for the build. A compiler failure can have a
 delivered result. A refusal or a missing receipt cannot establish delivery.
 
 Use a fresh caller file per trial and keep the planned number of calls
-independently. This example measures two calls from one agent on Linux.
+independently. Save the original JSON lines. Clock readings and identifiers
+can exceed the exact integer range of a JavaScript `Number`, so parsing and
+rewriting a file can break the match. This example measures two calls from
+one agent on Linux.
 
 ```bash
 export RCH_BENCH_SESSION=workspace-trial-18 RCH_BENCH_AGENT=agent-03
