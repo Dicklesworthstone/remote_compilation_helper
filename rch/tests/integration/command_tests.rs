@@ -7181,7 +7181,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             .as_millis()
     };
     let before = now();
-    let run = run_isolated_exec_with_socket(
+    let run = run_isolated_exec_with_env(
         "",
         false,
         true,
@@ -7196,6 +7196,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             stdout: MockStdout::Receipt(""),
             warm_offer_first: false,
         },
+        &[("RCH_BENCH_REQUEST", "fixture-private-request")],
     );
     let after = now();
     assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
@@ -7231,6 +7232,35 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     let elapsed = timing["end_ns"].as_u64().unwrap() - timing["start_ns"].as_u64().unwrap();
     assert!(elapsed > 0);
     assert_eq!(timing["elapsed_ns"], elapsed);
+    let dispatch = &timing["dispatch"];
+    let receipt = run.envelope();
+    let admission = &receipt["admission"];
+    let hash = |s: &str| rabs_protocol::redaction::correlation_hash(s.as_bytes());
+    assert_eq!(dispatch["request"], hash("fixture-private-request"));
+    assert_eq!(
+        dispatch["wrapper"],
+        hash(admission["local_wrapper_id"].as_str().unwrap())
+    );
+    assert_eq!(dispatch["truncated"], false);
+    let worker = hash(admission["worker_id"].as_str().unwrap());
+    let build: u64 = admission["remote_build_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(dispatch["admissions"], serde_json::json!([[worker, build]]));
+    let attempts = dispatch["attempts"].as_array().unwrap();
+    assert_eq!(receipt["remote_attempts"], attempts.len());
+    let first = &attempts[0];
+    assert_eq!(first["ordinal"], 1);
+    assert_eq!(first["expects_row"], true);
+    assert!(first["start_ns"].as_u64().unwrap() >= timing["start_ns"].as_u64().unwrap());
+    assert_eq!(first["end_ns"], timing["end_ns"]);
+    assert_eq!(first["phases"]["exec"], receipt["timing"]["exec"]);
+    assert_eq!(
+        first["admission_ns"].as_u64().unwrap() / 1_000_000,
+        receipt["admission_ms"]
+    );
 }
 
 /// rchd records a selection's `classification_us` as the compilation
