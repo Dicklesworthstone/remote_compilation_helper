@@ -489,8 +489,8 @@ backup, it stays behind in a `.unfinished-retired-N` directory. The `problems` o
 each later backup mention it until you move it away.
 
 A backup with a missing file or a wrong size is unusable. It is neither counted nor
-removed, and the daemon's events and `backup status` report it. Only `backup verify`
-reads the contents, so only it finds damage that leaves the size as it was.
+removed, and the daemon's events and `backup status` report it. Use `backup verify`
+for a full read of one copy or `backup inspect` for all retained copies.
 
 If the store was replaced by a fresh one or set back to an older state, its index
 does not have the history that the newest backup recorded. The daemon then refuses
@@ -530,6 +530,33 @@ On `CAS recovery required`, keep the database, sidecars, blobs, backup
 generations and coordinator events together for inspection. Leave the
 mount lock in place. A directory containing the backup manifest
 `manifest.txt` cannot be mounted for writes.
+
+Use a saved receipt from a separate location. For example, assign
+`receipt` the path to the latest successful `rch --json rabs backup create`
+output for this store. The original source path need not exist.
+
+```bash
+generation=$(jq -er '.data.backup.generation' "$receipt") &&
+source_root=$(jq -er '.data.backup.source_root' "$receipt") &&
+cluster_id=$(jq -er '.data.backup.cluster_id' "$receipt") &&
+database_sha256=$(jq -er '.data.backup.database_sha256' "$receipt") &&
+rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
+  --source-root "$source_root" --cluster-id "$cluster_id" --database-sha256 "$database_sha256"
+```
+
+The inspection holds a shared lock against backup rotation. It requires the
+newest generation, checks every retained index and compares consecutive
+publication and decision histories, authority terms, generation counters,
+operator resets and peer credentials. A peer can restart at a lower term
+after a credential rotation. At the same generation and term its incarnation
+must match. A missing peer record, an unreadable generation or an unexpected
+SQLite journal stops the check. A backup taken before the first coordinator
+acquired authority can still pass `verify` but cannot establish a history.
+
+The report counts the checked generations and the latest peer and reset
+records. Both `serving_authorized` and `blobs_verified` are false. Inspection
+cannot see commitments made after the last backup or prove exclusive control
+of a signing identity. No credentials are copied or rotated.
 
 Do not install an older index over `meta.sqlite`. It can pass the integrity
 check while missing a later publication or quarantine. A local mount lock

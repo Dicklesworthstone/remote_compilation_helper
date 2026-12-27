@@ -17,6 +17,7 @@
 //! Restoring is not part of this module. An older index brings back older
 //! authority terms and generation ids, which needs its own checks.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -108,6 +109,23 @@ pub struct BackupManifest {
     pub database_sha256: String,
 }
 
+/// Facts saved separately by the operator when creating a backup.
+pub struct RecoveryExpectation<'a> {
+    pub generation: u64,
+    pub source_root: &'a str,
+    pub cluster_id: &'a str,
+    pub database_sha256: &'a str,
+}
+
+/// Evidence for offline inspection only. No writer has been fenced.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecoveryInspection {
+    pub manifest: BackupManifest,
+    pub generations_checked: usize,
+    pub peer_fences: usize,
+    pub operator_resets: usize,
+}
+
 /// A generation directory as found on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupEntry {
@@ -194,6 +212,8 @@ pub enum BackupError {
     },
     /// The copy failed its checks.
     Unsound(String),
+    /// Only static reasons may reach the operator from an untrusted image.
+    RecoveryRefused(&'static str),
     UnknownGeneration(Option<u64>),
     Io(String),
 }
@@ -212,6 +232,7 @@ impl BackupError {
             Self::TooLarge { .. } => "too-large",
             Self::NoSpace { .. } => "no-space",
             Self::Unsound(_) => "unsound",
+            Self::RecoveryRefused(_) => "recovery-refused",
             Self::UnknownGeneration(_) => "unknown-generation",
             Self::Io(_) => "io",
         }
@@ -245,6 +266,9 @@ impl fmt::Display for BackupError {
                 "the backup needs {needed} bytes free, {available} are available"
             ),
             Self::Unsound(detail) => write!(f, "the copy failed its checks: {detail}"),
+            Self::RecoveryRefused(reason) => {
+                write!(f, "backup inspection refused because {reason}")
+            }
             Self::UnknownGeneration(Some(generation)) => {
                 write!(f, "no backup generation {generation} in this directory")
             }
@@ -479,10 +503,7 @@ pub fn verify_backup(
     generation: Option<u64>,
     cancelled: Cancelled<'_>,
 ) -> Result<BackupManifest, BackupError> {
-    let held = File::open(directory).map_err(io("open", directory))?;
-    held.try_lock_shared()
-        .map_err(|error| unusable(directory, format!("a backup run is using it: {error}")))?;
-    let _held = LockedFile(held);
+    let _held = lock_for_inspection(directory)?;
     let entries = read_entries(directory)?;
     let manifest = match generation {
         Some(wanted) => entries
@@ -497,6 +518,22 @@ pub fn verify_backup(
             .find_map(|entry| entry.manifest.ok())
             .ok_or(BackupError::UnknownGeneration(None))?,
     };
+    verify_manifest(directory, &manifest, cancelled)?;
+    Ok(manifest)
+}
+
+fn lock_for_inspection(directory: &Path) -> Result<LockedFile, BackupError> {
+    let held = File::open(directory).map_err(io("open", directory))?;
+    held.try_lock_shared()
+        .map_err(|error| unusable(directory, format!("a backup run is using it: {error}")))?;
+    Ok(LockedFile(held))
+}
+
+fn verify_manifest(
+    directory: &Path,
+    manifest: &BackupManifest,
+    cancelled: Cancelled<'_>,
+) -> Result<(), BackupError> {
     let database = generation_path(directory, manifest.generation).join(BACKUP_DATABASE);
     let (bytes, sha256) = digest_file(&database, cancelled)?;
     if (bytes, &sha256) != (manifest.database_bytes, &manifest.database_sha256) {
@@ -516,7 +553,182 @@ pub fn verify_backup(
             manifest.generation
         )));
     }
-    Ok(manifest)
+    Ok(())
+}
+
+/// Inspect the newest retained generation against an independent receipt.
+/// Check each retained predecessor under the same directory lock, including
+/// damaged entries that ordinary verification can skip. This never opens
+/// the original CAS, takes authority, or marks an image eligible to serve.
+///
+/// # Errors
+/// Refuses missing, ambiguous or inconsistent evidence. A successful check
+/// cannot prove what happened after the operator captured the receipt.
+pub fn inspect_recovery(
+    directory: &Path,
+    expected: RecoveryExpectation<'_>,
+    cancelled: Cancelled<'_>,
+) -> Result<RecoveryInspection, BackupError> {
+    use BackupError::RecoveryRefused;
+
+    let _held = lock_for_inspection(directory)?;
+    let entries = read_entries(directory)?;
+    let generations_checked = entries.len();
+    let newest = entries
+        .last()
+        .ok_or(RecoveryRefused("no backup is present"))?;
+    if expected.generation == 0 || newest.generation != expected.generation {
+        return Err(RecoveryRefused(
+            "the receipt does not name the newest generation",
+        ));
+    }
+    let candidate = newest
+        .manifest
+        .as_ref()
+        .map_err(|_| RecoveryRefused("the newest generation is damaged"))?;
+    if candidate.database_sha256 != expected.database_sha256 {
+        return Err(RecoveryRefused(
+            "the database digest differs from the receipt",
+        ));
+    }
+    if candidate.facts.authority.is_empty() || candidate.facts.authority_term == 0 {
+        return Err(RecoveryRefused(
+            "the index has no coordinator authority history",
+        ));
+    }
+    let mut previous = None;
+    let mut fences = RecoveryFences::default();
+    for entry in entries {
+        if cancelled() {
+            return Err(BackupError::Cancelled);
+        }
+        let manifest = entry
+            .manifest
+            .map_err(|_| RecoveryRefused("a retained generation is damaged"))?;
+        if !Path::new(expected.source_root).is_absolute()
+            || manifest.source_root != expected.source_root
+        {
+            return Err(RecoveryRefused("the source root differs from the receipt"));
+        }
+        if !manifest.facts.authority.is_empty() && manifest.facts.cluster_id != expected.cluster_id
+        {
+            return Err(RecoveryRefused("the cluster differs from the receipt"));
+        }
+        let folder = generation_path(directory, manifest.generation);
+        for name in ["meta.sqlite-wal", "meta.sqlite-shm", "meta.sqlite-journal"] {
+            if !folder
+                .join(name)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            {
+                return Err(RecoveryRefused(
+                    "the backup may have a separate SQLite journal",
+                ));
+            }
+        }
+        verify_manifest(directory, &manifest, cancelled).map_err(|error| match error {
+            BackupError::Cancelled | BackupError::OtherSchema { .. } => error,
+            _ => RecoveryRefused("a retained index failed verification"),
+        })?;
+        let database = folder.join(BACKUP_DATABASE);
+        if let Some(earlier) = &previous {
+            check_successor(&database, &manifest.facts, earlier, cancelled).map_err(|error| {
+                match error {
+                    BackupError::Cancelled => error,
+                    _ => RecoveryRefused("the retained publication or authority history diverges"),
+                }
+            })?;
+        }
+        fences.advance(&database, cancelled)?;
+        previous = Some(manifest);
+    }
+    Ok(RecoveryInspection {
+        manifest: previous.ok_or(RecoveryRefused("no backup is present"))?,
+        generations_checked,
+        peer_fences: fences.peers.len(),
+        operator_resets: fences.resets.len(),
+    })
+}
+
+/// A higher credential generation may restart at a lower term. Equal pairs
+/// must name the same incarnation, just as on live peer admission.
+#[derive(Default)]
+struct RecoveryFences {
+    peers: BTreeMap<String, (i64, i64, [u8; 16])>,
+    resets: Vec<(i64, i64)>,
+}
+
+impl RecoveryFences {
+    fn advance(&mut self, database: &Path, cancelled: Cancelled<'_>) -> Result<(), BackupError> {
+        use BackupError::RecoveryRefused;
+        use SqlValue::{Blob, Int, Text};
+
+        let unreadable = |_| RecoveryRefused("the authority fences cannot be read");
+        let mut store = SqlMetadataStore::open_sealed(database).map_err(unreadable)?;
+        let rows = store
+            .query(
+                "SELECT generation, applied_seq FROM operator_resets ORDER BY generation",
+                &[],
+            )
+            .map_err(unreadable)?;
+        let mut resets = Vec::new();
+        for row in rows {
+            let [Int(generation), Int(seq)] = row.as_slice() else {
+                return Err(RecoveryRefused("an operator reset is malformed"));
+            };
+            if *generation <= 0 || *seq < 0 {
+                return Err(RecoveryRefused("an operator reset is malformed"));
+            }
+            resets.push((*generation, *seq));
+        }
+        if !resets.starts_with(&self.resets) {
+            return Err(RecoveryRefused("the operator reset history diverges"));
+        }
+        let mut peers = BTreeMap::new();
+        let rows = store
+            .query(
+                "SELECT peer_id, credential_generation, term, incarnation \
+                 FROM peer_authority_high_water",
+                &[],
+            )
+            .map_err(unreadable)?;
+        for row in rows {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            let [Text(peer), Int(generation), Int(term), Blob(incarnation)] = row.as_slice() else {
+                return Err(RecoveryRefused("a peer fence is incomplete"));
+            };
+            if peer.is_empty() || *generation <= 0 || *term <= 0 {
+                return Err(RecoveryRefused("a peer fence is malformed"));
+            }
+            let id: [u8; 16] = incarnation
+                .as_slice()
+                .try_into()
+                .map_err(|_| RecoveryRefused("a peer incarnation is malformed"))?;
+            let current = (*generation, *term);
+            if let Some((old_generation, old_term, old_id)) = self.peers.remove(peer) {
+                let old = (old_generation, old_term);
+                if current < old || (current == old && old_id != id) {
+                    return Err(RecoveryRefused(
+                        "a peer fence regressed or changed incarnation",
+                    ));
+                }
+            }
+            if peers
+                .insert(peer.clone(), (*generation, *term, id))
+                .is_some()
+            {
+                return Err(RecoveryRefused("a peer has multiple authority fences"));
+            }
+        }
+        if !self.peers.is_empty() {
+            return Err(RecoveryRefused("a peer fence disappeared"));
+        }
+        self.peers = peers;
+        self.resets = resets;
+        Ok(())
+    }
 }
 
 fn build_generation(
@@ -1143,6 +1355,9 @@ fn read_entries(directory: &Path) -> Result<Vec<BackupEntry>, BackupError> {
 }
 
 fn read_manifest(directory: &Path, generation: u64) -> Result<BackupManifest, String> {
+    if !directory.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err("the generation is not an ordinary directory".into());
+    }
     let ordinary = |name: &str| {
         let path = directory.join(name);
         match path.symlink_metadata() {
@@ -1512,6 +1727,164 @@ mod tests {
         let error = create_backup(&root, &backups, limits, &|| false).unwrap_err();
         assert_eq!(error.code(), "source-unavailable", "{error}");
         assert_eq!(list_backups(&backups).unwrap().len(), 1);
+    }
+
+    fn expectation(manifest: &BackupManifest) -> RecoveryExpectation<'_> {
+        RecoveryExpectation {
+            generation: manifest.generation,
+            source_root: &manifest.source_root,
+            cluster_id: &manifest.facts.cluster_id,
+            database_sha256: &manifest.database_sha256,
+        }
+    }
+
+    #[test]
+    fn recovery_inspection_binds_the_newest_copy_and_preserves_every_generation() {
+        let mut world = World::new();
+        let coordinator = authority(1, 1).digest;
+        world.store.record_operator_reset(1, 12).unwrap();
+        world
+            .store
+            .record_peer_authority_high_water(&coordinator, "p", 1, 9, 100, 13)
+            .unwrap();
+        let first = world.back_up(3).unwrap().manifest;
+        // A credential rotation restarts the peer's term.
+        world
+            .store
+            .record_peer_authority_high_water(&coordinator, "p", 2, 1, 101, 14)
+            .unwrap();
+        commit(&world.writer(), 1);
+        let latest = world.back_up(3).unwrap().manifest;
+        let inspect = |expected| inspect_recovery(&world.backups, expected, &|| false);
+        let before = world.names();
+        for _ in 0..2 {
+            let report = inspect(expectation(&latest)).unwrap();
+            assert_eq!(report.manifest, latest);
+            assert_eq!(report.generations_checked, 2);
+            assert_eq!(report.peer_fences, 1);
+            assert_eq!(report.operator_resets, 1);
+        }
+        for wrong in [
+            expectation(&first),
+            RecoveryExpectation {
+                source_root: "/other",
+                ..expectation(&latest)
+            },
+            RecoveryExpectation {
+                cluster_id: "other",
+                ..expectation(&latest)
+            },
+            RecoveryExpectation {
+                database_sha256: &first.database_sha256,
+                ..expectation(&latest)
+            },
+        ] {
+            assert!(matches!(
+                inspect(wrong),
+                Err(BackupError::RecoveryRefused(_))
+            ));
+        }
+        assert_eq!(
+            inspect_recovery(&world.backups, expectation(&latest), &|| true),
+            Err(BackupError::Cancelled)
+        );
+        let locked = File::open(&world.backups).unwrap();
+        locked.try_lock().unwrap();
+        assert!(matches!(
+            inspect(expectation(&latest)),
+            Err(BackupError::Destination(_))
+        ));
+        drop(locked);
+        assert_eq!(world.names(), before);
+        for saved in [&first, &latest] {
+            let folder = generation_path(&world.backups, saved.generation);
+            assert_eq!(names(&folder), [BACKUP_MANIFEST, BACKUP_DATABASE]);
+            assert_eq!(&world.verify(Some(saved.generation)).unwrap(), saved);
+        }
+        // Never fall back to a sound older generation on a damaged newer one.
+        fs::create_dir(generation_path(&world.backups, 3)).unwrap();
+        assert_eq!(world.verify(None).unwrap(), latest);
+        assert!(inspect(expectation(&latest)).is_err());
+    }
+
+    #[test]
+    fn recovery_inspection_refuses_individually_valid_but_divergent_snapshots() {
+        for (mutation, reason) in [
+            (
+                "UPDATE decision_receipts SET decision = 'other'",
+                "history diverges",
+            ),
+            (
+                "UPDATE operator_resets SET applied_seq = 7",
+                "reset history",
+            ),
+            (
+                "UPDATE peer_authority_high_water SET credential_generation = 1, term = 99",
+                "regressed",
+            ),
+            (
+                "UPDATE peer_authority_high_water SET incarnation = zeroblob(16)",
+                "incarnation",
+            ),
+            (
+                "UPDATE peer_authority_high_water SET peer_id = 'other'",
+                "disappeared",
+            ),
+            (
+                "UPDATE peer_authority_high_water SET credential_generation = NULL",
+                "incomplete",
+            ),
+        ] {
+            let mut world = World::new();
+            commit(&world.writer(), 1);
+            world.store.record_operator_reset(1, 12).unwrap();
+            let coordinator = authority(1, 1).digest;
+            world
+                .store
+                .record_peer_authority_high_water(&coordinator, "private-peer", 2, 3, 5, 14)
+                .unwrap();
+            world.back_up(2).unwrap();
+            assert_eq!(world.writer().execute(mutation, []).unwrap(), 1);
+            // Write a second self-consistent snapshot without using the
+            // scheduler's successor check. It models a foreign restore.
+            let folder = generation_path(&world.backups, 2);
+            fs::create_dir(&folder).unwrap();
+            let latest = build_generation(
+                &world.root,
+                &folder,
+                2,
+                world.root.to_str().unwrap().to_owned(),
+                BackupLimits {
+                    keep: 2,
+                    max_total_bytes: 1 << 30,
+                },
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(world.verify(Some(2)).unwrap(), latest);
+            let error =
+                inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap_err();
+            assert_eq!(error.code(), "recovery-refused");
+            assert!(error.to_string().contains(reason), "{mutation}: {error}");
+            assert!(!error.to_string().contains("private-peer"));
+        }
+    }
+
+    #[test]
+    fn recovery_inspection_refuses_sqlite_sidecars_and_generation_links() {
+        let world = World::new();
+        let manifest = world.back_up(1).unwrap().manifest;
+        let folder = generation_path(&world.backups, 1);
+        let elsewhere = world.temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&folder, generation_path(&elsewhere, 1)).unwrap();
+        assert!(inspect_recovery(&elsewhere, expectation(&manifest), &|| false).is_err());
+        let wal = folder.join("meta.sqlite-wal");
+        fs::write(&wal, b"preserve").unwrap();
+        let error =
+            inspect_recovery(&world.backups, expectation(&manifest), &|| false).unwrap_err();
+        assert!(error.to_string().contains("journal"));
+        assert_eq!(fs::read(wal).unwrap(), b"preserve");
     }
 
     #[test]

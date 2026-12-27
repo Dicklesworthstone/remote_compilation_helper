@@ -53,6 +53,24 @@ pub enum BackupAction {
         #[arg(long, value_name = "N")]
         generation: Option<u64>,
     },
+    /// Compare retained history with independently saved evidence, without restoring or serving
+    Inspect {
+        /// Backup directory
+        #[arg(long, value_name = "DIR", env = "RABS_BACKUP_DIR")]
+        dir: PathBuf,
+        /// Latest generation in the independent backup record
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        generation: u64,
+        /// Absolute CAS root as recorded at backup time (never opened)
+        #[arg(long, value_name = "PATH")]
+        source_root: String,
+        /// Expected coordinator cluster
+        #[arg(long, value_name = "ID")]
+        cluster_id: String,
+        /// Database digest from the saved backup receipt
+        #[arg(long, value_name = "HEX")]
+        database_sha256: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +149,17 @@ struct CreateReceipt {
 }
 
 #[derive(Debug, Serialize)]
+struct InspectionReceipt {
+    schema: &'static str,
+    backup: BackupDto,
+    generations_checked: usize,
+    peer_fences: usize,
+    operator_resets: usize,
+    serving_authorized: bool,
+    blobs_verified: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct UnusableDto {
     generation: u64,
     problem: String,
@@ -192,6 +221,9 @@ fn failed(directory: &Path, error: &BackupError) -> ApiError {
         BackupError::NoSpace { .. } => "Free disk space or choose another disk",
         BackupError::Unsound(_) => {
             "Verify an older generation with --generation, and run rch rabs doctor on the store"
+        }
+        BackupError::RecoveryRefused(_) => {
+            "Keep the store offline and compare the retained generations with the independent backup records"
         }
         BackupError::OtherSchema { .. } => "Verify it with the rch version that made it",
         BackupError::UnknownGeneration(_) => "List the generations with rch rabs backup status",
@@ -280,6 +312,41 @@ pub fn run(action: BackupAction, ctx: &OutputContext) -> anyhow::Result<()> {
                 println!("verified {}", backup.line());
             }
         }
+        BackupAction::Inspect {
+            dir,
+            generation,
+            source_root,
+            cluster_id,
+            database_sha256,
+        } => {
+            let expected = metadata_backup::RecoveryExpectation {
+                generation,
+                source_root: &source_root,
+                cluster_id: &cluster_id,
+                database_sha256: &database_sha256,
+            };
+            let result = metadata_backup::inspect_recovery(&dir, expected, &|| false)
+                .map_err(|error| failed(&dir, &error))?;
+            let receipt = InspectionReceipt {
+                schema: "rch.rabs-backup-inspection.v1",
+                backup: BackupDto::new(&dir, result.manifest),
+                generations_checked: result.generations_checked,
+                peer_fences: result.peer_fences,
+                operator_resets: result.operator_resets,
+                serving_authorized: false,
+                blobs_verified: false,
+            };
+            if machine {
+                ctx.json(&ApiResponse::ok("rabs backup inspect", &receipt))?;
+            } else {
+                println!("inspected {}", receipt.backup.line());
+                println!(
+                    "  checked {} generations, {} peer fences and {} operator resets",
+                    receipt.generations_checked, receipt.peer_fences, receipt.operator_resets,
+                );
+                println!("  Keep offline. Blobs and exclusive authority remain unverified.");
+            }
+        }
     }
     Ok(())
 }
@@ -351,6 +418,77 @@ mod tests {
     fn code(error: &anyhow::Error) -> serde_json::Value {
         let error = error.downcast_ref::<ApiError>().expect("an API error");
         serde_json::to_value(error).unwrap()["context"]["backup_error"].clone()
+    }
+
+    #[test]
+    fn backup_inspect_checks_external_evidence_without_opening_the_source() {
+        use rabs_cas::metadata_store::{AuthorityRow, RabsMetadataStore};
+        use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("cas");
+        let dir = base.join("backups");
+        let directory = dir.to_str().unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        {
+            let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+            let mut store = SqlMetadataStore::open(engine).unwrap();
+            let authority = CoordinatorAuthority {
+                cluster_id: ClusterId("local".into()),
+                credential_generation: 1,
+                term: 1,
+                incarnation_id: CoordinatorIncarnationId(77),
+            };
+            store
+                .acquire_authority(&AuthorityRow {
+                    digest: rabs_cas::publication::authority_digest(&authority),
+                    cluster_id: "local".into(),
+                    incarnation: 77,
+                    term: 1,
+                    acquired_seq: 1,
+                })
+                .unwrap();
+        }
+        let source = root.to_str().unwrap();
+        let created = invoke(&["create", "--dir", directory, "--cas-root", source]).unwrap();
+        let saved = &created["data"]["backup"];
+        std::fs::rename(&root, base.join("offline")).unwrap();
+        let inspect = |digest: &str| {
+            invoke(&[
+                "inspect",
+                "--dir",
+                directory,
+                "--generation",
+                "1",
+                "--source-root",
+                source,
+                "--cluster-id",
+                "local",
+                "--database-sha256",
+                digest,
+            ])
+        };
+        let result = inspect(saved["database_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(result["command"], "rabs backup inspect");
+        let data = &result["data"];
+        assert_eq!(data["schema"], "rch.rabs-backup-inspection.v1");
+        assert_eq!(data["backup"]["database_sha256"], saved["database_sha256"]);
+        assert_eq!(data["generations_checked"], 1);
+        assert_eq!(data["serving_authorized"], false);
+        assert_eq!(data["blobs_verified"], false);
+        assert_eq!(
+            code(&inspect(&"0".repeat(64)).unwrap_err()),
+            "recovery-refused"
+        );
+        assert!(!root.exists());
+        assert!(
+            crate::Cli::try_parse_from(["rch", "rabs", "backup", "inspect", "--dir", directory])
+                .is_err()
+        );
     }
 
     #[test]

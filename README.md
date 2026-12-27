@@ -874,7 +874,7 @@ rch gc --scratch [--apply]                      # include idle build temp folder
 rch cache warm|status [--workers <id>...]       # remote source/target caches
 rch cache clean [--older 24h] [--base DIR]... [--execute]  # preview local staging cleanup by default
 rch rabs gc plan|run|history [--cas-root DIR] [--mode normal|emergency]
-rch rabs backup create|status|verify --dir DIR
+rch rabs backup create|status|verify|inspect --dir DIR
 rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
@@ -1555,6 +1555,20 @@ the newest generation, its age and the last failure. It checks file sizes.
 `verify` reads the whole copy and checks it against its manifest. Naming the
 generation checks the exact copy you just made, even if a scheduled backup
 finishes in the meantime.
+
+Save the JSON from `backup create` separately from the backup disk. To
+check an offline copy, take `generation`, `source_root`, `cluster_id` and
+`database_sha256` from the latest independently saved `data.backup` record.
+
+```bash
+rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
+  --source-root "$source_root" --cluster-id "$cluster_id" --database-sha256 "$database_sha256"
+```
+
+`inspect` reads every retained generation, checks that their publication
+and authority histories agree, and refuses an older receipt even if the
+newest backup is damaged. It never opens the source store. Keep the store
+offline until you can establish exclusive authority and verify the blobs.
 
 To schedule backups, set `RABS_BACKUP_DIR` to the same directory in `rabsd`'s
 service environment and create it before starting the service. The
