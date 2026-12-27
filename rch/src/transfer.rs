@@ -3964,14 +3964,33 @@ pub(crate) fn clean_overlay_copy_prefix() -> String {
 }
 
 #[cfg(unix)]
-fn clean_overlay_copy_owner(name: &str) -> Option<u32> {
-    let (pid, _) = name
-        .strip_prefix(CLEAN_OVERLAY_ARCHIVE_PREFIX)?
-        .strip_prefix("files-")?
-        .split_once('-')?;
+const SOURCE_NAMESPACE_PREFIX: &str = "rch-source-namespace-";
+
+/// Folder name of the empty file tree that a clean-overlay build checks its
+/// source names against (`hook::source_fidelity`), tagged for the same sweep.
+#[cfg(unix)]
+pub(crate) fn source_namespace_prefix() -> String {
+    format!("{SOURCE_NAMESPACE_PREFIX}{}-", std::process::id())
+}
+
+/// Like [`clean_overlay_archive_owner`], for a client's private folders. Only
+/// source namespaces were ever made without a pid.
+#[cfg(unix)]
+fn private_folder_owner(name: &str) -> Option<Option<u32>> {
+    let rest = if let Some(rest) = name.strip_prefix(SOURCE_NAMESPACE_PREFIX) {
+        if !rest.contains('-') {
+            return Some(None);
+        }
+        rest
+    } else {
+        name.strip_prefix(CLEAN_OVERLAY_ARCHIVE_PREFIX)?
+            .strip_prefix("files-")?
+    };
+    let (pid, _) = rest.split_once('-')?;
     pid.bytes()
         .all(|b| b.is_ascii_digit())
         .then(|| pid.parse().ok())?
+        .map(Some)
 }
 
 /// `Some(Some(pid))` for a pid-tagged archive, `Some(None)` for an untagged one,
@@ -3989,9 +4008,9 @@ fn clean_overlay_archive_owner(name: &str) -> Option<Option<u32>> {
     )
 }
 
-/// Remove this user's clean-overlay archives and private overlay copies whose
-/// owning process has exited, and untagged archives older than a day. Symlinks,
-/// other directories and other users' files are left alone, and so is anything
+/// Remove this user's clean-overlay archives, private overlay copies and source
+/// namespaces whose owning process has exited, and untagged ones older than a day.
+/// Symlinks, other directories and other users' files are left alone, and so is anything
 /// whose pid is alive (including a reused one) and any archive its client still
 /// holds locked: that client can run on another machine that shares the folder,
 /// where the pid says nothing. Returns the archives and their bytes removed.
@@ -4012,15 +4031,20 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
                     rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
                 })
     };
+    let orphaned = |owner: Option<u32>, metadata: &std::fs::Metadata| match owner {
+        Some(pid) => exited(pid),
+        None => metadata.modified().ok().is_some_and(|modified| {
+            now.duration_since(modified)
+                .is_ok_and(|age| age >= LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE)
+        }),
+    };
     let (mut files, mut bytes) = (0, 0);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if let Some(pid) = name.to_str().and_then(clean_overlay_copy_owner) {
-            if entry
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
-                && exited(pid)
-            {
+        if let Some(owner) = name.to_str().and_then(private_folder_owner) {
+            if entry.metadata().is_ok_and(|metadata| {
+                metadata.is_dir() && metadata.uid() == uid && orphaned(owner, &metadata)
+            }) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
             continue;
@@ -4035,14 +4059,7 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
         if !metadata.file_type().is_file() || metadata.uid() != uid {
             continue;
         }
-        let orphaned = match owner {
-            Some(pid) => exited(pid),
-            None => metadata.modified().ok().is_some_and(|modified| {
-                now.duration_since(modified)
-                    .is_ok_and(|age| age >= LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE)
-            }),
-        };
-        if !orphaned {
+        if !orphaned(owner, &metadata) {
             continue;
         }
         let Ok(archive) = std::fs::File::options()
@@ -4060,7 +4077,7 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
     (files, bytes)
 }
 
-/// Sweep the folder this client writes to, and the temp folder: overlay copies
+/// Sweep the folder this client writes to, and the temp folder: the private folders
 /// always go there, and so did archives before `transfer.upload_staging_dir`.
 #[cfg(unix)]
 async fn reclaim_orphaned_clean_overlay_archives(dir: &Path) {
@@ -13994,6 +14011,27 @@ mod tests {
         ];
         let copy_link = dir.join(format!("rch-clean-overlay-files-{dead}-link"));
         std::os::unix::fs::symlink(&kept_copies[0], &copy_link).unwrap();
+        // So do source namespaces (bd-k4nsx), and after a day those that older
+        // versions made without a pid.
+        let removed_namespaces = [
+            copy(format!("rch-source-namespace-{dead}-h1I2j3")),
+            copy("rch-source-namespace-OLDk4l".to_string()),
+        ];
+        let kept_namespaces = [
+            copy(format!("rch-source-namespace-{live}-m5N6o7")),
+            copy(format!("{}p8Q9r1", source_namespace_prefix())),
+            copy("rch-source-namespace-NEWs2t".to_string()),
+            copy("rch-source-namespace-notapid-u3V4w5".to_string()),
+            copy(format!("other-source-namespace-{dead}-x6Y7z8")),
+        ];
+        for path in [&removed_namespaces[1], &kept_namespaces[3]] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let namespace_link = dir.join(format!("rch-source-namespace-{dead}-link"));
+        std::os::unix::fs::symlink(&kept_namespaces[0], &namespace_link).unwrap();
 
         let swept = sweep_orphaned_clean_overlay_archives(dir, std::time::SystemTime::now());
         alive.kill().unwrap();
@@ -14003,11 +14041,18 @@ mod tests {
         for path in &removed {
             assert!(!path.exists(), "{} should be reclaimed", path.display());
         }
-        assert!(!removed_copy.exists());
-        for path in &kept_copies {
-            assert!(path.join("source/src/lib.rs").is_file());
+        for path in removed_namespaces.iter().chain([&removed_copy]) {
+            assert!(!path.exists(), "{} should be reclaimed", path.display());
         }
-        for path in kept.iter().chain([&directory_entry, &link, &copy_link]) {
+        for path in kept_copies.iter().chain(&kept_namespaces) {
+            assert!(
+                path.join("source/src/lib.rs").is_file(),
+                "{} must be kept",
+                path.display()
+            );
+        }
+        let links = [&directory_entry, &link, &copy_link, &namespace_link];
+        for path in kept.iter().chain(links) {
             assert!(
                 path.symlink_metadata().is_ok(),
                 "{} must be kept",
