@@ -14290,9 +14290,9 @@ func TestValue(t *testing.T) {{
         use std::io::ErrorKind;
         use std::os::unix::fs::PermissionsExt;
 
+        let denied = anyhow::Error::from(std::io::Error::from(ErrorKind::PermissionDenied));
         for payload in [0, 17, 102] {
             let (directory, _stage, _output, mut session) = mapped_result_fixture();
-            let denied = anyhow::Error::from(std::io::Error::from(ErrorKind::PermissionDenied));
             session.starting_execution().unwrap();
             assert!(!session.can_report_pending_job(payload, &denied));
             session.completed(payload).unwrap();
@@ -14311,6 +14311,22 @@ func TestValue(t *testing.T) {{
             }
             assert!(!session.can_report_pending_job(payload + 1, &denied));
             assert!(!session.can_report_pending_job(payload, &anyhow::anyhow!("changed owner")));
+            let collision = anyhow::Error::from(std::io::Error::from(ErrorKind::AlreadyExists));
+            assert!(!session.can_report_pending_job(payload, &collision));
+
+            // Vary only the live request. The held journal and cached lease
+            // still agree, so a failed re-read cannot mask an identity error.
+            let original = session.recipe.clone();
+            session.recipe.build_id += 1;
+            assert!(!session.can_report_pending_job(payload, &denied));
+            session.recipe.build_id = original.build_id;
+            session.recipe.worker.id = WorkerId::new("other-worker");
+            assert!(!session.can_report_pending_job(payload, &denied));
+            session.recipe.worker.id = original.worker.id;
+            session.recipe.identity.push_str("-other");
+            assert!(!session.can_report_pending_job(payload, &denied));
+            session.recipe.identity = original.identity;
+            assert!(session.can_report_pending_job(payload, &denied));
 
             let before = session.writer.snapshot();
             let permissions = std::fs::metadata(directory.path()).unwrap().permissions();
@@ -14325,24 +14341,46 @@ func TestValue(t *testing.T) {{
                     assert!(session.can_report_pending_job(payload, &saved.unwrap_err()));
                     assert_eq!(session.writer.snapshot(), before);
                     assert!(retained_job_result(&before).is_none());
+                    session.record_job_delivery(payload, true, false).unwrap();
                 }
                 Ok(_) => {
                     // A privileged worker can still save the observation.
                     saved.unwrap();
-                    assert!(!session.can_report_pending_job(payload, &denied));
                 }
             }
-
-            let mut changed = session.writer.snapshot();
-            changed.identity.remote_build_id = Some(42);
-            session
-                .writer
-                .recovery_ownership
-                .as_ref()
-                .unwrap()
-                .publish(&serde_json::to_vec_pretty(&changed).unwrap())
-                .unwrap();
+            assert!(session.writer.pending_delivery(payload));
             assert!(!session.can_report_pending_job(payload, &denied));
+
+            // Start with no delivery record even when the worker can write
+            // through mode 0500. Each refusal must stand on its own.
+            for recorded_exit in [false, true] {
+                let (_directory, _stage, _output, mut session) = mapped_result_fixture();
+                session.starting_execution().unwrap();
+                session.completed(payload).unwrap();
+                let owner = Arc::new(recovery_owner::acquire_gate(&session.writer.path).unwrap());
+                session.writer.recovery_ownership = Some(owner.clone());
+                assert!(session.can_report_pending_job(payload, &denied));
+                if recorded_exit {
+                    session
+                        .writer
+                        .record_exit(EXIT_ARTIFACT_TRANSFER_FAILED)
+                        .unwrap();
+                    assert_eq!(
+                        owner
+                            .read_fully_modeled(&session.recipe.wrapper_id)
+                            .unwrap(),
+                        session.writer.snapshot()
+                    );
+                } else {
+                    let mut changed = session.writer.snapshot();
+                    changed.identity.remote_build_id = Some(42);
+                    owner
+                        .publish(&serde_json::to_vec_pretty(&changed).unwrap())
+                        .unwrap();
+                }
+                assert!(session.writer.pending_delivery(payload));
+                assert!(!session.can_report_pending_job(payload, &denied));
+            }
         }
     }
 
