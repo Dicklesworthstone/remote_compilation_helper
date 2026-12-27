@@ -26,6 +26,11 @@ case "$4" in
 esac
 "#;
 
+/// Start of a transaction that looks at nothing in its input. One that ends
+/// before the coordinator has written the roots breaks that pipe, and the
+/// refusal then names the pipe instead of what the test is about.
+const READ_ROOTS: &str = "IFS= read -r root || exit 41; ";
+
 struct Fixture {
     directory: tempfile::TempDir,
     current: PathBuf,
@@ -196,7 +201,7 @@ fn source_settlement_rejects_extra_missing_and_failed_transaction_frames() {
         "printf located; exit 9",
         "exit 0",
     ] {
-        let output = fixture.run("locate", "", transaction);
+        let output = fixture.run("locate", "", &format!("{READ_ROOTS}{transaction}"));
         assert_eq!(output.status.code(), Some(73), "{transaction}: {output:?}");
         assert!(output.stdout.is_empty(), "{transaction}: {output:?}");
         assert!(
@@ -222,15 +227,20 @@ fn source_settlement_revalidates_lock_names_after_transaction_success() {
     let output = fixture.run(
         "locate",
         "",
-        r#"
+        &format!(
+            r#"{READ_ROOTS}
 mv "$1/metadata.lock" "$1/retained-metadata" || exit 42
 : > "$1/metadata.lock"
 printf located
-"#,
+"#
+        ),
     );
     assert_eq!(output.status.code(), Some(73), "{output:?}");
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("registry lock changed"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("registry lock changed"),
+        "{output:?}"
+    );
     assert_ne!(
         fs::metadata(fixture.current.join("metadata.lock"))
             .unwrap()
