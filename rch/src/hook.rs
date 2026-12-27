@@ -7480,6 +7480,7 @@ pub async fn run_exec(
                 (start, corpus_end),
                 admission_elapsed,
                 worker.selection_us,
+                worker.queue_timing_v1.as_deref().copied(),
                 result.as_ref().ok(),
             );
         }

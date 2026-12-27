@@ -301,6 +301,7 @@ async fn observe(
                     slots_available,
                     reserved_slots: None,
                     selection_us: None,
+                    queue_timing_v1: None,
                     speed_score,
                     declared_os: rch_common::declared_os(&config.tags),
                     project_lane,
