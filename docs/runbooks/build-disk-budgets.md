@@ -251,7 +251,10 @@ and other cache/output roots remain charged. New or modified inodes are counted
 without subtracting old artifacts that disappeared concurrently. Rewriting an
 existing inode can charge its entire current allocation, even when its final
 size is unchanged. An inode whose mode, size, and times are unchanged is charged
-only for the blocks it gained. Other writers can inflate the free-space decline;
+only for the blocks it gained. The same holds for a file with several names when
+only its inode change time is new: adding or removing a hard link sets that time,
+as Cargo does with the packs its Git checkouts share.
+Other writers can inflate the free-space decline;
 RCH never divides shared usage into unsupported per-job estimates. The minimum
 measured footprint remains 1 GiB, followed by the ordinary growth margin and
 protected floor.

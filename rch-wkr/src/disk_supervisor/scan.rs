@@ -57,6 +57,8 @@ type Aliases = BTreeMap<PathBuf, PathBuf>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Signature {
     allocated: u64,
+    /// How many names the file has.
+    links: u64,
     mode: u32,
     size: i64,
     modified_ns: i128,
@@ -73,6 +75,7 @@ impl Signature {
             .ok_or_else(|| Failure::unavailable("invalid allocated output size"))?;
         Ok(Self {
             allocated,
+            links: info.st_nlink as u64,
             mode: info.st_mode as u32,
             size: info.st_size as i64,
             modified_ns: (info.st_mtime as i64 as i128) * 1_000_000_000
@@ -85,14 +88,15 @@ impl Signature {
     /// no evidence of a write: the kernel allocates blocks when it flushes a
     /// file, up to half a minute after the build that wrote it, and ext4 then
     /// adds an index block to a file in many pieces.
+    ///
+    /// Nor is a new change time alone, when the file has or had several names:
+    /// every link that is made or removed moves it. Cargo links a repository's
+    /// packs, hundreds of megabytes each, into its checkouts, so a checkout
+    /// that another build makes, or a trim removes, must not be charged here.
     fn untouched_since(&self, earlier: &Self) -> bool {
-        (self.mode, self.size, self.modified_ns, self.changed_ns)
-            == (
-                earlier.mode,
-                earlier.size,
-                earlier.modified_ns,
-                earlier.changed_ns,
-            )
+        (self.mode, self.size, self.modified_ns)
+            == (earlier.mode, earlier.size, earlier.modified_ns)
+            && (self.changed_ns == earlier.changed_ns || self.links.max(earlier.links) > 1)
     }
 
     /// Bytes to charge a build for this file: all of it when it is new or
@@ -2193,6 +2197,7 @@ mod tests {
         );
         let signature = Signature {
             allocated: 4096,
+            links: 1,
             mode: 33188,
             size: 17,
             modified_ns: -1,
@@ -2635,6 +2640,53 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
             .unwrap();
         assert_eq!(growth(value.scan().unwrap()), bytes);
+    }
+
+    #[test]
+    fn links_that_other_builds_make_or_remove_charge_nothing() {
+        let (root, target) = tree();
+        let cache = root.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let pack = cache.join("pack");
+        let packed = write_flushed(&pack, 128 * 1024);
+        fs::hard_link(&pack, cache.join("checkout")).unwrap();
+        let [single, fresh] = ["single", "fresh pack"].map(|name| cache.join(name));
+        write_flushed(&single, 128 * 1024);
+        write_flushed(&fresh, 128 * 1024);
+        let value = scanner(&target, std::slice::from_ref(&cache));
+        let changed = || {
+            let info = fs::metadata(&pack).unwrap();
+            (info.ctime(), info.ctime_nsec())
+        };
+        let before = changed();
+        let growth = || {
+            let mut accounting = Accounting::new(MIB, 0, &value, None, false).unwrap();
+            accounting.observe_output(value.scan().unwrap()).unwrap();
+            accounting.peak_growth
+        };
+
+        // The clock behind these times may stand still for some milliseconds.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::hard_link(&pack, cache.join("another checkout")).unwrap();
+        assert_ne!(changed(), before);
+        assert!(growth() < packed, "a new link: {}", growth());
+        fs::hard_link(&fresh, cache.join("first checkout")).unwrap();
+        assert!(growth() < packed, "a second name: {}", growth());
+        fs::remove_file(cache.join("another checkout")).unwrap();
+        assert!(growth() < packed, "as many links as before: {}", growth());
+        fs::remove_file(cache.join("checkout")).unwrap();
+        assert!(growth() < packed, "a link less: {}", growth());
+
+        // Links do not explain a new change time on a file with one name.
+        let modified = fs::metadata(&single).unwrap().modified().unwrap();
+        write_flushed(&single, 128 * 1024);
+        let file = File::options().write(true).open(&single).unwrap();
+        file.set_modified(modified).unwrap();
+        assert!(growth() >= packed, "one name: {}", growth());
+        // A write is charged, however many names the file has.
+        fs::hard_link(&pack, cache.join("checkout")).unwrap();
+        write_flushed(&pack, 128 * 1024);
+        assert!(growth() >= 2 * packed, "a write: {}", growth());
     }
 
     #[test]
