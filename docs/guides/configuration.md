@@ -710,8 +710,17 @@ Check ownership and active use with the worker's operator before retiring it.
 | What occupies the space | Which settings apply |
 |---|---|
 | Cargo targets inside a mirror or under `store_base` | The idle windows and `reaper_max_cache_gb` in `[remediation.pooled_target]` apply to targets. The enclosing project remains. |
-| Worker Cargo caches named `rch-cargo-cache-*` | `gc_cargo_cache_idle_days` controls when `rch gc` may collect these caches. |
+| Worker Cargo caches named `rch-cargo-cache-*` | `gc_cargo_cache_idle_days` controls when `rch gc` may collect a whole cache that no job uses. Cargo itself trims a cache in use, see below. |
 | Staged source trees, including `offroot/<hash>/<project>` | The separate `[cache_cleanup]` section of `daemon.toml` controls the staging sweep. |
+
+Cargo trims its cache during a build, at most once a day and only while no other
+build holds the cache. Builds in a worker's shared cache tell it to drop unpacked
+sources, Git checkouts and Git repositories that no build has used for 14 days;
+Cargo's own ages are one month and three months. Only a nightly Cargo reads the
+shorter ages. An `--offline` build that needs a dropped Git dependency fails
+until a build with network access has fetched it again. Cargo keeps its own ages
+if `registry` or `git` in the cache is a symbolic link, or if the command names
+its own `CARGO_HOME`.
 
 Adding `gc_extra_roots` expands the search for recognized runtime directories.
 On Linux, cleanup leaves alone what another disk holds that is mounted inside a

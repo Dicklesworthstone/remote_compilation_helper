@@ -10264,11 +10264,35 @@ pub(crate) fn add_cargo_isolation(command: &str, worker_id: &WorkerId, enabled: 
     // through the git CLI when available: for pathological repositories the
     // libgit2 pack path can spin at ~100% CPU for over an hour where git
     // itself finishes in minutes.
+    //
+    // Cargo trims the cache itself, once a day at most and only while no other
+    // build holds it. But it keeps unpacked sources and checkouts for a month
+    // and Git repositories for three. Seven workers held 49 GB of Git data that
+    // no build had used for two weeks (bd-c7rgk), so the ages below are shorter.
+    // Only a nightly Cargo reads them; a stable one keeps its own. Downloaded
+    // `.crate` files are left out: they are small, and a registry dependency
+    // can be unpacked from them offline.
+    //
+    // Cargo goes by the uses recorded in this cache. So a linked `registry` or
+    // `git`, which other Cargo homes use as well, keeps Cargo's longer ages,
+    // and so does a command that names a CARGO_HOME of its own.
     let safe_worker_id = sanitize_cargo_home_token(worker_id.as_str());
     let cargo_home = rch_common::remote_cargo_cache_expr(&safe_worker_id);
     let quoted_cargo_home = format!("\"{cargo_home}\"");
     let base_prelude = rch_common::remote_cargo_home_base_prelude();
     let base_var = rch_common::RCH_CARGO_HOME_BASE_VAR;
+    // rch's own guards around the command only read `$CARGO_HOME`.
+    let names_a_home = command
+        .match_indices("CARGO_HOME")
+        .any(|(at, _)| !command[..at].ends_with(['$', '{']));
+    let trim_ages = if names_a_home {
+        String::new()
+    } else {
+        let days = rch_common::remediation_config::DEFAULT_GC_CARGO_CACHE_IDLE_DAYS;
+        format!(
+            "if [ ! -L {quoted_cargo_home}/registry ] && [ ! -L {quoted_cargo_home}/git ]; then export CARGO_UNSTABLE_GC=true CARGO_CACHE_GLOBAL_CLEAN_MAX_SRC_AGE={days}days CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_CO_AGE={days}days CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_DB_AGE={days}days; fi; "
+        )
+    };
 
     // Select the opt-in worker preparer before this command becomes opaque
     // inside the Cargo-home shell. Configuration guards prepare their own
@@ -10276,7 +10300,7 @@ pub(crate) fn add_cargo_isolation(command: &str, worker_id: &WorkerId, enabled: 
     let prepared_command = rch_common::wrap_command_with_toolchain(command, None);
     let escaped_command = shell_escape::escape(prepared_command.into());
     let script = format!(
-        "{base_var}=\"${{1:-}}\"; if [ -z \"${{{base_var}}}\" ]; then {base_prelude}; fi; mkdir -p {cargo_home} || exit $?; touch {cargo_home} 2>/dev/null || true; for rch_cache_dir in registry git; do if [ -L {cargo_home}/$rch_cache_dir ] && [ ! -e {cargo_home}/$rch_cache_dir ]; then (cd {cargo_home} && mkdir -p -- \"$(readlink -- \"$rch_cache_dir\")\") || exit $?; fi; done; export CARGO_HOME={cargo_home}; if command -v git >/dev/null 2>&1; then export CARGO_NET_GIT_FETCH_WITH_CLI=true; fi; sh -c {command}",
+        "{base_var}=\"${{1:-}}\"; if [ -z \"${{{base_var}}}\" ]; then {base_prelude}; fi; mkdir -p {cargo_home} || exit $?; touch {cargo_home} 2>/dev/null || true; for rch_cache_dir in registry git; do if [ -L {cargo_home}/$rch_cache_dir ] && [ ! -e {cargo_home}/$rch_cache_dir ]; then (cd {cargo_home} && mkdir -p -- \"$(readlink -- \"$rch_cache_dir\")\") || exit $?; fi; done; export CARGO_HOME={cargo_home}; if command -v git >/dev/null 2>&1; then export CARGO_NET_GIT_FETCH_WITH_CLI=true; fi; {trim_ages}sh -c {command}",
         base_prelude = base_prelude,
         cargo_home = quoted_cargo_home,
         command = escaped_command

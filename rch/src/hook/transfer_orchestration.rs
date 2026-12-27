@@ -6041,8 +6041,11 @@ mod tests {
             ),
             (
                 "cargo",
-                "#!/bin/sh\nprintf '%s|%s|%s\\n' \
-                 \"${RUSTUP_TOOLCHAIN-unset}\" \"${GIT_COMMIT-unset}\" \"$*\"\n",
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \
+                 \"${RUSTUP_TOOLCHAIN-unset}\" \"${GIT_COMMIT-unset}\" \
+                 \"$CARGO_UNSTABLE_GC $CARGO_CACHE_GLOBAL_CLEAN_MAX_SRC_AGE\
+                 \x20$CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_CO_AGE\
+                 \x20$CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_DB_AGE\" \"$*\"\n",
             ),
         ] {
             let path = root.path().join(name);
@@ -6096,7 +6099,7 @@ mod tests {
                     assert!(output.status.success(), "{launched}: {output:?}");
                     assert_eq!(
                         String::from_utf8_lossy(&output.stdout),
-                        format!("{expected}|{commit}|check --locked\n"),
+                        format!("{expected}|{commit}|true 14days 14days 14days|check --locked\n"),
                         "{launched}"
                     );
                 }

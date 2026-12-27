@@ -14308,6 +14308,128 @@ fn test_add_cargo_isolation_repairs_dangling_registry_link() {
     );
 }
 
+/// bd-c7rgk: the shared cache kept Git data that no build used for one to three
+/// months. This runs the real Cargo, which takes the date from a variable.
+#[test]
+fn test_add_cargo_isolation_makes_cargo_drop_git_data_unused_for_two_weeks() {
+    let _guard = test_guard!();
+    let run = |command: &mut std::process::Command| {
+        let output = command.output().unwrap(); // ubs:ignore — fixed Git and Cargo commands of this test.
+        assert!(output.status.success(), "{command:?}: {output:?}");
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let base = folder.path().canonicalize().unwrap();
+    let cache = base.join("rch-cargo-cache-trim-worker");
+    // Three projects, each with a Git dependency of its own.
+    for name in ["old", "recent", "today"] {
+        let dependency = base.join("dependencies").join(name);
+        for root in [&dependency, &base.join(name)] {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        }
+        std::fs::write(
+            dependency.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        for arguments in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &["commit", "-q", "--no-gpg-sign", "-m", "dependency"],
+        ] {
+            run(std::process::Command::new("git")
+                .args(["-c", "user.name=rch", "-c", "user.email=rch@localhost"])
+                .args(arguments)
+                .current_dir(&dependency));
+        }
+        std::fs::write(
+            base.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"uses-{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{name} = {{ git = \"file://{}\" }}\n[workspace]\n",
+                dependency.display()
+            ),
+        )
+        .unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(Path::new(env!("CARGO")).parent().unwrap().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ),
+    )
+    .unwrap();
+    let today = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let fetch = |project: &str, day: i64, command: &str| {
+        let mut shell = std::process::Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(add_cargo_isolation(
+                command,
+                &WorkerId::new("trim-worker"),
+                true,
+            ))
+            .current_dir(base.join(project))
+            .env("PATH", &path)
+            .env("TMPDIR", &base)
+            .env(
+                "__CARGO_TEST_LAST_USE_NOW",
+                (today + day * 24 * 60 * 60).to_string(),
+            );
+        // What rch set for the build that runs this test.
+        for name in [
+            rch_common::RCH_CARGO_HOME_BASE_VAR,
+            "CARGO_NET_OFFLINE",
+            "CARGO_UNSTABLE_GC",
+            "CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_CO_AGE",
+            "CARGO_CACHE_GLOBAL_CLEAN_MAX_GIT_DB_AGE",
+        ] {
+            shell.env_remove(name);
+        }
+        run(&mut shell);
+    };
+    let kept = || {
+        let names = |folder: &str| {
+            let mut names: Vec<_> = std::fs::read_dir(cache.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| !name.contains('.'))
+                .map(|name| name.split_once('-').unwrap().0.to_owned())
+                .collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(names("git/db"), names("git/checkouts"));
+        names("git/db")
+    };
+
+    fetch("old", -15, "cargo fetch");
+    fetch("recent", -5, "cargo fetch");
+    assert_eq!(kept(), "old recent");
+    // Cargo trims nothing while another build holds the cache.
+    let build = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cache.join(".package-cache-mutate"))
+        .unwrap();
+    build.lock_shared().unwrap();
+    fetch("today", 0, "cargo fetch");
+    assert_eq!(kept(), "old recent today");
+    drop(build);
+    // A command with a CARGO_HOME of its own keeps Cargo's longer ages.
+    fetch("today", 0, "CARGO_HOME=\"$CARGO_HOME\" cargo fetch");
+    assert_eq!(kept(), "old recent today");
+    // So does a folder that other Cargo homes share.
+    std::fs::rename(cache.join("git"), base.join("shared-git")).unwrap();
+    std::os::unix::fs::symlink(base.join("shared-git"), cache.join("git")).unwrap();
+    fetch("today", 2, "cargo fetch");
+    assert_eq!(kept(), "old recent today");
+    std::fs::remove_file(cache.join("git")).unwrap();
+    std::fs::rename(base.join("shared-git"), cache.join("git")).unwrap();
+
+    fetch("today", 4, "cargo fetch");
+    assert_eq!(kept(), "recent today");
+    fetch("recent", 4, "cargo fetch --offline");
+}
+
 #[test]
 fn test_remote_cargo_target_dir_name_is_unique_and_path_safe() {
     let _guard = test_guard!();
