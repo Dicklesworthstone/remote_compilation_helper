@@ -344,6 +344,21 @@ impl JobResultDestination {
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = std::fs::symlink_metadata(&root)?;
+            // `verify` speaks of a change since the folder was accepted. Here
+            // the caller has just named it, and a plain `mkdir` under umask 002
+            // makes one that the group can write.
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "--result-dest must name a directory: {}",
+                root.display()
+            );
+            anyhow::ensure!(
+                metadata.mode() & 0o022 == 0,
+                "--result-dest must not be writable by the group or others, but {} has mode {:04o}; \
+                 run `chmod go-w` on it, or create it with `mkdir -m 700`",
+                root.display(),
+                metadata.mode() & 0o7777
+            );
             let destination = Self {
                 root,
                 device: metadata.dev(),
@@ -14222,13 +14237,37 @@ func TestValue(t *testing.T) {{
             );
         }
         std::fs::write(root.join("file"), b"not a directory").unwrap();
-        assert!(JobResultDestination::resolve(&root.join("file")).is_err());
+        let file = JobResultDestination::resolve(&root.join("file"))
+            .unwrap_err()
+            .to_string();
+        assert!(file.contains("must name a directory"), "{file}");
         let mut wrong_owner = selected.clone();
         wrong_owner.owner = wrong_owner.owner.wrapping_add(1);
         assert!(wrong_owner.verify().is_err());
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(selected.verify().is_err());
-        assert!(JobResultDestination::resolve(&root).is_err());
+        // 0775 is what a plain `mkdir` makes under umask 002, 0702 is writable
+        // by others only.
+        for mode in [0o775, 0o777, 0o702] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A folder accepted earlier has changed since.
+            let changed = selected.verify().unwrap_err().to_string();
+            assert!(changed.contains("permissions changed"), "{changed}");
+            // A folder named just now has not: the caller learns its mode and
+            // what to do.
+            let refused = JobResultDestination::resolve(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(!refused.contains("changed"), "{refused}");
+            for part in [
+                root.canonicalize().unwrap().to_str().unwrap(),
+                &format!("mode {mode:04o}"),
+                "chmod go-w",
+            ] {
+                assert!(refused.contains(part), "{part}: {refused}");
+            }
+        }
+        // Group and others may read it.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        JobResultDestination::resolve(&root).unwrap();
     }
 
     #[cfg(unix)]
