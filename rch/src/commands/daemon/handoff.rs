@@ -10,7 +10,8 @@
 
 use super::{
     DaemonProcess, DaemonWorkload, MaintenanceLease, SystemdUnitScope, admission_status_at,
-    endpoint_is_stale, restart_ready, spawn_unmanaged, start_after_maintenance, which_rchd,
+    endpoint_is_stale, restart_limit, restart_ready, spawn_unmanaged, start_after_maintenance,
+    which_rchd,
 };
 use crate::status_display::query_daemon_full_status_at_socket;
 use crate::status_types::{ActiveBuildFromApi, DaemonFullStatusResponse};
@@ -219,12 +220,13 @@ impl Handoff {
     ) -> Result<HandoffReport> {
         let stopped = (Utc::now(), Instant::now());
         let mut child = None;
+        let limit = restart_limit(launchd).await;
         let nobody_listens = !socket.try_exists()? || endpoint_is_stale(socket).await;
         let started = if systemd.is_none() && launchd.is_none() && nobody_listens {
             match spawn_unmanaged(socket) {
                 Ok(started) => {
                     let child = child.insert(started);
-                    let ready = restart_ready(socket, previous);
+                    let ready = restart_ready(socket, previous, limit);
                     tokio::pin!(ready);
                     tokio::select! {
                         biased;
@@ -258,8 +260,8 @@ impl Handoff {
             };
             let failed = put_back(copy, &self.program, &self.to)?;
             let back = async {
-                replace_failed(child, socket, systemd, launchd).await?;
-                restart_ready(socket, previous).await?;
+                replace_failed(child, socket, systemd, launchd, limit).await?;
+                restart_ready(socket, previous, limit).await?;
                 anyhow::Ok(query_status(socket).await?.daemon.version)
             }
             .await
@@ -362,8 +364,12 @@ fn launchd_program(printed: &str) -> Option<PathBuf> {
 }
 
 async fn command_output(command: &mut Command) -> Result<String> {
+    command_output_within(PROGRAM_CHECK_TIMEOUT, command).await
+}
+
+async fn command_output_within(limit: Duration, command: &mut Command) -> Result<String> {
     let output = tokio::time::timeout(
-        PROGRAM_CHECK_TIMEOUT,
+        limit,
         command
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -371,7 +377,7 @@ async fn command_output(command: &mut Command) -> Result<String> {
             .output(),
     )
     .await
-    .with_context(|| format!("no answer within {}s", PROGRAM_CHECK_TIMEOUT.as_secs()))??;
+    .with_context(|| format!("no answer within {}s", limit.as_secs()))??;
     ensure!(
         output.status.success(),
         "{}: {}",
@@ -496,6 +502,7 @@ async fn replace_failed(
     socket: &Path,
     systemd: Option<SystemdUnitScope>,
     launchd: Option<&str>,
+    limit: Duration,
 ) -> Result<()> {
     if let Some(scope) = systemd {
         let systemctl = |action: &'static [&'static str]| {
@@ -511,8 +518,11 @@ async fn replace_failed(
             .await
             .context("systemctl restart rchd")?;
     } else if let Some(target) = launchd {
-        // -k: the job may still be running the failed program.
-        command_output(Command::new("/bin/launchctl").args(["kickstart", "-k", target]))
+        // -k: the job may still be running the failed program. launchctl returns
+        // only after launchd's wait between two starts.
+        let mut kickstart = Command::new("/bin/launchctl");
+        kickstart.args(["kickstart", "-k", target]);
+        command_output_within(limit, &mut kickstart)
             .await
             .context("launchctl kickstart")?;
     } else {
