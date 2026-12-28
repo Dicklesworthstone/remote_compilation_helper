@@ -3072,6 +3072,37 @@ mod tests {
         }
     }
 
+    /// Room held on one disk of a build says nothing about its other disks.
+    /// There, for example on the one with the Cargo cache, other builds keep
+    /// all of what they have reserved (bd-k6j9g).
+    #[test]
+    fn held_room_on_one_disk_gives_a_build_no_advantage_on_another() {
+        let fixture = Fixture::new();
+        let admit = |reservation: &Reservation, free: &[(u64, u64)]| {
+            fixture.registry.admit_with(
+                reservation,
+                &mut || Ok((free.iter().copied().collect(), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[400, 500, 700])),
+            )
+        };
+        let mut running = request(20 * GIB, 10 * GIB, &[2]);
+        running.group = 400;
+        admit(&running, &[(2, 30 * GIB)]).unwrap();
+        let mut holder = request(20 * GIB, 10 * GIB, &[1]);
+        holder.group = 500;
+        admit(&holder, &[(1, 30 * GIB)]).unwrap();
+
+        let mut build = request(20 * GIB, 10 * GIB, &[1, 2]);
+        build.group = 700;
+        build.takes_over = Some(Hold::from(&holder));
+        // Disk 2 needs the floor of 10 GiB, the 20 of this build and the 20 of
+        // the running one. Half of those last 20 would do if it were held.
+        let refused = admit(&build, &[(1, 30 * GIB), (2, 50 * GIB - 1)]);
+        assert_eq!(refused.err().unwrap().reason, "admission");
+        admit(&build, &[(1, 30 * GIB), (2, 50 * GIB)]).unwrap();
+    }
+
     /// bd-vc7ab, bd-xpan4.12: a build that outgrew its budget may take what
     /// nobody else has a claim to and half of what others may still write,
     /// down to the last byte and no further.
