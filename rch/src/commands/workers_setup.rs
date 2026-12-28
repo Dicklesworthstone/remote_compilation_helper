@@ -1588,11 +1588,14 @@ async fn sync_toolchain_to_worker(
         }
     })
     .await;
+    // The spinner is hidden unless stderr is a terminal, so the outcome goes
+    // through `ctx`, which prints it for pipes and agents too.
+    if let Some(s) = spinner {
+        s.finish_and_clear();
+    }
     match result {
         Ok(missing) if missing.is_empty() => {
-            if let Some(s) = spinner {
-                s.finish_success(&format!("{}: Already installed", worker_id));
-            }
+            ctx.success(&format!("{worker_id}: Already installed"));
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: true,
@@ -1603,13 +1606,10 @@ async fn sync_toolchain_to_worker(
             }
         }
         Ok(missing) if dry_run => {
-            if let Some(s) = spinner {
-                s.finish_warning(&format!(
-                    "{}: Would install {}",
-                    worker_id,
-                    missing.join(", ")
-                ));
-            }
+            ctx.warning(&format!(
+                "{worker_id}: Would install {}",
+                missing.join(", ")
+            ));
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: true,
@@ -1620,13 +1620,7 @@ async fn sync_toolchain_to_worker(
             }
         }
         Ok(installed) => {
-            if let Some(s) = spinner {
-                s.finish_success(&format!(
-                    "{}: Installed {}",
-                    worker_id,
-                    installed.join(", ")
-                ));
-            }
+            ctx.success(&format!("{worker_id}: Installed {}", installed.join(", ")));
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: true,
@@ -1637,9 +1631,7 @@ async fn sync_toolchain_to_worker(
             }
         }
         Err(e) => {
-            if let Some(s) = spinner {
-                s.finish_error(&format!("{}: {:#}", worker_id, e));
-            }
+            ctx.error(&format!("{worker_id}: {e:#}"));
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: false,
@@ -1743,6 +1735,7 @@ struct ToolchainSyncResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::{OutputBuffer, OutputConfig, OutputWriter};
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -2717,5 +2710,42 @@ mod tests {
         assert!(third.success);
         assert!(!third.changed);
         log_test_pass("topology_bootstrap_local_partial_failure_recovery_path");
+    }
+
+    #[tokio::test]
+    async fn a_failed_toolchain_sync_names_its_reason_without_a_terminal() {
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("w1"),
+            host: "worker.invalid".into(),
+            ..WorkerConfig::default()
+        };
+        let plan = ProjectToolchain {
+            channel: "nightly-2026-08-31".into(),
+            components: vec!["rust-src".into()],
+            targets: Vec::new(),
+            release: None,
+        };
+        for json in [false, true] {
+            let stderr = OutputBuffer::new();
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    json,
+                    ..Default::default()
+                },
+                OutputWriter::new(OutputBuffer::new(), false),
+                OutputWriter::new(stderr.clone(), false),
+            );
+            let result = sync_toolchain_to_worker(&worker, &plan, true, &ctx).await;
+            let reason = result.error.expect("an unreachable worker is a failure");
+            assert!(!result.success);
+            assert!(reason.contains("Toolchain probe failed on w1"), "{reason}");
+            let printed = stderr.to_string_lossy();
+            if json {
+                assert_eq!(printed, "", "the JSON result carries the reason");
+            } else {
+                assert!(printed.contains(&format!("w1: {reason}")), "{printed}");
+                assert_eq!(printed.matches("w1: ").count(), 1, "{printed}");
+            }
+        }
     }
 }
