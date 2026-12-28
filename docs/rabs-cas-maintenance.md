@@ -458,14 +458,20 @@ filling the system disk. One directory serves one store.
 The byte limit wins over the number of backups. An index larger than half of the
 limit leaves only the newest backup.
 
-The same operations are available on demand, also while the daemon runs. Run
-`create` as the owner of the CAS root. It creates a missing directory, but not its
-parents:
+For an on-demand backup, run `create` as the owner of the CAS root. The
+daemon can keep running. The parent of the backup directory must exist.
+Save the receipt separately so you can identify the exact generation
+even after a scheduled backup.
 
-```sh
-rch rabs backup create --dir /backups/rabs
-rch --json rabs backup status --dir /backups/rabs
-rch rabs backup verify --dir /backups/rabs
+```bash
+set -o pipefail
+backups=/backups/rabs
+receipt=$(mktemp "$HOME/rabs-receipt.XXXXXXXX") &&
+rch --json rabs backup create --dir "$backups" | tee "$receipt" &&
+generation=$(jq -er '.data.backup.generation' "$receipt") &&
+rch rabs backup verify --dir "$backups" --generation "$generation" &&
+printf 'Backup verified. Receipt saved to %s\n' "$receipt" &&
+rch --json rabs backup status --dir "$backups"
 ```
 
 Each backup is a directory `generation-N` with the index as one ordinary SQLite
@@ -552,11 +558,13 @@ generations and coordinator events together for inspection. Leave the
 mount lock in place. A directory containing the backup manifest
 `manifest.txt` cannot be mounted for writes.
 
-Use a saved receipt from a separate location. For example, assign
-`receipt` the path to the latest successful `rch --json rabs backup create`
-output for this store. The original source path need not exist.
+Set `backups` to the directory containing the retained generations and
+`receipt` to the separate receipt for the newest one. The original source
+path need not exist. Replace the example paths with your own.
 
 ```bash
+backups=/backups/rabs
+receipt=/mnt/records/rabs-receipt.A1b2C3d4
 generation=$(jq -er '.data.backup.generation' "$receipt") &&
 source_root=$(jq -er '.data.backup.source_root' "$receipt") &&
 cluster_id=$(jq -er '.data.backup.cluster_id' "$receipt") &&
