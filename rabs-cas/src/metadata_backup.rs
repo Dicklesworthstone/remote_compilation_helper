@@ -389,27 +389,11 @@ fn add_generation(
             recorded: other.source_root.clone(),
         });
     }
-    // Rotation can discard the last proof of a credential or reset. Read
-    // these two small ledgers in order, even when a previous writer has
-    // already published a rollback and the live store agrees with it.
     let mut kept: Vec<&BackupManifest> = readable().collect();
     let mut total: u128 = kept.iter().map(|m| u128::from(m.database_bytes)).sum();
     let over_limit = |count: usize, bytes: u128| {
         count > limits.keep || bytes > u128::from(limits.max_total_bytes)
     };
-    let mut fences = RecoveryFences::default();
-    for prior in &kept {
-        let folder = generation_path(&place.path, prior.generation);
-        check_no_journal(&folder)
-            .and_then(|()| fences.advance(&folder.join(BACKUP_DATABASE), cancelled))
-            .map_err(|error| match error {
-                BackupError::RecoveryRefused(reason) => BackupError::Unsound(format!(
-                    "retained generation {}: {reason}",
-                    prior.generation
-                )),
-                _ => error,
-            })?;
-    }
     let mut problems = place.clear_unfinished()?;
     let generation = entries
         .last()
@@ -428,6 +412,22 @@ fn add_generation(
         .map_err(io("create", &staging))?;
     let built = build_generation(root, &staging, generation, source_root, limits, cancelled)
         .and_then(|manifest| {
+            // The first cancellation callback must observe the live snapshot
+            // already fixed. Check retained ledgers after copying, still under
+            // the directory lock and before publishing or retiring anything.
+            let mut fences = RecoveryFences::default();
+            for prior in &kept {
+                let folder = generation_path(&place.path, prior.generation);
+                check_no_journal(&folder)
+                    .and_then(|()| fences.advance(&folder.join(BACKUP_DATABASE), cancelled))
+                    .map_err(|error| match error {
+                        BackupError::RecoveryRefused(reason) => BackupError::Unsound(format!(
+                            "retained generation {}: {reason}",
+                            prior.generation
+                        )),
+                        _ => error,
+                    })?;
+            }
             let copy = staging.join(BACKUP_DATABASE);
             let previous = kept.last().copied();
             if let Some(newest) = previous {
