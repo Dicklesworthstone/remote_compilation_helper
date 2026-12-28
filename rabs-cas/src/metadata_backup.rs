@@ -431,7 +431,7 @@ fn add_generation(
             let copy = staging.join(BACKUP_DATABASE);
             let previous = kept.last().copied();
             if let Some(newest) = previous {
-                check_successor(&copy, &manifest.facts, newest, cancelled)?;
+                check_successor(&place.path, &copy, &manifest.facts, newest, cancelled)?;
             }
             fences
                 .advance(&copy, cancelled)
@@ -455,6 +455,7 @@ fn add_generation(
                 for pair in kept.windows(2) {
                     let later = generation_path(&place.path, pair[1].generation);
                     check_successor(
+                        &place.path,
                         &later.join(BACKUP_DATABASE),
                         &pair[1].facts,
                         pair[0],
@@ -462,7 +463,7 @@ fn add_generation(
                     )
                     .map_err(|error| match error {
                         BackupError::Cancelled => error,
-                        _ => BackupError::Unsound("retained publication history diverges".into()),
+                        _ => BackupError::Unsound("retained index history diverges".into()),
                     })?;
                 }
             }
@@ -689,12 +690,12 @@ pub fn inspect_recovery(
         })?;
         let database = folder.join(BACKUP_DATABASE);
         if let Some(earlier) = &previous {
-            check_successor(&database, &manifest.facts, earlier, cancelled).map_err(|error| {
-                match error {
+            check_successor(directory, &database, &manifest.facts, earlier, cancelled).map_err(
+                |error| match error {
                     BackupError::Cancelled => error,
-                    _ => RecoveryRefused("the retained publication or authority history diverges"),
-                }
-            })?;
+                    _ => RecoveryRefused("the retained index history diverges"),
+                },
+            )?;
         }
         fences.advance(&database, cancelled)?;
         previous = Some(manifest);
@@ -1003,6 +1004,7 @@ fn interruptible<T>(
 /// The numbers alone are not enough: a store that was set back to an older
 /// state overtakes them as soon as it has done enough new work.
 fn check_successor(
+    directory: &Path,
     database: &Path,
     facts: &IndexFacts,
     earlier: &BackupManifest,
@@ -1045,7 +1047,105 @@ fn check_successor(
     if shared != earlier.facts.history_sha256 {
         return refuse("it has other publications or decisions where that backup ends");
     }
+    let prior = generation_path(directory, earlier.generation).join(BACKUP_DATABASE);
+    let prior = immutable_connection(&prior).map_err(unsound)?;
+    if !serving_history_preserved(&prior, &conn, cancelled)? {
+        return refuse("it has lost or rewritten serving or quarantine evidence");
+    }
     Ok(())
+}
+
+/// Serving can be withdrawn without a new publication or decision receipt.
+/// Compare one old row at a time against the newer index by primary key.
+/// Neither database needs a journal, an attachment, or a full in-memory copy.
+fn serving_history_preserved(
+    prior: &Connection,
+    next: &Connection,
+    cancelled: Cancelled<'_>,
+) -> Result<bool, BackupError> {
+    const STATES: &str = "SELECT action_key, state_revision, disposition, version, authority_key, \
+                         evaluated_at_micros, max_age_micros, clock_uncertainty_micros, clock_epoch \
+                         FROM action_serving_states";
+    let mut scan = prior.prepare(STATES).map_err(unsound)?;
+    let columns = scan.column_count();
+    let mut lookup = next
+        .prepare(&format!("{STATES} WHERE action_key = ?1"))
+        .map_err(unsound)?;
+    let mut rows = scan.query([]).map_err(unsound)?;
+    while let Some(old) = rows.next().map_err(unsound)? {
+        if cancelled() {
+            return Err(BackupError::Cancelled);
+        }
+        let key = old.get_ref(0).map_err(unsound)?.as_str().map_err(unsound)?;
+        let mut found = lookup.query([key]).map_err(unsound)?;
+        let Some(new) = found.next().map_err(unsound)? else {
+            return Ok(false);
+        };
+        let before: u64 = old.get(1).map_err(unsound)?;
+        let after: u64 = new.get(1).map_err(unsound)?;
+        if after < before {
+            return Ok(false);
+        }
+        if after == before {
+            // Even a validity extension needs a new revision.
+            for i in 2..columns {
+                if old.get_ref(i).map_err(unsound)? != new.get_ref(i).map_err(unsound)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let from = old.get_ref(2).map_err(unsound)?.as_str().map_err(unsound)?;
+            let to = new.get_ref(2).map_err(unsound)?.as_str().map_err(unsound)?;
+            if SqlMetadataStore::<RusqliteEngine>::require_quarantine_preserved(from, to).is_err() {
+                return Ok(false);
+            }
+        }
+    }
+
+    // A crash can leave these vetoes as the only evidence against a hit.
+    // Action quarantines cannot be lifted by byte repair. Location and
+    // logical-object quarantines can, so do not freeze those here.
+    for (select, contains) in [
+        (
+            "SELECT subject FROM quarantines WHERE scope = 'action-entry'",
+            "SELECT 1 FROM quarantines WHERE scope = 'action-entry' AND subject = ?1",
+        ),
+        (
+            "SELECT action_key, seq, class, committed_manifest_key, candidate_manifest_key, \
+             candidate_evidence_key, candidate_pin_hex, generation_hex, attempt_hex, detail \
+             FROM divergence_incidents",
+            "SELECT 1 FROM divergence_incidents WHERE action_key = ?1 AND seq = ?2 AND class = ?3 \
+             AND committed_manifest_key = ?4 AND candidate_manifest_key = ?5 \
+             AND candidate_evidence_key = ?6 AND candidate_pin_hex = ?7 AND generation_hex = ?8 \
+             AND attempt_hex = ?9 AND detail = ?10",
+        ),
+        (
+            "SELECT action_key, version, state, reason, evaluated_seq FROM action_trust_evaluations",
+            "SELECT 1 FROM action_trust_evaluations WHERE action_key = ?1 AND version = ?2 \
+             AND state = ?3 AND reason = ?4 AND evaluated_seq = ?5",
+        ),
+    ] {
+        let mut scan = prior.prepare(select).map_err(unsound)?;
+        let columns = scan.column_count();
+        let mut lookup = next.prepare(contains).map_err(unsound)?;
+        let mut rows = scan.query([]).map_err(unsound)?;
+        while let Some(row) = rows.next().map_err(unsound)? {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            let values = (0..columns)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(unsound)?;
+            if !lookup
+                .exists(rusqlite::params_from_iter(values))
+                .map_err(unsound)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Hash the first entries of the two tables that nothing is ever removed from
@@ -1895,6 +1995,42 @@ mod tests {
     }
 
     #[test]
+    fn serving_renewal_and_stricter_quarantine_survive_rotation() {
+        let mut world = World::new();
+        let coordinator = authority(1, 1).digest;
+        let key = "private-action";
+        for revision in 1..=2 {
+            world
+                .store
+                .put_serving_record(
+                    &coordinator,
+                    key,
+                    "servable",
+                    revision,
+                    &rabs_protocol::serving::ServingValidity {
+                        evaluated_at_unix_micros: 10,
+                        maximum_age_micros: Some(revision * 10),
+                        clock_uncertainty_micros: 1,
+                        coordinator_clock_epoch: 2,
+                    },
+                    &[],
+                )
+                .unwrap();
+            world.back_up(2).unwrap();
+        }
+        for disposition in ["presentation-quarantined", "quarantined", "quarantined"] {
+            world
+                .store
+                .set_serving_disposition_key(key, disposition)
+                .unwrap();
+            let latest = world.back_up(2).unwrap().manifest;
+            let report = inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap();
+            assert_eq!(report.generations_checked, 2);
+        }
+        assert_eq!(world.listed(), (vec![4, 5], vec![]));
+    }
+
+    #[test]
     fn recovery_inspection_refuses_individually_valid_but_divergent_snapshots() {
         for (mutation, reason) in [
             (
@@ -1921,9 +2057,53 @@ mod tests {
                 "UPDATE peer_authority_high_water SET credential_generation = NULL",
                 "incomplete",
             ),
+            (
+                "UPDATE action_serving_states SET disposition = 'servable', state_revision = 0",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_serving_states SET disposition = 'servable', state_revision = 8",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_serving_states SET max_age_micros = 999",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_serving_states SET action_key = 'unrelated'",
+                "history diverges",
+            ),
+            (
+                "UPDATE quarantines SET subject = 'unrelated'",
+                "history diverges",
+            ),
+            (
+                "UPDATE divergence_incidents SET class = 'observable-only'",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_trust_evaluations SET state = 'trusted'",
+                "history diverges",
+            ),
         ] {
             let mut world = World::new();
             commit(&world.writer(), 1);
+            // These vetoes can exist independently, including before a
+            // publication or before an incident gains a decision receipt.
+            world
+                .writer()
+                .execute_batch(
+                    "INSERT INTO action_serving_states
+                         (action_key, disposition, version, state_revision, max_age_micros)
+                         VALUES ('private-action', 'quarantined', 1, 7, 10);
+                     INSERT INTO quarantines (scope, subject, reason)
+                         VALUES ('action-entry', 'private-held', 'conflict');
+                     INSERT INTO divergence_incidents VALUES
+                         ('private-incident', 1, 'semantic', 'm1', 'm2', 'e', 'p', 'g', 'a', 'd');
+                     INSERT INTO action_trust_evaluations VALUES
+                         ('private-trust', 1, 'denied', 'divergence', 3);",
+                )
+                .unwrap();
             world.store.record_operator_reset(1, 12).unwrap();
             let coordinator = authority(1, 1).digest;
             world
@@ -1937,7 +2117,7 @@ mod tests {
             for _ in 0..2 {
                 let error = world.back_up(1).unwrap_err();
                 assert_eq!(error.code(), "not-a-successor", "{mutation}: {error}");
-                assert!(!error.to_string().contains("private-peer"));
+                assert!(!error.to_string().contains("private-"));
                 assert_eq!(world.listed(), (vec![1], vec![]));
                 assert_eq!(world.verify(None).unwrap(), first);
             }
@@ -1962,7 +2142,7 @@ mod tests {
                 inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap_err();
             assert_eq!(error.code(), "recovery-refused");
             assert!(error.to_string().contains(reason), "{mutation}: {error}");
-            assert!(!error.to_string().contains("private-peer"));
+            assert!(!error.to_string().contains("private-"));
             // The new copy agrees with generation 2, which already lost
             // history. Comparing only that pair would evict generation 1.
             assert_eq!(world.back_up(1).unwrap_err().code(), "unsound");

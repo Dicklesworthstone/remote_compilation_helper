@@ -1575,9 +1575,10 @@ rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
 
 `inspect` reads every retained generation, checks that their publication
 and authority histories agree, and refuses an older receipt even if the
-newest backup is damaged. It never opens the source store. Backup rotation
-also stops if peer credentials go backward or operator reset records
-disappear. Keep the store offline until you can establish exclusive
+newest backup is damaged. It never opens the source store. Inspection and
+backup rotation both refuse a rollback of peer credentials, operator
+resets or serving revisions. A newer revision cannot lift an action
+quarantine. Keep the store offline until you can establish exclusive
 authority and verify the blobs.
 
 To schedule backups, set `RABS_BACKUP_DIR` to the same directory in `rabsd`'s

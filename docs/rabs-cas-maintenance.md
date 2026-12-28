@@ -509,6 +509,15 @@ regression in the new copy returns `not-a-successor`. Inconsistent records
 already on disk return `unsound`. Neither failure rotates the backups.
 Keep the directory intact and inspect it against a separate receipt.
 
+The latest copy must also preserve the previous serving records. A
+change to a result's validity window or disposition needs a higher
+revision. A presentation quarantine can become a full quarantine,
+and neither can become servable. The same checks apply between retained
+copies before rotation and during inspection. They cover action-level
+quarantines, divergence incidents and the history of trust evaluations
+even when the publication count stays the same. A verified repair of
+an object or a replica can still clear its own quarantine.
+
 A restart does not repeat a recent backup: the next one is due one interval after
 the newest. After a failure the daemon tries again after five minutes, then after
 twice as long each time, up to the interval. `janitor-metadata-backup` events

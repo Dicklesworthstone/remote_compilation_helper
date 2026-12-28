@@ -3251,7 +3251,10 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         Ok(inserted != 0)
     }
 
-    fn require_quarantine_preserved(current: &str, proposed: &str) -> Result<(), StoreError> {
+    pub(crate) fn require_quarantine_preserved(
+        current: &str,
+        proposed: &str,
+    ) -> Result<(), StoreError> {
         if (current == "quarantined" && proposed != "quarantined")
             || (current == "presentation-quarantined"
                 && !matches!(proposed, "presentation-quarantined" | "quarantined"))
