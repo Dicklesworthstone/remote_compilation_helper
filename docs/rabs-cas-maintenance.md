@@ -521,8 +521,10 @@ revision. A presentation quarantine can become a full quarantine,
 and neither can become servable. The same checks apply between retained
 copies before rotation and during inspection. They cover action-level
 quarantines, divergence incidents and the history of trust evaluations
-even when the publication count stays the same. A verified repair of
-an object or a replica can still clear its own quarantine.
+even when the publication count stays the same. Each recorded evidence
+digest must remain associated with the same action, manifest, generation
+and attempt. A later attempt can add its own evidence. A verified repair
+of an object or a replica can still clear its own quarantine.
 
 A restart does not repeat a recent backup: the next one is due one interval after
 the newest. After a failure the daemon tries again after five minutes, then after
@@ -607,20 +609,32 @@ copy with the recorded logical size and digest. The count includes pack
 backings. The check covers raw objects, indexed pack members, deflate
 streams and bundle roots. For each publication it checks the canonical
 manifest, descriptor, epochs, semantic digest, bundle root and the edges
-to the outputs and winning evidence. The transcript must match the
-observable result digest. If its lookup record is absent, the inspector
-checks the publication's original children for that digest and counts the
-case in `publications_without_transcript_index`. It never creates a lookup
-record. A conflicting record stops the check. The report does not certify
-every replica, unpinned data, or the authenticity of provenance claims.
+to the outputs and winning evidence.
+
+The winning evidence bundle must name the same action and manifest.
+Its snapshot, observed inputs, process evidence, provenance receipt and
+any incremental snapshot must be direct children of the original
+publication. A later attempt's reference cannot replace a missing link.
+The receipt must identify the worker, generation and attempt recorded
+in the index. This checks consistency within the copy. It cannot
+authenticate the worker. A short cross-edge bundle containing only
+the action and manifest cannot pass this check. You can still inspect
+the retained index history without `--replica-root`.
+
+The transcript must match the observable result digest. If its lookup
+record is absent, the inspector checks the publication's original children
+for that digest and counts the case in `publications_without_transcript_index`.
+It never creates a lookup record. A conflicting record stops the check.
+The report does not certify every replica or unpinned data.
 
 An empty pin set, missing publication binding, quarantined object or
 absence of a usable copy stops the check. Symlinks and hard links cannot
 serve as copies. Inspection accepts up to 256 locations per object and
-128 MiB per representation and decoded object, with a 16 MiB manifest
-limit. On failure, preserve the original evidence and check another
-offline copy against the same receipt. Repeating the check creates no
-repair records and releases no holds.
+128 MiB per representation and decoded object. The manifest limit is
+16 MiB. The winning evidence bundle and provenance receipt may each
+occupy up to 64 KiB. On failure, preserve the original evidence and check
+another offline copy against the same receipt. Repeating the check creates
+no repair records and releases no holds.
 
 Both reports keep `serving_authorized: false`. Inspection cannot see
 commitments made after the last backup or prove exclusive control of a

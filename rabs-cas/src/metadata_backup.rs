@@ -17,7 +17,7 @@
 //! Restoring is not part of this module. An older index brings back older
 //! authority terms and generation ids, which needs its own checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -778,7 +778,11 @@ impl RecoveryReplica<'_> {
         if graph.pinned_roots.is_empty() {
             return Err(RecoveryRefused("there are no live pins to verify"));
         }
-        let mut publications = BTreeMap::new();
+        // Check the three linked records first, regardless of digest order.
+        // The remaining walk need not read them twice or cache their bytes.
+        let mut remaining: BTreeSet<_> = graph.reachable_from_pins.into_iter().collect();
+        let pinned_objects_verified = remaining.len();
+        let mut publications_without_transcript_index = 0;
         let rows = store
             .query(
                 "SELECT i.root_key, p.action_key FROM action_publications p \
@@ -786,41 +790,51 @@ impl RecoveryReplica<'_> {
                 &[],
             )
             .map_err(unreadable)?;
-        for row in &rows {
+        if rows.len() as u64 != manifest.facts.publications {
+            return Err(RecoveryRefused("a publication has no pin"));
+        }
+        for row in rows {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
             let [Text(root), Text(action)] = row.as_slice() else {
                 return Err(RecoveryRefused("a publication pin is malformed"));
             };
             if store.publication_bindings(action).map_err(unreadable)?
                 != (crate::metadata_store::PublicationPinState::Live, true)
-                || publications
-                    .insert(root.as_str(), action.as_str())
-                    .is_some()
+                || !remaining.remove(root)
             {
                 return Err(RecoveryRefused(
                     "a publication lacks a unique live pin and winner",
                 ));
             }
+            let bytes =
+                self.read_object(&mut store, source, root, MAX_MANIFEST_BYTES, cancelled)?;
+            let winner = check_published_manifest(store.connection(), action, root, &bytes)?;
+            publications_without_transcript_index += usize::from(!winner.transcript_indexed);
+            let bundle = self.read_object(
+                &mut store,
+                source,
+                &winner.evidence,
+                MAX_RECORD_BYTES,
+                cancelled,
+            )?;
+            let receipt = check_evidence_bundle(store.connection(), action, root, &bundle)?;
+            let provenance =
+                self.read_object(&mut store, source, &receipt, MAX_RECORD_BYTES, cancelled)?;
+            winner.check_provenance(store.connection(), &provenance)?;
+            if !remaining.remove(&winner.evidence) || !remaining.remove(&receipt) {
+                return Err(RecoveryRefused("winner evidence is unreachable or reused"));
+            }
         }
-        if publications.len() as u64 != manifest.facts.publications {
-            return Err(RecoveryRefused("a publication has no pin"));
-        }
-        let mut publications_without_transcript_index = 0;
-        for key in &graph.reachable_from_pins {
+        for key in remaining {
             if cancelled() {
                 return Err(BackupError::Cancelled);
             }
-            let bytes = self.read_object(&mut store, source, key, cancelled)?;
-            if let Some(action) = publications.remove(key.as_str())
-                && !check_published_manifest(store.connection(), action, key, &bytes)?
-            {
-                publications_without_transcript_index += 1;
-            }
-        }
-        if !publications.is_empty() {
-            return Err(RecoveryRefused("a publication is unreachable"));
+            self.read_object(&mut store, source, &key, MAX_REPLICA_BYTES, cancelled)?;
         }
         Ok(ReplicaInspection {
-            pinned_objects_verified: graph.reachable_from_pins.len(),
+            pinned_objects_verified,
             publications_without_transcript_index,
         })
     }
@@ -830,6 +844,7 @@ impl RecoveryReplica<'_> {
         store: &mut SqlMetadataStore<RusqliteEngine>,
         source: &Path,
         key: &str,
+        max_logical_bytes: u64,
         cancelled: Cancelled<'_>,
     ) -> Result<Vec<u8>, BackupError> {
         use crate::digest_set::{ATP_OBJECT_CONTENT_DOMAIN, DigestRequest, digest_set};
@@ -851,7 +866,7 @@ impl RecoveryReplica<'_> {
         if stat.logical_quarantined {
             return Err(RecoveryRefused("a pinned object is quarantined"));
         }
-        if size > MAX_REPLICA_BYTES || stat.replicas_truncated {
+        if size > max_logical_bytes || stat.replicas_truncated {
             return Err(RecoveryRefused("a pinned object exceeds inspection limits"));
         }
         let mut reason = "a pinned object has no durable, unquarantined location";
@@ -964,25 +979,30 @@ impl RecoveryReplica<'_> {
 
 // Bound both the encoded input and its decoded allocation, one object at a time.
 const MAX_REPLICA_BYTES: u64 = 128 << 20;
+// Same upper bound as the coordinator's live manifest reader.
+const MAX_MANIFEST_BYTES: u64 = 16 << 20;
+
+struct PublicationWinner {
+    evidence: String,
+    generation: String,
+    attempt: String,
+    worker: String,
+    transcript_indexed: bool,
+}
 
 // Walking the recorded graph alone would miss a lost edge. Reconstruct the
 // required output edges from the bytes and the winner from the publication.
-// Returns whether the optional transcript index was present.
 fn check_published_manifest(
     conn: &Connection,
     action: &str,
     key: &str,
     bytes: &[u8],
-) -> Result<bool, BackupError> {
+) -> Result<PublicationWinner, BackupError> {
     use crate::manifest_codec::{decode_manifest_v1, encode_manifest_v1};
     use BackupError::RecoveryRefused;
     use rabs_protocol::result_identity::ResultKind;
 
     let invalid = || RecoveryRefused("a publication manifest is invalid or mismatched");
-    // Same upper bound as the coordinator's live manifest reader.
-    if bytes.len() > 16 << 20 {
-        return Err(invalid());
-    }
     let manifest = decode_manifest_v1(bytes).map_err(|_| invalid())?;
     if digest_key(&manifest.action_key) != action
         || rabs_key::logical_output_map::verify_manifest_bundle_root(&manifest).is_err()
@@ -997,8 +1017,14 @@ fn check_published_manifest(
         ResultKind::DeterministicFailure => "deterministic-failure",
     };
     let descriptor = &manifest.canonical_descriptor_digest;
-    let binding = "SELECT EXISTS(SELECT 1 FROM action_publications p \
+    let binding = "SELECT g.child_key, t.generation_hex, t.id_hex, t.worker \
+         FROM action_publications p \
          JOIN action_entries a ON p.action_key = a.key \
+         JOIN action_generations n ON n.id_hex = p.winner_generation_hex \
+           AND n.action_key = p.action_key AND length(n.id) = 16 AND lower(hex(n.id)) = n.id_hex \
+         JOIN coordinator_authorities c ON c.key = n.authority_key \
+         JOIN action_attempts t ON t.id_hex = p.winner_attempt_hex AND t.generation_hex = n.id_hex \
+           AND length(t.id) = 16 AND lower(hex(t.id)) = t.id_hex \
          JOIN action_evidence_index e ON e.action_key = p.action_key \
            AND e.generation_hex = p.winner_generation_hex AND e.attempt_hex = p.winner_attempt_hex \
          JOIN object_edges g ON g.parent_key = e.manifest_key AND g.kind = 'action-publication' \
@@ -1006,7 +1032,7 @@ fn check_published_manifest(
          WHERE p.action_key = ?1 AND e.manifest_key = ?2 AND p.result_kind = ?3 \
            AND p.descriptor_algo = 'sha256-v1' AND p.descriptor_domain = ?4 AND p.descriptor_bytes = ?5 \
            AND a.key_epoch = ?6 AND a.projection_epoch = ?7 AND p.manifest_algo = 'sha256-v1' \
-           AND e.evidence_algo = 'sha256-v1' AND e.evidence_domain = ?8)";
+           AND e.evidence_algo = 'sha256-v1' AND e.evidence_domain = ?8 LIMIT 2";
     let params = rusqlite::params![
         action,
         key,
@@ -1017,12 +1043,21 @@ fn check_published_manifest(
         manifest.projection_epoch,
         crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
     ];
-    let bound: bool = conn
-        .query_row(binding, params, |row| row.get(0))
-        .map_err(|_| invalid())?;
-    if !bound {
+    let mut statement = conn.prepare(binding).map_err(|_| invalid())?;
+    let mut matches = statement.query(params).map_err(|_| invalid())?;
+    let Some(row) = matches.next().map_err(|_| invalid())? else {
         return Err(RecoveryRefused(
             "a publication lacks its descriptor or winner evidence edge",
+        ));
+    };
+    let evidence: String = row.get(0).map_err(|_| invalid())?;
+    let generation = row.get(1).map_err(|_| invalid())?;
+    let attempt = row.get(2).map_err(|_| invalid())?;
+    let worker = row.get(3).map_err(|_| invalid())?;
+    crate::object_verification::validate_object_key(&evidence).map_err(|_| invalid())?;
+    if matches.next().map_err(|_| invalid())?.is_some() {
+        return Err(RecoveryRefused(
+            "a publication has ambiguous winner evidence",
         ));
     }
     let mut edge = conn
@@ -1045,7 +1080,113 @@ fn check_published_manifest(
             ));
         }
     }
-    check_transcript(conn, key, &manifest)
+    Ok(PublicationWinner {
+        evidence,
+        generation,
+        attempt,
+        worker,
+        transcript_indexed: check_transcript(conn, key, &manifest)?,
+    })
+}
+
+// These are the flat JSON records emitted by the dependency and native
+// publishers. SQLite's json_each exposes duplicate keys, unlike a lookup
+// by JSON path. Never let a first or last occurrence decide attribution.
+fn evidence_fields(conn: &Connection, bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+    let json = std::str::from_utf8(bytes).ok()?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES || json.contains('\0') || json.contains("\\u0000") {
+        return None;
+    }
+    let mut statement = conn
+        .prepare("SELECT key, type, atom FROM json_each(?1) WHERE json_valid(?1)")
+        .ok()?;
+    let mut rows = statement.query([json]).ok()?;
+    let mut fields = BTreeMap::new();
+    while let Some(row) = rows.next().ok()? {
+        let name: String = row.get(0).ok()?;
+        let kind: String = row.get(1).ok()?;
+        let value = match (name.as_str(), kind.as_str()) {
+            ("finished_unix_micros", "integer") => row.get::<_, u64>(2).ok()?.to_string(),
+            ("finished_unix_micros", _) => return None,
+            (_, "text") => row.get::<_, String>(2).ok()?,
+            _ => return None,
+        };
+        if value.is_empty() || fields.insert(name, value).is_some() || fields.len() > 8 {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn check_evidence_bundle(
+    conn: &Connection,
+    action: &str,
+    manifest: &str,
+    bytes: &[u8],
+) -> Result<String, BackupError> {
+    use BackupError::RecoveryRefused;
+
+    let invalid = || RecoveryRefused("the winning evidence bundle is incomplete or mismatched");
+    let mut fields = evidence_fields(conn, bytes).ok_or_else(invalid)?;
+    if fields.remove("kind").as_deref() != Some("rabs-attempt-evidence-bundle-v1")
+        || fields.remove("action_key").as_deref() != Some(action)
+        || fields.remove("manifest").as_deref() != Some(manifest)
+    {
+        return Err(invalid());
+    }
+    let provenance = fields.remove("provenance").ok_or_else(invalid)?;
+    let required = [
+        fields.remove("snapshot").ok_or_else(invalid)?,
+        fields.remove("observed_inputs").ok_or_else(invalid)?,
+        fields.remove("process").ok_or_else(invalid)?,
+    ];
+    let incremental = fields.remove("incremental_snapshot");
+    if !fields.is_empty() {
+        return Err(invalid());
+    }
+    // The publication transaction pins these as direct manifest children.
+    // A re-offer or an unrelated pin must not substitute for the original.
+    let mut edge = conn
+        .prepare(
+            "SELECT 1 FROM object_edges WHERE parent_key = ?1 AND child_key = ?2 \
+             AND kind = 'action-publication'",
+        )
+        .map_err(|_| invalid())?;
+    for child in required.iter().chain(&incremental).chain([&provenance]) {
+        crate::object_verification::validate_object_key(child).map_err(|_| invalid())?;
+        if !edge.exists([manifest, child]).map_err(|_| invalid())? {
+            return Err(RecoveryRefused(
+                "a publication lacks a winning evidence link",
+            ));
+        }
+    }
+    Ok(provenance)
+}
+
+impl PublicationWinner {
+    fn check_provenance(&self, conn: &Connection, bytes: &[u8]) -> Result<(), BackupError> {
+        let invalid = || BackupError::RecoveryRefused("provenance does not identify the winner");
+        let fields = evidence_fields(conn, bytes).ok_or_else(invalid)?;
+        if fields.len() != 6
+            || !matches!(
+                fields.get("kind").map(String::as_str),
+                Some(
+                    "rabs-live-dependency-provenance-v1"
+                        | "rabs-native-archive-provenance-v1"
+                        | "rabs-native-compile-provenance-v1"
+                        | "rabs-native-link-provenance-v1"
+                )
+            )
+            || fields.get("attempt") != Some(&self.attempt)
+            || fields.get("generation") != Some(&self.generation)
+            || fields.get("worker") != Some(&self.worker)
+            || !fields.contains_key("finished_unix_micros")
+            || !fields.contains_key("rabsd_version")
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 fn check_transcript(
@@ -1438,7 +1579,7 @@ fn check_successor(
     let prior = generation_path(directory, earlier.generation).join(BACKUP_DATABASE);
     let prior = immutable_connection(&prior).map_err(unsound)?;
     if !serving_history_preserved(&prior, &conn, cancelled)? {
-        return refuse("it has lost or rewritten serving or quarantine evidence");
+        return refuse("it has lost or rewritten publication, serving or quarantine evidence");
     }
     Ok(())
 }
@@ -1494,6 +1635,15 @@ fn serving_history_preserved(
     // Action quarantines cannot be lifted by byte repair. Location and
     // logical-object quarantines can, so do not freeze those here.
     for (select, contains) in [
+        // A re-offer may append evidence. It cannot change which attempt
+        // supplied an existing bundle or the manifest it supported.
+        (
+            "SELECT action_key, evidence_domain, evidence_bytes, evidence_algo, generation_hex, \
+             attempt_hex, manifest_key FROM action_evidence_index",
+            "SELECT 1 FROM action_evidence_index WHERE action_key = ?1 AND evidence_domain = ?2 \
+             AND evidence_bytes = ?3 AND evidence_algo = ?4 AND generation_hex = ?5 \
+             AND attempt_hex = ?6 AND manifest_key = ?7",
+        ),
         (
             "SELECT subject FROM quarantines WHERE scope = 'action-entry'",
             "SELECT 1 FROM quarantines WHERE scope = 'action-entry' AND subject = ?1",
@@ -2451,6 +2601,58 @@ mod tests {
     }
 
     #[test]
+    fn winning_evidence_rejects_ambiguous_or_incomplete_records() {
+        let conn = Connection::open_in_memory().unwrap();
+        let winner = PublicationWinner {
+            evidence: digest_key(&object_id(b"evidence")),
+            generation: format!("{:032x}", 11),
+            attempt: format!("{:032x}", 20),
+            worker: "private-worker".into(),
+            transcript_indexed: true,
+        };
+        let provenance = |family: &str| {
+            format!(
+                r#"{{"kind":"rabs-{family}-provenance-v1","attempt":"{}","generation":"{}",
+                     "worker":"private-worker","finished_unix_micros":42,"rabsd_version":"2.1.52"}}"#,
+                winner.attempt, winner.generation
+            )
+        };
+        for family in [
+            "live-dependency",
+            "native-link",
+            "native-archive",
+            "native-compile",
+        ] {
+            winner
+                .check_provenance(&conn, provenance(family).as_bytes())
+                .unwrap();
+        }
+        let record = provenance("live-dependency");
+        for bad in [
+            provenance("unknown"),
+            record.replace(&winner.generation, &winner.attempt),
+            record.replace(&winner.attempt, &winner.generation),
+            record.replace("private-worker", "other"),
+            record.replace("private-worker", r"private-worker\u0000suffix"),
+            record.replace("42", r#""42""#),
+            record.replace("42", "true"),
+            record.replace("42", "-1"),
+            record.replace("42", "42,"),
+            record.replace("42", r#"42,"worker":"private-worker""#),
+            record.replace("42", r#"42,"w\u006frker":"other""#),
+            format!("{record}{}", " ".repeat(MAX_RECORD_BYTES as usize)),
+        ] {
+            let error = winner.check_provenance(&conn, bad.as_bytes()).unwrap_err();
+            assert!(!error.to_string().contains("private-worker"));
+        }
+        // A short-format record names a manifest but provides no evidence
+        // references. It cannot certify the closure.
+        let short =
+            br#"{"kind":"rabs-attempt-evidence-bundle-v1","action_key":"k","manifest":"m"}"#;
+        assert!(check_evidence_bundle(&conn, "k", "m", short).is_err());
+    }
+
+    #[test]
     fn replica_checks_the_publication_even_if_other_pins_keep_its_outputs_alive() {
         use crate::blob_store::{BlobStoreLayout, DurabilityPolicy, put_packed_members};
         use crate::manifest_codec::encode_manifest_v1;
@@ -2513,7 +2715,6 @@ mod tests {
                 true,
             )
             .unwrap();
-        let (evidence, _) = put_raw(&mut world, b"evidence");
         let (transcript, _) = put_raw(&mut world, b"diagnostic transcript");
         let mut result = CanonicalActionResultManifest {
             action_key: action.clone(),
@@ -2523,12 +2724,38 @@ mod tests {
             result_kind: ResultKind::Success,
             artifact_bundle_root: Some(bundle.clone()),
             logical_outputs: outputs,
-            semantic_result_digest: evidence.clone(),
-            observable_result_digest: evidence.clone(),
+            semantic_result_digest: transcript.clone(),
+            observable_result_digest: transcript.clone(),
         };
         result.semantic_result_digest = semantic_result_digest_v1(&result);
         result.observable_result_digest = observable_result_digest_v1(&result, &transcript);
         let (manifest, _) = put_raw(&mut world, &encode_manifest_v1(&result));
+        let (snapshot, _) = put_raw(&mut world, b"snapshot");
+        let (inputs, _) = put_raw(&mut world, b"observed inputs");
+        let (process, _) = put_raw(&mut world, b"process");
+        let (incremental, _) = put_raw(&mut world, b"incremental snapshot");
+        let (provenance, _) = put_raw(
+            &mut world,
+            br#"{"kind":"rabs-live-dependency-provenance-v1","worker":"w",
+                 "attempt":"00000000000000000000000000000014",
+                 "generation":"0000000000000000000000000000000b",
+                 "finished_unix_micros":1234567890,"rabsd_version":"2.1.52"}"#,
+        );
+        let manifest_key = digest_key(&manifest);
+        let action_key = digest_key(&action);
+        let fields = format!(
+            r#""kind":"rabs-attempt-evidence-bundle-v1","action_key":"{action_key}","manifest":"{manifest_key}",
+                 "snapshot":"{}","observed_inputs":"{}","process":"{}","provenance":"{}""#,
+            digest_key(&snapshot),
+            digest_key(&inputs),
+            digest_key(&process),
+            digest_key(&provenance),
+        );
+        let record = format!(
+            r#"{{{fields},"incremental_snapshot":"{}"}}"#,
+            digest_key(&incremental)
+        );
+        let (evidence, _) = put_raw(&mut world, record.as_bytes());
         world
             .store
             .commit_publication_with_closure(
@@ -2551,19 +2778,47 @@ mod tests {
                     output.clone(),
                     evidence.clone(),
                     transcript.clone(),
+                    snapshot.clone(),
+                    inputs.clone(),
+                    process.clone(),
+                    provenance.clone(),
+                    incremental.clone(),
                 ],
             )
             .unwrap();
+        let writer = world.writer();
+        let without_incremental = format!("{{{fields}}}");
+        assert_eq!(
+            check_evidence_bundle(
+                &writer,
+                &action_key,
+                &manifest_key,
+                without_incremental.as_bytes()
+            )
+            .unwrap(),
+            digest_key(&provenance)
+        );
+        for bad in [
+            record.replace(&action_key, &manifest_key),
+            record.replace(&manifest_key, &action_key),
+            record.replace("observed_inputs", "undeclared"),
+            record.replace(&digest_key(&snapshot), &action_key),
+        ] {
+            assert!(
+                check_evidence_bundle(&writer, &action_key, &manifest_key, bad.as_bytes()).is_err()
+            );
+        }
         let replica = world.root.with_file_name("replica");
         fs::create_dir(&replica).unwrap();
         fs::rename(layout.root(), replica.join("blobs")).unwrap();
         let good = world.back_up(5).unwrap().manifest;
         let checked = inspect_copy(&world, &good, &replica).unwrap();
-        // Manifest, evidence, transcript, output, pack backing and typed bundle root.
+        // Manifest, evidence bundle and its five children, transcript, output,
+        // pack backing and typed bundle root.
         assert_eq!(
             checked.replica,
             Some(ReplicaInspection {
-                pinned_objects_verified: 6,
+                pinned_objects_verified: 11,
                 publications_without_transcript_index: 1,
             })
         );
@@ -2592,14 +2847,28 @@ mod tests {
         let checked = inspect_copy(&world, &indexed, &replica).unwrap();
         let report = checked.replica.unwrap();
         assert_eq!(report.publications_without_transcript_index, 0);
+        writer
+            .execute("UPDATE action_attempts SET worker = 'private-other'", [])
+            .unwrap();
+        let reassigned = world.back_up(5).unwrap().manifest;
+        let failure = inspect_copy(&world, &reassigned, &replica).unwrap_err();
+        assert!(failure.to_string().contains("provenance"), "{failure}");
+        assert!(!failure.to_string().contains("private-other"));
+        writer
+            .execute("UPDATE action_attempts SET worker = 'w'", [])
+            .unwrap();
         for (child, reason) in [
+            (snapshot, "winning evidence link"),
+            (inputs, "winning evidence link"),
+            (process, "winning evidence link"),
+            (provenance, "winning evidence link"),
+            (incremental, "winning evidence link"),
             (transcript, "observable result"),
-            (output, "output edge"),
+            (output.clone(), "output edge"),
             (evidence, "winner evidence edge"),
         ] {
             // A later attempt's edge cannot vouch for the original publication.
-            world
-                .writer()
+            writer
                 .execute(
                     "UPDATE object_edges SET kind = 'action-evidence' WHERE child_key = ?1",
                     [digest_key(&child)],
@@ -2609,7 +2878,27 @@ mod tests {
             assert_eq!(world.verify(None).unwrap(), damaged);
             let failure = inspect_copy(&world, &damaged, &replica).unwrap_err();
             assert!(failure.to_string().contains(reason), "{failure}");
+            writer
+                .execute(
+                    "UPDATE object_edges SET kind = 'action-publication' WHERE child_key = ?1",
+                    [digest_key(&child)],
+                )
+                .unwrap();
         }
+        let intact = world.back_up(5).unwrap().manifest;
+        assert_eq!(
+            inspect_copy(&world, &intact, &replica).unwrap().replica,
+            Some(report)
+        );
+        // An appended association must not displace the winner. If it
+        // purports to be another original winner, neither is authoritative.
+        world
+            .store
+            .append_evidence(&action, &manifest_key, &output, 11, 20)
+            .unwrap();
+        let ambiguous = world.back_up(5).unwrap().manifest;
+        let failure = inspect_copy(&world, &ambiguous, &replica).unwrap_err();
+        assert!(failure.to_string().contains("ambiguous"), "{failure}");
     }
 
     #[test]
@@ -2779,6 +3068,18 @@ mod tests {
                 "UPDATE action_trust_evaluations SET state = 'trusted'",
                 "history diverges",
             ),
+            (
+                "UPDATE action_evidence_index SET manifest_key = 'other'",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_evidence_index SET attempt_hex = 'other'",
+                "history diverges",
+            ),
+            (
+                "UPDATE action_evidence_index SET evidence_bytes = x'01'",
+                "history diverges",
+            ),
         ] {
             let mut world = World::new();
             commit(&world.writer(), 1);
@@ -2795,7 +3096,9 @@ mod tests {
                      INSERT INTO divergence_incidents VALUES
                          ('private-incident', 1, 'semantic', 'm1', 'm2', 'e', 'p', 'g', 'a', 'd');
                      INSERT INTO action_trust_evaluations VALUES
-                         ('private-trust', 1, 'denied', 'divergence', 3);",
+                         ('private-trust', 1, 'denied', 'divergence', 3);
+                     INSERT INTO action_evidence_index VALUES
+                         ('private-trust', 'sha256-v1', 'evidence', zeroblob(32), 'g', 'a', 'm');",
                 )
                 .unwrap();
             world.store.record_operator_reset(1, 12).unwrap();

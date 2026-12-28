@@ -1577,17 +1577,20 @@ rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
 and authority histories agree, and refuses an older receipt even if the
 newest backup is damaged. It never opens the source store. Inspection and
 backup rotation both refuse a rollback of peer credentials, operator
-resets or serving revisions. A newer revision cannot lift an action
-quarantine.
+resets or serving revisions. A later backup can add evidence for an
+action but must preserve which attempt supplied each earlier record.
+A newer revision cannot lift an action quarantine.
 
 If you also have an offline copy of the blobs, append
 `--replica-root /mnt/recovery/rabs` to the inspection command. In this
 example the copy contains `/mnt/recovery/rabs/blobs/`. Keep it separate
 from both the source and the backup directory. The inspector checks
-the newest index against this copy, including the outputs and winning
-evidence named by published results. `pinned_objects_verified` counts
-distinct objects reachable from live pins. Without the flag, inspection
-checks only the index history.
+the newest index against this copy. For each published result it checks
+the outputs, follows the winning attempt's evidence bundle and compares
+the worker, generation and attempt with the provenance receipt. A bundle
+that names only the action and manifest has too little information for
+this check. `pinned_objects_verified` counts distinct objects reachable
+from live pins. Without the flag, inspection checks only the index history.
 
 Keep the store offline. Even a complete copy cannot prove that the old
 coordinator stopped publishing or that the backup includes its last
