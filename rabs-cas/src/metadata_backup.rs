@@ -1081,9 +1081,9 @@ fn serving_history_preserved(
         let Some(new) = found.next().map_err(unsound)? else {
             return Ok(false);
         };
-        let before: u64 = old.get(1).map_err(unsound)?;
-        let after: u64 = new.get(1).map_err(unsound)?;
-        if after < before {
+        let before: i64 = old.get(1).map_err(unsound)?;
+        let after: i64 = new.get(1).map_err(unsound)?;
+        if before < 0 || after < before {
             return Ok(false);
         }
         if after == before {
@@ -2027,6 +2027,12 @@ mod tests {
             let report = inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap();
             assert_eq!(report.generations_checked, 2);
         }
+        assert_eq!(world.listed(), (vec![4, 5], vec![]));
+        world
+            .writer()
+            .execute("UPDATE action_serving_states SET state_revision = -1", [])
+            .unwrap();
+        assert_eq!(world.back_up(1).unwrap_err().code(), "not-a-successor");
         assert_eq!(world.listed(), (vec![4, 5], vec![]));
     }
 
