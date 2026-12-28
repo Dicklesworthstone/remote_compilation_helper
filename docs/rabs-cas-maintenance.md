@@ -574,10 +574,49 @@ must match. A missing peer record, an unreadable generation or an unexpected
 SQLite journal stops the check. A backup taken before the first coordinator
 acquired authority can still pass `verify` but cannot establish a history.
 
-The report counts the checked generations and the latest peer and reset
-records. Both `serving_authorized` and `blobs_verified` are false. Inspection
-cannot see commitments made after the last backup or prove exclusive control
-of a signing identity. No credentials are copied or rotated.
+The `rch.rabs-backup-inspection.v1` report counts the checked generations
+and the latest peer and reset records. It reports `blobs_verified: false`.
+
+### Check a separate copy of the blobs
+
+Use the receipt variables above. Give `--replica-root` the absolute path
+of a separate, stationary copy containing `blobs/objects/` and, for
+results with output bundles, `blobs/bundle-roots/`. Keep it outside the
+source and backup directories. The inspector reads the recorded paths
+relative to the saved source root and looks for the same files in the
+copy. It never falls back to the original files.
+
+```bash
+rch --json rabs backup inspect --dir "$backups" --generation "$generation" \
+  --source-root "$source_root" --cluster-id "$cluster_id" \
+  --database-sha256 "$database_sha256" --replica-root /mnt/recovery/rabs
+```
+
+The `rch.rabs-backup-inspection.v2` report gives `blobs_verified: true`
+and a count in `pinned_objects_verified` when every object reachable from
+the newest index's unreleased pins has at least one durable, unquarantined
+copy with the recorded logical size and digest. The count includes pack
+backings. The check covers raw objects, indexed pack members, deflate
+streams and bundle roots. For each publication it checks the canonical
+manifest, descriptor, epochs, semantic digest, bundle root and the edges
+to the outputs and winning evidence. The transcript must match the
+observable result digest. If its lookup record is absent, the inspector
+checks the publication's original children for that digest and counts the
+case in `publications_without_transcript_index`. It never creates a lookup
+record. A conflicting record stops the check. The report does not certify
+every replica, unpinned data, or the authenticity of provenance claims.
+
+An empty pin set, missing publication binding, quarantined object or
+absence of a usable copy stops the check. Symlinks and hard links cannot
+serve as copies. Inspection accepts up to 256 locations per object and
+128 MiB per representation and decoded object, with a 16 MiB manifest
+limit. On failure, preserve the original evidence and check another
+offline copy against the same receipt. Repeating the check creates no
+repair records and releases no holds.
+
+Both reports keep `serving_authorized: false`. Inspection cannot see
+commitments made after the last backup or prove exclusive control of a
+signing identity. No credentials are copied or rotated.
 
 Do not install an older index over `meta.sqlite`. It can pass the integrity
 check while missing a later publication or quarantine. A local mount lock

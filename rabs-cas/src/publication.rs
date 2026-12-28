@@ -64,6 +64,9 @@ pub const AUTHORITY_DIGEST_DOMAIN: &str = rabs_key::typed_digest::DOMAIN_COORDIN
 pub const SEMANTIC_PROJECTION_DOMAIN: &str = "rabs.semantic-result-projection.sha256.v1";
 /// Domain separator for the v1 observable result projection.
 pub const OBSERVABLE_PROJECTION_DOMAIN: &str = "rabs.observable-result-projection.sha256.v1";
+/// Decision receipt indexing the canonical compiler transcript for replay.
+/// The committed observable digest binds its identity.
+pub const LIVE_TRANSCRIPT_RECEIPT: &str = "rabs-live-transcript-v1";
 
 /// Serving disposition for observable-only divergence (H026): ordinary
 /// replay is disabled (any disposition other than `"servable"` refuses
@@ -197,9 +200,18 @@ pub fn observable_result_digest_v1(
     manifest: &CanonicalActionResultManifest,
     canonical_observations: &TypedDigest,
 ) -> TypedDigest {
+    observable_from_semantic_v1(&semantic_result_digest_v1(manifest), canonical_observations)
+}
+
+// Recovery may need to try several pinned observations. Hash the output
+// map just once, after proving it matches the declared semantic projection.
+pub(crate) fn observable_from_semantic_v1(
+    semantic: &TypedDigest,
+    canonical_observations: &TypedDigest,
+) -> TypedDigest {
     let mut framing = Framing::new(OBSERVABLE_PROJECTION_DOMAIN);
     framing
-        .digest_field(&semantic_result_digest_v1(manifest))
+        .digest_field(semantic)
         .digest_field(canonical_observations);
     framing.finish(OBSERVABLE_PROJECTION_DOMAIN)
 }

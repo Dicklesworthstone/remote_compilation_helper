@@ -46,6 +46,7 @@ use rabs_cas::compression_policy::{CpuPressure, MIN_COMPRESS_BYTES, ObjectClass}
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::manifest_codec::encode_manifest_v1;
 use rabs_cas::metadata_store::{ActionEntryRow, RabsMetadataStore, SqlValue, digest_key};
+pub use rabs_cas::publication::LIVE_TRANSCRIPT_RECEIPT;
 use rabs_cas::publication::{
     OfferPreparedActionResult, PublicationOutcome, observable_result_digest_v1,
 };
@@ -87,10 +88,6 @@ mod output_capture;
 pub(crate) mod shared_work;
 use capture_pins::CapturePins;
 
-/// Decision-receipt kind binding an action key to its canonical
-/// transcript object. The binding is verified against the committed
-/// observable digest on every read; it is an index, never authority.
-pub const LIVE_TRANSCRIPT_RECEIPT: &str = "rabs-live-transcript-v1";
 /// Execution lease for one local compile (a duration on the coordinator
 /// clock). Dependency compiles are minutes at worst.
 const LOCAL_LEASE_TTL_MS: u64 = 4 * 60 * 60 * 1000;

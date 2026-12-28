@@ -70,6 +70,9 @@ pub enum BackupAction {
         /// Database digest from the saved backup receipt
         #[arg(long, value_name = "HEX")]
         database_sha256: String,
+        /// Also check pinned objects under a separate absolute directory containing blobs/
+        #[arg(long, value_name = "DIR")]
+        replica_root: Option<PathBuf>,
     },
 }
 
@@ -157,6 +160,30 @@ struct InspectionReceipt {
     operator_resets: usize,
     serving_authorized: bool,
     blobs_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_objects_verified: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publications_without_transcript_index: Option<usize>,
+}
+
+// Require the stream terminator, exact input consumption and exact logical
+// size. A truncated stream can still yield all of the expected output.
+fn decode_replica_deflate(input: &[u8], size: usize) -> Option<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut decoder = Decompress::new(false);
+    let mut output = vec![0; size.checked_add(1)?];
+    let status = decoder
+        .decompress(input, &mut output, FlushDecompress::Finish)
+        .ok()?;
+    if status != Status::StreamEnd
+        || decoder.total_in() != input.len() as u64
+        || decoder.total_out() != size as u64
+    {
+        return None;
+    }
+    output.truncate(size);
+    Some(output)
 }
 
 #[derive(Debug, Serialize)]
@@ -223,7 +250,7 @@ fn failed(directory: &Path, error: &BackupError) -> ApiError {
             "Verify an older generation with --generation, and run rch rabs doctor on the store"
         }
         BackupError::RecoveryRefused(_) => {
-            "Keep the store offline and compare the retained generations with the independent backup records"
+            "Keep the store offline. Compare the retained generations with independent records and check the separate payload copy if supplied"
         }
         BackupError::OtherSchema { .. } => "Verify it with the rch version that made it",
         BackupError::UnknownGeneration(_) => "List the generations with rch rabs backup status",
@@ -318,6 +345,7 @@ pub fn run(action: BackupAction, ctx: &OutputContext) -> anyhow::Result<()> {
             source_root,
             cluster_id,
             database_sha256,
+            replica_root,
         } => {
             let expected = metadata_backup::RecoveryExpectation {
                 generation,
@@ -325,16 +353,31 @@ pub fn run(action: BackupAction, ctx: &OutputContext) -> anyhow::Result<()> {
                 cluster_id: &cluster_id,
                 database_sha256: &database_sha256,
             };
-            let result = metadata_backup::inspect_recovery(&dir, expected, &|| false)
+            let replica = replica_root
+                .as_deref()
+                .map(|root| metadata_backup::RecoveryReplica {
+                    root,
+                    decode_deflate: decode_replica_deflate,
+                });
+            let result = metadata_backup::inspect_recovery(&dir, expected, replica, &|| false)
                 .map_err(|error| failed(&dir, &error))?;
             let receipt = InspectionReceipt {
-                schema: "rch.rabs-backup-inspection.v1",
+                schema: if result.replica.is_some() {
+                    "rch.rabs-backup-inspection.v2"
+                } else {
+                    "rch.rabs-backup-inspection.v1"
+                },
                 backup: BackupDto::new(&dir, result.manifest),
                 generations_checked: result.generations_checked,
                 peer_fences: result.peer_fences,
                 operator_resets: result.operator_resets,
                 serving_authorized: false,
-                blobs_verified: false,
+                blobs_verified: result.replica.is_some(),
+                pinned_objects_verified: result.replica.as_ref().map(|r| r.pinned_objects_verified),
+                publications_without_transcript_index: result
+                    .replica
+                    .as_ref()
+                    .map(|r| r.publications_without_transcript_index),
             };
             if machine {
                 ctx.json(&ApiResponse::ok("rabs backup inspect", &receipt))?;
@@ -344,7 +387,21 @@ pub fn run(action: BackupAction, ctx: &OutputContext) -> anyhow::Result<()> {
                     "  checked {} generations, {} peer fences and {} operator resets",
                     receipt.generations_checked, receipt.peer_fences, receipt.operator_resets,
                 );
-                println!("  Keep offline. Blobs and exclusive authority remain unverified.");
+                if let Some(copy) = result.replica {
+                    println!(
+                        "  verified {} objects reachable from live pins",
+                        copy.pinned_objects_verified
+                    );
+                    if copy.publications_without_transcript_index > 0 {
+                        println!(
+                            "  {} publications lack a transcript index",
+                            copy.publications_without_transcript_index
+                        );
+                    }
+                    println!("  Keep offline. Exclusive authority remains unverified.");
+                } else {
+                    println!("  Keep offline. Blobs and exclusive authority remain unverified.");
+                }
             }
         }
     }
@@ -422,19 +479,27 @@ mod tests {
 
     #[test]
     fn backup_inspect_checks_external_evidence_without_opening_the_source() {
+        use flate2::{Compression, write::DeflateEncoder};
+        use rabs_cas::blob_store::{
+            BlobStoreLayout, DEFLATE_PROFILE_V1, DurabilityPolicy, PutOutcome,
+            put_encoded_representation,
+        };
+        use rabs_cas::digest_set::digest_set;
         use rabs_cas::metadata_store::{AuthorityRow, RabsMetadataStore};
         use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
+        use std::io::Write as _;
 
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let root = base.join("cas");
         let dir = base.join("backups");
+        let replica = base.join("offline");
         let directory = dir.to_str().unwrap();
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&root)
             .unwrap();
-        {
+        let payload = {
             let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
             let mut store = SqlMetadataStore::open(engine).unwrap();
             let authority = CoordinatorAuthority {
@@ -452,13 +517,45 @@ mod tests {
                     acquired_seq: 1,
                 })
                 .unwrap();
-        }
+            let layout = BlobStoreLayout::open(&root.join("blobs")).unwrap();
+            let logical = b"contents of a compressed object".repeat(256);
+            let id = digest_set(&logical, Default::default(), None)
+                .unwrap()
+                .atp_content_id;
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&logical).unwrap();
+            let encoded = encoder.finish().unwrap();
+            let decode = |bytes: &[u8]| {
+                decode_replica_deflate(bytes, logical.len())
+                    .ok_or_else(|| String::from("invalid stream"))
+            };
+            assert!(decode(&encoded[..encoded.len() - 1]).is_err());
+            assert!(decode(&[&encoded[..], b"x"].concat()).is_err());
+            assert!(decode_replica_deflate(&encoded, logical.len() - 1).is_none());
+            let (_, PutOutcome::Stored { path }) = put_encoded_representation(
+                &layout,
+                &mut store,
+                &id,
+                DEFLATE_PROFILE_V1,
+                &mut encoded.as_slice(),
+                &decode,
+                Default::default(),
+                DurabilityPolicy::FULL,
+            )
+            .unwrap() else {
+                panic!("expected a new compressed object")
+            };
+            store
+                .create_pin(1, &id, "operator", "manual", None, None, true, "retain")
+                .unwrap();
+            replica.join(Path::new(&path).strip_prefix(&root).unwrap())
+        };
         let source = root.to_str().unwrap();
         let created = invoke(&["create", "--dir", directory, "--cas-root", source]).unwrap();
         let saved = &created["data"]["backup"];
-        std::fs::rename(&root, base.join("offline")).unwrap();
-        let inspect = |digest: &str| {
-            invoke(&[
+        std::fs::rename(&root, &replica).unwrap();
+        let inspect = |digest: &str, copy: Option<&Path>| {
+            let mut args = vec![
                 "inspect",
                 "--dir",
                 directory,
@@ -470,9 +567,14 @@ mod tests {
                 "local",
                 "--database-sha256",
                 digest,
-            ])
+            ];
+            if let Some(copy) = copy {
+                args.extend(["--replica-root", copy.to_str().unwrap()]);
+            }
+            invoke(&args)
         };
-        let result = inspect(saved["database_sha256"].as_str().unwrap()).unwrap();
+        let digest = saved["database_sha256"].as_str().unwrap();
+        let result = inspect(digest, None).unwrap();
         assert_eq!(result["command"], "rabs backup inspect");
         let data = &result["data"];
         assert_eq!(data["schema"], "rch.rabs-backup-inspection.v1");
@@ -480,10 +582,24 @@ mod tests {
         assert_eq!(data["generations_checked"], 1);
         assert_eq!(data["serving_authorized"], false);
         assert_eq!(data["blobs_verified"], false);
+        assert!(data.get("pinned_objects_verified").is_none());
         assert_eq!(
-            code(&inspect(&"0".repeat(64)).unwrap_err()),
+            code(&inspect(&"0".repeat(64), None).unwrap_err()),
             "recovery-refused"
         );
+        let checked = inspect(digest, Some(&replica)).unwrap();
+        let data = &checked["data"];
+        assert_eq!(data["schema"], "rch.rabs-backup-inspection.v2");
+        assert_eq!(data["serving_authorized"], false);
+        assert_eq!(data["blobs_verified"], true);
+        assert_eq!(data["pinned_objects_verified"], 1);
+        assert_eq!(data["publications_without_transcript_index"], 0);
+        std::fs::rename(&payload, base.join("intact")).unwrap();
+        std::fs::write(&payload, b"wrong bytes").unwrap();
+        let error = inspect(digest, Some(&replica)).unwrap_err();
+        assert_eq!(code(&error), "recovery-refused");
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        assert!(inspect(digest, None).is_ok());
         assert!(!root.exists());
         assert!(
             crate::Cli::try_parse_from(["rch", "rabs", "backup", "inspect", "--dir", directory])

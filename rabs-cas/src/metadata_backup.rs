@@ -34,6 +34,7 @@ use sha2::{Digest as _, Sha256};
 use crate::action_inspection::{immutable_connection, inspection_connection};
 use crate::metadata_store::{
     RabsMetadataStore, RusqliteEngine, SCHEMA_VERSION, SqlMetadataStore, SqlValue, StoreError,
+    digest_key,
 };
 use crate::startup_reconciliation::{LockedFile, authoritative_incompleteness};
 
@@ -117,6 +118,14 @@ pub struct RecoveryExpectation<'a> {
     pub database_sha256: &'a str,
 }
 
+/// Separate offline copy of the CAS payload tree. Compression belongs to
+/// the client. The store always recomputes logical identity after decoding.
+pub struct RecoveryReplica<'a> {
+    pub root: &'a Path,
+    /// Decode exactly one complete deflate stream of the given logical size.
+    pub decode_deflate: fn(&[u8], usize) -> Option<Vec<u8>>,
+}
+
 /// Evidence for offline inspection only. No writer has been fenced.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecoveryInspection {
@@ -124,6 +133,16 @@ pub struct RecoveryInspection {
     pub generations_checked: usize,
     pub peer_fences: usize,
     pub operator_resets: usize,
+    /// None means the operator supplied no replica.
+    pub replica: Option<ReplicaInspection>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplicaInspection {
+    /// Distinct objects reachable from unreleased pins in the newest image.
+    pub pinned_objects_verified: usize,
+    /// These observations were verified by digest alone. No index was repaired.
+    pub publications_without_transcript_index: usize,
 }
 
 /// A generation directory as found on disk.
@@ -635,6 +654,7 @@ fn verify_manifest(
 pub fn inspect_recovery(
     directory: &Path,
     expected: RecoveryExpectation<'_>,
+    replica: Option<RecoveryReplica<'_>>,
     cancelled: Cancelled<'_>,
 ) -> Result<RecoveryInspection, BackupError> {
     use BackupError::RecoveryRefused;
@@ -700,12 +720,380 @@ pub fn inspect_recovery(
         fences.advance(&database, cancelled)?;
         previous = Some(manifest);
     }
+    let manifest = previous.ok_or(RecoveryRefused("no backup is present"))?;
+    let replica = replica
+        .map(|copy| copy.verify(directory, &manifest, cancelled))
+        .transpose()?;
     Ok(RecoveryInspection {
-        manifest: previous.ok_or(RecoveryRefused("no backup is present"))?,
+        manifest,
         generations_checked,
         peer_fences: fences.peers.len(),
         operator_resets: fences.resets.len(),
+        replica,
     })
+}
+
+impl RecoveryReplica<'_> {
+    fn verify(
+        &self,
+        directory: &Path,
+        manifest: &BackupManifest,
+        cancelled: Cancelled<'_>,
+    ) -> Result<ReplicaInspection, BackupError> {
+        use BackupError::RecoveryRefused;
+        use SqlValue::Text;
+
+        let source = Path::new(&manifest.source_root);
+        let invalid = RecoveryRefused("use a separate absolute offline replica root");
+        let backups = directory.canonicalize().map_err(|_| invalid.clone())?;
+        if !self.root.is_absolute()
+            || [source, backups.as_path()]
+                .into_iter()
+                .any(|other| self.root.starts_with(other) || other.starts_with(self.root))
+            || self.root.canonicalize().as_deref().ok() != Some(self.root)
+        {
+            return Err(invalid);
+        }
+        let database = generation_path(directory, manifest.generation).join(BACKUP_DATABASE);
+        let unreadable = |_| RecoveryRefused("the pin graph cannot be read");
+        let mut store = SqlMetadataStore::open_sealed(&database).map_err(unreadable)?;
+        // A non-boolean release flag would silently remove a pin from the
+        // traversal. SQLite's text substr also stops at embedded NULs, so
+        // refuse those before a bounded stat could shorten a held locator.
+        if !store
+            .query(
+                "SELECT 1 WHERE EXISTS(SELECT 1 FROM pins WHERE released NOT IN (0, 1)) \
+                 OR EXISTS(SELECT 1 FROM object_locations WHERE instr(store_path, char(0)) \
+                 OR instr(encoding, char(0)))",
+                &[],
+            )
+            .map_err(unreadable)?
+            .is_empty()
+        {
+            return Err(RecoveryRefused("a pin or locator is malformed"));
+        }
+        // On a sealed store this is a read-only traversal. It includes the
+        // implicit edge from every packed member to its backing object.
+        let graph = store.gc_snapshot(0).map_err(unreadable)?;
+        if graph.pinned_roots.is_empty() {
+            return Err(RecoveryRefused("there are no live pins to verify"));
+        }
+        let mut publications = BTreeMap::new();
+        let rows = store
+            .query(
+                "SELECT i.root_key, p.action_key FROM action_publications p \
+                 JOIN pins i ON i.id_hex = p.pin_hex",
+                &[],
+            )
+            .map_err(unreadable)?;
+        for row in &rows {
+            let [Text(root), Text(action)] = row.as_slice() else {
+                return Err(RecoveryRefused("a publication pin is malformed"));
+            };
+            if store.publication_bindings(action).map_err(unreadable)?
+                != (crate::metadata_store::PublicationPinState::Live, true)
+                || publications
+                    .insert(root.as_str(), action.as_str())
+                    .is_some()
+            {
+                return Err(RecoveryRefused(
+                    "a publication lacks a unique live pin and winner",
+                ));
+            }
+        }
+        if publications.len() as u64 != manifest.facts.publications {
+            return Err(RecoveryRefused("a publication has no pin"));
+        }
+        let mut publications_without_transcript_index = 0;
+        for key in &graph.reachable_from_pins {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            let bytes = self.read_object(&mut store, source, key, cancelled)?;
+            if let Some(action) = publications.remove(key.as_str())
+                && !check_published_manifest(store.connection(), action, key, &bytes)?
+            {
+                publications_without_transcript_index += 1;
+            }
+        }
+        if !publications.is_empty() {
+            return Err(RecoveryRefused("a publication is unreachable"));
+        }
+        Ok(ReplicaInspection {
+            pinned_objects_verified: graph.reachable_from_pins.len(),
+            publications_without_transcript_index,
+        })
+    }
+
+    fn read_object(
+        &self,
+        store: &mut SqlMetadataStore<RusqliteEngine>,
+        source: &Path,
+        key: &str,
+        cancelled: Cancelled<'_>,
+    ) -> Result<Vec<u8>, BackupError> {
+        use crate::digest_set::{ATP_OBJECT_CONTENT_DOMAIN, DigestRequest, digest_set};
+        use crate::object_verification::{MAX_REPLICAS, stat_in_domain};
+        use BackupError::RecoveryRefused;
+        use rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT;
+
+        let bundle = crate::materialization::is_bundle_root_key(key);
+        let domain = if bundle {
+            DOMAIN_ARTIFACT_BUNDLE_ROOT
+        } else {
+            ATP_OBJECT_CONTENT_DOMAIN
+        };
+        let stat = stat_in_domain(store, key, domain, MAX_REPLICAS)
+            .map_err(|_| RecoveryRefused("invalid pinned object metadata"))?;
+        let size = stat
+            .logical_size
+            .ok_or(RecoveryRefused("a pinned object has no index row"))?;
+        if stat.logical_quarantined {
+            return Err(RecoveryRefused("a pinned object is quarantined"));
+        }
+        if size > MAX_REPLICA_BYTES || stat.replicas_truncated {
+            return Err(RecoveryRefused("a pinned object exceeds inspection limits"));
+        }
+        let mut reason = "a pinned object has no durable, unquarantined location";
+        for location in stat.replicas.iter().filter(|l| l.durable && !l.quarantined) {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            let bytes = match self.read_location(store.connection(), source, key, location, size) {
+                Ok(bytes) => bytes,
+                Err(problem) => {
+                    reason = problem;
+                    continue;
+                }
+            };
+            let digest = if bundle {
+                rabs_key::typed_digest::compute(domain, &bytes)
+            } else {
+                digest_set(&bytes, DigestRequest::default(), None)
+                    .map_err(|_| RecoveryRefused("cannot hash a pinned object"))?
+                    .atp_content_id
+            };
+            if bytes.len() as u64 == size && digest_key(&digest) == key {
+                return Ok(bytes);
+            }
+            reason = "a pinned object's logical size or digest differs";
+        }
+        Err(RecoveryRefused(reason))
+    }
+
+    fn read_location(
+        &self,
+        conn: &Connection,
+        source: &Path,
+        key: &str,
+        location: &crate::object_verification::ReplicaStat,
+        size: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        use crate::blob_store::{DEFLATE_PROFILE_V1, RAW_PROFILE_V1};
+        use crate::object_verification::{VerifyOutcome, read_recovery_payload};
+
+        let invalid = "invalid offline payload locator";
+        let encoding = location.encoding_profile.as_str();
+        let locator = location.store_path.as_str();
+        let (path, offset) = if encoding == crate::pack::PACK_PROFILE_V1 {
+            let (path, offset) = crate::pack::parse_member_location(locator).ok_or(invalid)?;
+            if locator != format!("{path}#{offset}") {
+                return Err(invalid);
+            }
+            let backing: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM object_locations WHERE store_path = ?1 \
+                     AND encoding = ?2 AND durable = 1 AND quarantined = 0 AND NOT EXISTS \
+                     (SELECT 1 FROM quarantines WHERE scope = 'location' AND subject = ?1))",
+                    [path, RAW_PROFILE_V1],
+                    |row| row.get(0),
+                )
+                .map_err(|_| invalid)?;
+            if !backing {
+                return Err("a pack lacks a durable, unquarantined backing");
+            }
+            (path, Some(offset))
+        } else {
+            (locator, None)
+        };
+        // Never canonicalize or open a locator from the lost store. Accept
+        // only the two payload subtrees and reject aliases of a held row.
+        let original = Path::new(path);
+        let relative = original.strip_prefix(source).map_err(|_| invalid)?;
+        let normalized: PathBuf = relative.components().collect();
+        if normalized
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || source.join(&normalized).as_os_str() != original.as_os_str()
+        {
+            return Err(invalid);
+        }
+        if crate::materialization::is_bundle_root_key(key) {
+            if !matches!(encoding, "artifact-bundle-root-v1" | "rabs-bundle-root-v1")
+                || !normalized.starts_with("blobs/bundle-roots")
+            {
+                return Err(invalid);
+            }
+        } else if !matches!(
+            encoding,
+            RAW_PROFILE_V1 | DEFLATE_PROFILE_V1 | crate::pack::PACK_PROFILE_V1
+        ) || !normalized.starts_with("blobs/objects")
+        {
+            return Err(invalid);
+        }
+        let bytes = read_recovery_payload(
+            &self.root.join(normalized),
+            key,
+            encoding,
+            offset,
+            MAX_REPLICA_BYTES,
+        )
+        .map_err(|outcome| match outcome {
+            VerifyOutcome::Missing => "a pinned payload is missing",
+            VerifyOutcome::Corrupt => "a pinned representation or pack is corrupt",
+            VerifyOutcome::BudgetExhausted => "a pinned payload exceeds inspection limits",
+            _ => "a pinned payload is unsafe, unreadable or changed",
+        })?;
+        if encoding == DEFLATE_PROFILE_V1 {
+            (self.decode_deflate)(&bytes, size as usize).ok_or("a deflate payload is invalid")
+        } else {
+            Ok(bytes)
+        }
+    }
+}
+
+// Bound both the encoded input and its decoded allocation, one object at a time.
+const MAX_REPLICA_BYTES: u64 = 128 << 20;
+
+// Walking the recorded graph alone would miss a lost edge. Reconstruct the
+// required output edges from the bytes and the winner from the publication.
+// Returns whether the optional transcript index was present.
+fn check_published_manifest(
+    conn: &Connection,
+    action: &str,
+    key: &str,
+    bytes: &[u8],
+) -> Result<bool, BackupError> {
+    use crate::manifest_codec::{decode_manifest_v1, encode_manifest_v1};
+    use BackupError::RecoveryRefused;
+    use rabs_protocol::result_identity::ResultKind;
+
+    let invalid = || RecoveryRefused("a publication manifest is invalid or mismatched");
+    // Same upper bound as the coordinator's live manifest reader.
+    if bytes.len() > 16 << 20 {
+        return Err(invalid());
+    }
+    let manifest = decode_manifest_v1(bytes).map_err(|_| invalid())?;
+    if digest_key(&manifest.action_key) != action
+        || rabs_key::logical_output_map::verify_manifest_bundle_root(&manifest).is_err()
+        || crate::publication::semantic_result_digest_v1(&manifest)
+            != manifest.semantic_result_digest
+        || encode_manifest_v1(&manifest) != bytes
+    {
+        return Err(invalid());
+    }
+    let kind = match manifest.result_kind {
+        ResultKind::Success => "success",
+        ResultKind::DeterministicFailure => "deterministic-failure",
+    };
+    let descriptor = &manifest.canonical_descriptor_digest;
+    let binding = "SELECT EXISTS(SELECT 1 FROM action_publications p \
+         JOIN action_entries a ON p.action_key = a.key \
+         JOIN action_evidence_index e ON e.action_key = p.action_key \
+           AND e.generation_hex = p.winner_generation_hex AND e.attempt_hex = p.winner_attempt_hex \
+         JOIN object_edges g ON g.parent_key = e.manifest_key AND g.kind = 'action-publication' \
+           AND g.child_key = e.evidence_domain || ':' || lower(hex(e.evidence_bytes)) \
+         WHERE p.action_key = ?1 AND e.manifest_key = ?2 AND p.result_kind = ?3 \
+           AND p.descriptor_algo = 'sha256-v1' AND p.descriptor_domain = ?4 AND p.descriptor_bytes = ?5 \
+           AND a.key_epoch = ?6 AND a.projection_epoch = ?7 AND p.manifest_algo = 'sha256-v1' \
+           AND e.evidence_algo = 'sha256-v1' AND e.evidence_domain = ?8)";
+    let params = rusqlite::params![
+        action,
+        key,
+        kind,
+        descriptor.domain,
+        &descriptor.bytes[..],
+        manifest.key_epoch,
+        manifest.projection_epoch,
+        crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+    ];
+    let bound: bool = conn
+        .query_row(binding, params, |row| row.get(0))
+        .map_err(|_| invalid())?;
+    if !bound {
+        return Err(RecoveryRefused(
+            "a publication lacks its descriptor or winner evidence edge",
+        ));
+    }
+    let mut edge = conn
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM object_edges WHERE parent_key = ?1 \
+             AND child_key = ?2 AND kind = 'action-publication')",
+        )
+        .map_err(|_| invalid())?;
+    for object in manifest
+        .artifact_bundle_root
+        .iter()
+        .chain(manifest.logical_outputs.iter().map(|output| &output.object))
+    {
+        let found: bool = edge
+            .query_row([key, &digest_key(&object.0)], |row| row.get(0))
+            .map_err(|_| invalid())?;
+        if !found {
+            return Err(RecoveryRefused(
+                "a publication lacks a required output edge",
+            ));
+        }
+    }
+    check_transcript(conn, key, &manifest)
+}
+
+fn check_transcript(
+    conn: &Connection,
+    key: &str,
+    manifest: &rabs_protocol::result_identity::CanonicalActionResultManifest,
+) -> Result<bool, BackupError> {
+    use crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
+    use crate::publication::{LIVE_TRANSCRIPT_RECEIPT, observable_from_semantic_v1};
+    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+    use rusqlite::OptionalExtension as _;
+
+    let invalid = |_| BackupError::RecoveryRefused("invalid transcript metadata");
+    let hint: Option<String> = conn
+        .query_row(
+            "SELECT decision FROM decision_receipts WHERE kind = ?1 AND subject = ?2 AND seq = 0",
+            [LIVE_TRANSCRIPT_RECEIPT, &digest_key(&manifest.action_key)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(invalid)?;
+    // The coordinator records this hint after the publication transaction.
+    // A crash in between can lose the index while retaining the transcript.
+    let mut candidates = conn
+        .prepare(
+            "SELECT o.bytes FROM object_edges g JOIN objects o ON o.key = g.child_key \
+             WHERE g.parent_key = ?1 AND g.kind = 'action-publication' AND o.domain = ?2 \
+             AND (?3 IS NULL OR g.child_key = ?3)",
+        )
+        .map_err(invalid)?;
+    let mut rows = candidates
+        .query(rusqlite::params![key, ATP_OBJECT_CONTENT_DOMAIN, hint])
+        .map_err(invalid)?;
+    while let Some(row) = rows.next().map_err(invalid)? {
+        let id = TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: ATP_OBJECT_CONTENT_DOMAIN,
+            bytes: row.get(0).map_err(invalid)?,
+        };
+        if observable_from_semantic_v1(&manifest.semantic_result_digest, &id)
+            == manifest.observable_result_digest
+        {
+            return Ok(hint.is_some());
+        }
+    }
+    Err(BackupError::RecoveryRefused(
+        "no pinned transcript matches the observable result",
+    ))
 }
 
 fn check_no_journal(folder: &Path) -> Result<(), BackupError> {
@@ -1925,6 +2313,305 @@ mod tests {
         }
     }
 
+    fn inspect_copy(
+        world: &World,
+        manifest: &BackupManifest,
+        root: &Path,
+    ) -> Result<RecoveryInspection, BackupError> {
+        let replica = RecoveryReplica {
+            root,
+            decode_deflate: |_, _| None,
+        };
+        inspect_recovery(
+            &world.backups,
+            expectation(manifest),
+            Some(replica),
+            &|| false,
+        )
+    }
+
+    fn object_id(bytes: &[u8]) -> TypedDigest {
+        crate::digest_set::digest_set(bytes, Default::default(), None)
+            .unwrap()
+            .atp_content_id
+    }
+
+    fn put_raw(world: &mut World, mut bytes: &[u8]) -> (TypedDigest, PathBuf) {
+        use crate::blob_store::{BlobStoreLayout, DurabilityPolicy, RAW_PROFILE_V1, put_if_absent};
+
+        let layout = BlobStoreLayout::open(&world.root.join("blobs")).unwrap();
+        let id = object_id(bytes);
+        put_if_absent(
+            &layout,
+            &mut world.store,
+            &id,
+            &mut bytes,
+            Default::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let path = layout.published_path(&id, RAW_PROFILE_V1, &id);
+        (id, path)
+    }
+
+    #[test]
+    fn replica_is_separate_and_checks_transitive_bytes_without_repairing_them() {
+        let mut world = World::new();
+        let replica = world.root.with_file_name("private-replica");
+        fs::create_dir(&replica).unwrap();
+        let (root, _) = put_raw(&mut world, b"root");
+        let (child, path) = put_raw(&mut world, b"child");
+        let empty = world.back_up(5).unwrap().manifest;
+        assert!(inspect_copy(&world, &empty, &replica).is_err());
+        world.store.add_object_edge(&root, &child, "child").unwrap();
+        world.store.add_object_edge(&child, &root, "cycle").unwrap();
+        world
+            .store
+            .create_pin(1, &root, "operator", "manual", None, None, true, "keep")
+            .unwrap();
+        let latest = world.back_up(5).unwrap().manifest;
+        for invalid in [&world.root, &world.backups, world.root.parent().unwrap()] {
+            assert!(inspect_copy(&world, &latest, invalid).is_err());
+        }
+        let inspect = || inspect_copy(&world, &latest, &replica);
+        // All bytes are present in the original. Never fall back to them.
+        let missing = inspect().unwrap_err().to_string();
+        assert!(missing.contains("payload is missing"), "{missing}");
+        assert!(!missing.contains("private-replica"));
+        let copied = replica.join(path.strip_prefix(&world.root).unwrap());
+        fs::rename(world.root.join("blobs"), replica.join("blobs")).unwrap();
+        let intact = inspect().unwrap();
+        assert_eq!(intact.replica.as_ref().unwrap().pinned_objects_verified, 2);
+        assert_eq!(inspect().unwrap(), intact);
+        let original = replica.join("original");
+        fs::rename(&copied, &original).unwrap();
+        symlink(&original, &copied).unwrap();
+        assert!(inspect().is_err());
+        fs::rename(&copied, replica.join("alias")).unwrap();
+        fs::hard_link(&original, &copied).unwrap();
+        assert!(inspect().is_err());
+        fs::rename(&copied, replica.join("link")).unwrap();
+        fs::write(&copied, b"chIld").unwrap();
+        let failure = inspect().unwrap_err().to_string();
+        assert!(failure.contains("logical size or digest"), "{failure}");
+        assert_eq!(fs::read(&copied).unwrap(), b"chIld");
+        assert_eq!(world.verify(None).unwrap(), latest);
+        assert!(!world.root.join("blobs").exists());
+    }
+
+    #[test]
+    fn replica_refuses_held_volatile_oversize_or_misdirected_locations() {
+        for (mutation, reason) in [
+            ("UPDATE pins SET released=2", "malformed"),
+            (
+                "UPDATE object_locations SET store_path=store_path||char(0)||'suffix'",
+                "malformed",
+            ),
+            ("UPDATE object_locations SET durable=0", "no durable"),
+            ("UPDATE object_locations SET quarantined=1", "no durable"),
+            ("UPDATE objects SET logical_size=1", "logical size"),
+            ("UPDATE objects SET logical_size=134217729", "limits"),
+            (
+                "UPDATE object_locations SET store_path='/elsewhere'",
+                "locator",
+            ),
+            ("UPDATE object_locations SET encoding='unknown'", "locator"),
+            ("logical-object", "is quarantined"),
+            ("location", "no durable"),
+        ] {
+            use crate::metadata_store::QuarantineScope;
+
+            let mut world = World::new();
+            let (id, path) = put_raw(&mut world, b"object");
+            world
+                .store
+                .create_pin(9, &id, "operator", "manual", None, None, true, "retain")
+                .unwrap();
+            match mutation {
+                "logical-object" => world
+                    .store
+                    .add_quarantine(QuarantineScope::LogicalObject, &digest_key(&id), "hold")
+                    .unwrap(),
+                "location" => world
+                    .store
+                    .add_quarantine(QuarantineScope::Location, path.to_str().unwrap(), "hold")
+                    .unwrap(),
+                sql => world.writer().execute_batch(sql).unwrap(),
+            }
+            let replica = world.root.with_file_name("replica");
+            fs::create_dir(&replica).unwrap();
+            fs::rename(world.root.join("blobs"), replica.join("blobs")).unwrap();
+            let latest = world.back_up(1).unwrap().manifest;
+            let failure = inspect_copy(&world, &latest, &replica).unwrap_err();
+            assert!(
+                failure.to_string().contains(reason),
+                "{mutation}: {failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn replica_checks_the_publication_even_if_other_pins_keep_its_outputs_alive() {
+        use crate::blob_store::{BlobStoreLayout, DurabilityPolicy, put_packed_members};
+        use crate::manifest_codec::encode_manifest_v1;
+        use crate::metadata_store::{PublicationRow, ResultKindTag};
+        use crate::publication::{observable_result_digest_v1, semantic_result_digest_v1};
+        use rabs_key::logical_output_map::{bundle_root_bytes, compute_bundle_root};
+        use rabs_key::typed_digest::{DOMAIN_ACTION_KEY, DOMAIN_DESCRIPTOR};
+        use rabs_protocol::raw_bytes::RawBytes;
+        use rabs_protocol::result_identity::{
+            CanonicalActionResultManifest, LogicalOutput, ObjectId, OutputRole, ResultKind,
+        };
+
+        let mut world = World::new();
+        let action = digest(DOMAIN_ACTION_KEY, 7);
+        let owner = authority(1, 1).digest;
+        world
+            .store
+            .upsert_action_entry(&ActionEntryRow {
+                action_key: action.clone(),
+                key_epoch: 2,
+                projection_epoch: 3,
+            })
+            .unwrap();
+        world.store.create_generation(&owner, 11, &action).unwrap();
+        world.store.record_attempt(20, 11, "w", 1).unwrap();
+        let layout = BlobStoreLayout::open(&world.root.join("blobs")).unwrap();
+        let output = object_id(b"packed");
+        let pack = put_packed_members(
+            &layout,
+            &mut world.store,
+            &[(output.clone(), b"packed")],
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        world
+            .store
+            .create_pin(1, &output, "test", "manual", None, None, true, "retain")
+            .unwrap();
+        let outputs = vec![LogicalOutput {
+            role: OutputRole::Materializable,
+            virtual_path: RawBytes::new(b"lib.rlib".to_vec()),
+            object: ObjectId(output.clone()),
+        }];
+        let bundle = compute_bundle_root(&outputs).unwrap();
+        let bytes = bundle_root_bytes(&outputs).unwrap();
+        let directory = layout.root().join("bundle-roots");
+        fs::create_dir(&directory).unwrap();
+        let encoding = "artifact-bundle-root-v1";
+        let hex = rabs_protocol::raw_bytes::encode_hex(&bundle.0.bytes);
+        let path = directory.join(format!("{hex}.{encoding}"));
+        fs::write(&path, &bytes).unwrap();
+        world
+            .store
+            .record_object_location(
+                &bundle.0,
+                bytes.len() as u64,
+                path.to_str().unwrap(),
+                None,
+                encoding,
+                true,
+            )
+            .unwrap();
+        let (evidence, _) = put_raw(&mut world, b"evidence");
+        let (transcript, _) = put_raw(&mut world, b"diagnostic transcript");
+        let mut result = CanonicalActionResultManifest {
+            action_key: action.clone(),
+            canonical_descriptor_digest: digest(DOMAIN_DESCRIPTOR, 8),
+            key_epoch: 2,
+            projection_epoch: 3,
+            result_kind: ResultKind::Success,
+            artifact_bundle_root: Some(bundle.clone()),
+            logical_outputs: outputs,
+            semantic_result_digest: evidence.clone(),
+            observable_result_digest: evidence.clone(),
+        };
+        result.semantic_result_digest = semantic_result_digest_v1(&result);
+        result.observable_result_digest = observable_result_digest_v1(&result, &transcript);
+        let (manifest, _) = put_raw(&mut world, &encode_manifest_v1(&result));
+        world
+            .store
+            .commit_publication_with_closure(
+                &owner,
+                None,
+                &PublicationRow {
+                    action_key: action.clone(),
+                    descriptor_digest: result.canonical_descriptor_digest,
+                    manifest_digest: manifest,
+                    evidence_digest: evidence.clone(),
+                    winner_generation: 11,
+                    winner_attempt: 20,
+                    result_kind: ResultKindTag::Success,
+                    pin_id: 40,
+                    pin_owner: "coordinator".into(),
+                    provisional_ancestors: vec![],
+                },
+                &[
+                    bundle.0,
+                    output.clone(),
+                    evidence.clone(),
+                    transcript.clone(),
+                ],
+            )
+            .unwrap();
+        let replica = world.root.with_file_name("replica");
+        fs::create_dir(&replica).unwrap();
+        fs::rename(layout.root(), replica.join("blobs")).unwrap();
+        let good = world.back_up(5).unwrap().manifest;
+        let checked = inspect_copy(&world, &good, &replica).unwrap();
+        // Manifest, evidence, transcript, output, pack backing and typed bundle root.
+        assert_eq!(
+            checked.replica,
+            Some(ReplicaInspection {
+                pinned_objects_verified: 6,
+                publications_without_transcript_index: 1,
+            })
+        );
+        let backing = replica.join(
+            Path::new(&pack.pack_path)
+                .strip_prefix(&world.root)
+                .unwrap(),
+        );
+        let missing = replica.join("missing");
+        fs::rename(&backing, &missing).unwrap();
+        assert!(inspect_copy(&world, &good, &replica).is_err());
+        fs::rename(&missing, &backing).unwrap();
+        assert_eq!(inspect_copy(&world, &good, &replica).unwrap(), checked);
+
+        world
+            .store
+            .record_decision_receipt(
+                crate::publication::LIVE_TRANSCRIPT_RECEIPT,
+                &digest_key(&action),
+                0,
+                &digest_key(&transcript),
+                "replay",
+            )
+            .unwrap();
+        let indexed = world.back_up(5).unwrap().manifest;
+        let checked = inspect_copy(&world, &indexed, &replica).unwrap();
+        let report = checked.replica.unwrap();
+        assert_eq!(report.publications_without_transcript_index, 0);
+        for (child, reason) in [
+            (transcript, "observable result"),
+            (output, "output edge"),
+            (evidence, "winner evidence edge"),
+        ] {
+            // A later attempt's edge cannot vouch for the original publication.
+            world
+                .writer()
+                .execute(
+                    "UPDATE object_edges SET kind = 'action-evidence' WHERE child_key = ?1",
+                    [digest_key(&child)],
+                )
+                .unwrap();
+            let damaged = world.back_up(5).unwrap().manifest;
+            assert_eq!(world.verify(None).unwrap(), damaged);
+            let failure = inspect_copy(&world, &damaged, &replica).unwrap_err();
+            assert!(failure.to_string().contains(reason), "{failure}");
+        }
+    }
+
     #[test]
     fn recovery_inspection_binds_the_newest_copy_and_preserves_every_generation() {
         let mut world = World::new();
@@ -1942,7 +2629,7 @@ mod tests {
             .unwrap();
         commit(&world.writer(), 1);
         let latest = world.back_up(3).unwrap().manifest;
-        let inspect = |expected| inspect_recovery(&world.backups, expected, &|| false);
+        let inspect = |expected| inspect_recovery(&world.backups, expected, None, &|| false);
         let before = world.names();
         for _ in 0..2 {
             let report = inspect(expectation(&latest)).unwrap();
@@ -1972,7 +2659,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            inspect_recovery(&world.backups, expectation(&latest), &|| true),
+            inspect_recovery(&world.backups, expectation(&latest), None, &|| true),
             Err(BackupError::Cancelled)
         );
         let locked = File::open(&world.backups).unwrap();
@@ -2024,7 +2711,8 @@ mod tests {
                 .set_serving_disposition_key(key, disposition)
                 .unwrap();
             let latest = world.back_up(2).unwrap().manifest;
-            let report = inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap();
+            let report =
+                inspect_recovery(&world.backups, expectation(&latest), None, &|| false).unwrap();
             assert_eq!(report.generations_checked, 2);
         }
         assert_eq!(world.listed(), (vec![4, 5], vec![]));
@@ -2144,8 +2832,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(world.verify(Some(2)).unwrap(), latest);
-            let error =
-                inspect_recovery(&world.backups, expectation(&latest), &|| false).unwrap_err();
+            let error = inspect_recovery(&world.backups, expectation(&latest), None, &|| false)
+                .unwrap_err();
             assert_eq!(error.code(), "recovery-refused");
             assert!(error.to_string().contains(reason), "{mutation}: {error}");
             assert!(!error.to_string().contains("private-"));
@@ -2165,11 +2853,11 @@ mod tests {
         let elsewhere = world.temp.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         symlink(&folder, generation_path(&elsewhere, 1)).unwrap();
-        assert!(inspect_recovery(&elsewhere, expectation(&manifest), &|| false).is_err());
+        assert!(inspect_recovery(&elsewhere, expectation(&manifest), None, &|| false).is_err());
         let wal = folder.join("meta.sqlite-wal");
         fs::write(&wal, b"preserve").unwrap();
         let error =
-            inspect_recovery(&world.backups, expectation(&manifest), &|| false).unwrap_err();
+            inspect_recovery(&world.backups, expectation(&manifest), None, &|| false).unwrap_err();
         assert!(error.to_string().contains("journal"));
         assert_eq!(fs::read(wal).unwrap(), b"preserve");
     }

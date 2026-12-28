@@ -201,6 +201,17 @@ pub fn stat_object(
     max_replicas: usize,
 ) -> Result<ObjectStatReport, VerifyError> {
     validate_object_key(object_key)?;
+    stat_in_domain(store, object_key, ATP_OBJECT_CONTENT_DOMAIN, max_replicas)
+}
+
+// Recovery also encounters bundle roots. Their typed digest has its own
+// framing, so never reinterpret one as a logical ATP object.
+pub(crate) fn stat_in_domain(
+    store: &mut dyn RabsMetadataStore,
+    object_key: &str,
+    expected_domain: &'static str,
+    max_replicas: usize,
+) -> Result<ObjectStatReport, VerifyError> {
     VerifyLimits {
         max_replicas,
         max_read_bytes: 0,
@@ -226,13 +237,13 @@ pub fn stat_object(
             };
             let digest = rabs_protocol::result_identity::TypedDigest {
                 algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
-                domain: ATP_OBJECT_CONTENT_DOMAIN,
+                domain: expected_domain,
                 bytes: bytes.as_slice().try_into().map_err(|_| {
                     VerifyError::InvalidMetadata("object digest must contain 32 bytes")
                 })?,
             };
             if algorithm != "sha256-v1"
-                || domain != ATP_OBJECT_CONTENT_DOMAIN
+                || domain != expected_domain
                 || crate::metadata_store::digest_key(&digest) != object_key
             {
                 return Err(VerifyError::InvalidMetadata(
@@ -537,6 +548,12 @@ fn verify_replica(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use native::read_pack_payload;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(feature = "reference-sqlite", test)
+))]
+pub(crate) use native::read_recovery_payload;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
@@ -924,6 +941,53 @@ mod native {
         bytes.resize(length, 0);
         budget.read_exact(&mut opened.file, &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Return stable bytes from an isolated copy. The caller must still check
+    /// logical length and identity, including after decoding a representation.
+    #[cfg(any(feature = "reference-sqlite", test))]
+    pub(crate) fn read_recovery_payload(
+        path: &Path,
+        key: &str,
+        encoding: &str,
+        offset: Option<u64>,
+        maximum: u64,
+    ) -> Result<Vec<u8>, VerifyOutcome> {
+        let mut opened = ObservedFile::open(path).map_err(|error| error.outcome)?;
+        if opened.version.links != 1 {
+            return Err(VerifyOutcome::Unsupported);
+        }
+        let mut budget = ReadBudget {
+            remaining: maximum + 20 + crate::pack::MAX_PACK_INDEX_BYTES,
+            read: 0,
+        };
+        let result = (|| {
+            if let Some(offset) = offset {
+                return read_member(&mut opened, key, offset, maximum, &mut budget);
+            }
+            if opened.version.size > maximum {
+                return Err(Observation::new(
+                    VerifyOutcome::BudgetExhausted,
+                    "file-read-limit",
+                ));
+            }
+            if encoding == crate::blob_store::DEFLATE_PROFILE_V1 {
+                let check = verify_encoded(&mut opened, key, encoding, &mut budget)?;
+                if check.outcome != VerifyOutcome::VerifiedRepresentation {
+                    return Err(check);
+                }
+                opened.file.rewind().map_err(|_| unreadable())?;
+                budget.remaining = maximum;
+            }
+            let size = usize::try_from(opened.version.size).map_err(|_| unsupported())?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| unreadable())?;
+            bytes.resize(size, 0);
+            budget.read_exact(&mut opened.file, &mut bytes)?;
+            Ok(bytes)
+        })();
+        opened.validate().map_err(|error| error.outcome)?;
+        result.map_err(|error| error.outcome)
     }
 
     fn verify_encoded(
