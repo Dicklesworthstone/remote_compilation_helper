@@ -1106,7 +1106,10 @@ fn evidence_fields(conn: &Connection, bytes: &[u8]) -> Option<BTreeMap<String, S
         let name: String = row.get(0).ok()?;
         let kind: String = row.get(1).ok()?;
         let value = match (name.as_str(), kind.as_str()) {
-            ("finished_unix_micros", "integer") => row.get::<_, u64>(2).ok()?.to_string(),
+            // SQLite integers are signed; a time before 1970 is no publication time.
+            ("finished_unix_micros", "integer") => {
+                u64::try_from(row.get::<_, i64>(2).ok()?).ok()?.to_string()
+            }
             ("finished_unix_micros", _) => return None,
             (_, "text") => row.get::<_, String>(2).ok()?,
             _ => return None,
