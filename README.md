@@ -2577,12 +2577,10 @@ to finish a recorded decision.
 #### Starting a job with fresh result directories
 
 Add `--fresh-result-dirs` when each run must start with empty reports or
-mutation outputs on the worker. This is off by default; leave it off for
-incremental outputs such as a shared fuzzing corpus. Without it, the worker's
-copy follows the source upload: results collected into the checkout (the
-default) are uploaded again with the next job, but a directory collected to a
-separate `--result-dest` exists only on the worker, and the next job's upload
-removes it. Keep incremental outputs in the checkout.
+mutation outputs on the worker. For incremental outputs such as a shared
+fuzzing corpus, leave the flag off and collect results into the checkout.
+The next source upload can then include the previous results. Files collected
+into a separate `--result-dest` outside the checkout stay out of that upload.
 
 ```bash
 # Choose a new destination for each run to keep local results separate too:
@@ -2626,15 +2624,24 @@ local result publication still merges into its destination, so use a unique
 
 #### Saving a report digest
 
-Suppose one job publishes `reports/test.json` and the next returns an empty
-`reports/` directory. Both deliveries can succeed, and the first report can
-still be on disk. To see whether a particular run of `./verify.sh` published
-the file, request its BLAKE3 digest in the job receipt.
+Suppose `reports/test.json` is still in your checkout from an earlier job.
+If `./verify.sh` writes nothing, the outcome depends on what the worker
+received. Request the file's BLAKE3 digest in the job receipt to tell the
+two cases apart.
+
+| What the job starts with on the worker | What the job publishes | `historical` in the receipt |
+|---|---|---|
+| An empty `reports/` from `--fresh-result-dirs` | An empty directory | `absent` |
+| The previous report from an incremental upload | The same report again | `published` |
+
+Both deliveries leave the previous report on disk locally. This example
+uses a fresh directory on the worker. The script can write directly into
+`reports/` because RCH creates it before the script starts.
 
 ```bash
 receipt=$(mktemp) || exit 1
 rc=0
-rch --json exec --job --result-dir reports \
+rch --json exec --job --fresh-result-dirs --result-dir reports \
   --result-digest reports/test.json -- ./verify.sh >> "$receipt" || rc=$?
 printf 'RCH exit %s, receipt path %s\n' "$rc" "$receipt"
 jq -e '{outcome, remote_exit_code, result_digests}' "$receipt"
@@ -2652,9 +2659,8 @@ separately. When `result_digests.status` is `available`, look up the file by
 | `unavailable` | The journal cannot establish whether the file was included. Check `reason`. |
 
 If the whole `result_digests` object is missing or its status is `unavailable`,
-the receipt cannot answer the question. An incremental job can publish bytes
-it received in the source upload. Use [fresh result directories](#starting-a-job-with-fresh-result-directories)
-when the worker must start with an empty directory.
+the receipt cannot answer the question. See [looking up a published digest](#looking-up-a-published-digest)
+to check retained history using the same admission.
 
 Use `--result-digest` on a Unix dispatcher with JSON or TOON output. It
 requires remote execution and conflicts with `--detach`. Repeat it for
