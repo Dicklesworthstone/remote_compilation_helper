@@ -6415,18 +6415,46 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         Ok((archive, bound))
     }
 
+    /// Total time one source upload attempt may take. An explicit
+    /// `sync_timeout_ms` wins.
+    ///
+    /// Otherwise the limit follows the payload, but it always leaves the
+    /// silence window room to end first (up to the one-hour cap). A silent
+    /// upload moves the build to another worker; one that runs out of its
+    /// total time loses the build. By payload alone, a root under about
+    /// 22 MiB got less time than the default window, so its quiet connection
+    /// always lost the build (bd-sq30w).
     fn source_sync_attempt_timeout(&self, effective_excludes: &[String]) -> std::time::Duration {
         if self.transfer_config.sync_timeout_ms.is_some() {
             return self.transfer_config.sync_timeout_for_payload(0);
         }
-        let payload_bytes = self.estimated_transfer_bytes.unwrap_or_else(|| {
-            local_sync_payload_upper_bound(self.upload_root(), effective_excludes)
-        });
-        self.transfer_config.sync_timeout_for_payload(payload_bytes)
+        let (payload_bytes, silence) = match self.estimated_transfer_bytes {
+            // The estimate leaves out unchanged files, but a checksum pass
+            // still reads them without printing.
+            Some(bytes) => (bytes, self.source_sync_silence_limit(effective_excludes)),
+            // Counting the whole selected tree gives far more time than a
+            // checksum pass over it needs, so the configured window is enough.
+            None => (
+                local_sync_payload_upper_bound(self.upload_root(), effective_excludes),
+                self.configured_source_sync_silence(),
+            ),
+        };
+        let by_payload = self.transfer_config.sync_timeout_for_payload(payload_bytes);
+        let Some(silence) = silence else {
+            return by_payload;
+        };
+        let setup = std::time::Duration::from_millis(TransferConfig::DEFAULT_SYNC_TIMEOUT_FLOOR_MS);
+        let cap = std::time::Duration::from_millis(TransferConfig::MAX_SYNC_TIMEOUT_MS);
+        by_payload.max(silence.saturating_add(setup).min(cap))
     }
 
-    /// Silence policy for the streaming source sync (issue #59): abort when
-    /// rsync emits no output at all for the configured window. `None` when the
+    /// `source_sync_silence_timeout_secs`, or `None` when it is 0 (detection off).
+    fn configured_source_sync_silence(&self) -> Option<std::time::Duration> {
+        let secs = self.transfer_config.source_sync_silence_timeout_secs;
+        (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    }
+
+    /// How long a source upload may print nothing (issue #59). `None` when the
     /// operator disabled silence detection (`source_sync_silence_timeout_secs
     /// = 0`).
     ///
@@ -6438,31 +6466,36 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     /// every worker in turn although rsync was working (bd-q39ko). rsync's own
     /// `--timeout` keeps the configured value: its keepalives hold it off
     /// during the pass, so a dead peer still ends the attempt within it.
+    fn source_sync_silence_limit(
+        &self,
+        effective_excludes: &[String],
+    ) -> Option<std::time::Duration> {
+        let configured = self.configured_source_sync_silence()?;
+        if !self.sync_checksum {
+            return Some(configured);
+        }
+        let selected = local_selected_bytes_up_to(
+            self.upload_root(),
+            effective_excludes,
+            CHECKSUM_PASS_BYTES_AT_TIMEOUT_CAP,
+        );
+        Some(configured.max(std::time::Duration::from_secs(
+            selected.div_ceil(CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND),
+        )))
+    }
+
+    /// Silence policy for the streaming source sync: abort when rsync emits no
+    /// output at all for [`Self::source_sync_silence_limit`].
     fn source_sync_silence_policy(
         &self,
         worker: &WorkerConfig,
         effective_excludes: &[String],
     ) -> Option<SyncSilencePolicy> {
-        let secs = self.transfer_config.source_sync_silence_timeout_secs;
-        (secs > 0).then(|| {
-            let configured = std::time::Duration::from_secs(secs);
-            let limit = if self.sync_checksum {
-                let selected = local_selected_bytes_up_to(
-                    self.upload_root(),
-                    effective_excludes,
-                    CHECKSUM_PASS_BYTES_AT_TIMEOUT_CAP,
-                );
-                configured.max(std::time::Duration::from_secs(
-                    selected.div_ceil(CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND),
-                ))
-            } else {
-                configured
-            };
-            SyncSilencePolicy {
-                limit,
-                worker_id: worker.id.to_string(),
-                phase: "source_sync",
-            }
+        let limit = self.source_sync_silence_limit(effective_excludes)?;
+        Some(SyncSilencePolicy {
+            limit,
+            worker_id: worker.id.to_string(),
+            phase: "source_sync",
         })
     }
 
@@ -33130,6 +33163,83 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         assert_eq!(
             pipeline.source_sync_attempt_timeout(&[]),
             std::time::Duration::from_secs(30 + 4 * 512)
+        );
+    }
+
+    /// bd-sq30w: a silent upload moves the build to another worker, one that
+    /// runs out of its total time loses it. So the silence window must end
+    /// first, whatever the size of the root.
+    #[test]
+    fn source_upload_total_limit_leaves_the_silence_window_room_to_end_first() {
+        let _guard = test_guard!();
+        let mib = 1024 * 1024;
+        let worker = estimate_test_worker();
+        let tree = |len: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::File::create(dir.path().join("data.bin"))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+            dir
+        };
+        let limits = |root: &Path, config: TransferConfig, checksum, estimate| {
+            let pipeline =
+                TransferPipeline::new(root.to_path_buf(), "limits".into(), "abcdef".into(), config)
+                    .with_sync_checksum(checksum)
+                    .with_estimated_transfer_bytes(estimate);
+            (
+                pipeline.source_sync_attempt_timeout(&[]).as_secs(),
+                pipeline
+                    .source_sync_silence_policy(&worker, &[])
+                    .map(|policy| policy.limit.as_secs()),
+            )
+        };
+        let silence_of = |secs| TransferConfig {
+            source_sync_silence_timeout_secs: secs,
+            ..TransferConfig::default()
+        };
+
+        for (len, silence, expected) in [
+            (0, 120, (150, Some(120))),
+            (mib, 120, (150, Some(120))),
+            (mib, 300, (330, Some(300))),
+            // The payload alone already gives more time than the window.
+            (100 * mib, 120, (430, Some(120))),
+            // Without silence detection only the payload counts.
+            (mib, 0, (34, None)),
+        ] {
+            let dir = tree(len);
+            for checksum in [false, true] {
+                assert_eq!(
+                    limits(dir.path(), silence_of(silence), checksum, None),
+                    expected,
+                    "{len} bytes, window {silence} s, checksum {checksum}"
+                );
+            }
+        }
+
+        // 4 GiB, of which the estimate expects 1 MiB to change: the checksum
+        // pass alone may stay silent for 512 s.
+        let large = tree(4 * 1024 * mib);
+        assert_eq!(
+            limits(large.path(), silence_of(120), true, Some(mib)),
+            (542, Some(512))
+        );
+
+        let small = tree(mib);
+        let explicit = TransferConfig {
+            sync_timeout_ms: Some(45_000),
+            ..silence_of(120)
+        };
+        assert_eq!(
+            limits(small.path(), explicit, true, None),
+            (45, Some(120)),
+            "an explicit limit wins"
+        );
+        assert_eq!(
+            limits(small.path(), silence_of(7_200), false, None).0,
+            3_600,
+            "one hour stays the longest limit"
         );
     }
 

@@ -3840,7 +3840,8 @@ remote_base = "/data/tmp/rch"
 # code 103 and its command does not start (after v2.1.52).
 # upload_min_free_bytes = 10737418240
 # Optional per-attempt source-sync cap. When unset, the default is payload-aware:
-# 30 seconds plus four seconds per MiB, capped at one hour.
+# 30 seconds plus four seconds per MiB, and at least 30 seconds more than the
+# silence limit below (after v2.1.53), capped at one hour.
 # sync_timeout_ms = 120000
 # Abort a source sync after this many seconds of NO rsync output (dead channel /
 # wedged rsync); a progressing transfer is never affected. 0 disables.
