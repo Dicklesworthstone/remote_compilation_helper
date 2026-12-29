@@ -339,6 +339,12 @@ takes builds again by itself once files there are gone. To see who holds the roo
 ssh worker 'du -xsk /tmp/* 2>/dev/null | sort -rn | head'
 ```
 
+`/dev/shm` usually has the same limit. When it is used up, tests that need shared
+memory fail there with "Disk quota exceeded", which looks like a fault in the
+project. Workers newer than 2.1.53 name this in the same warning list. Builds still
+go there, because most of them never write to `/dev/shm`. Until files there are
+removed, send such a test elsewhere with `RCH_WORKER=<other-worker-id>`.
+
 The recovery inventory also queries every installed Rust toolchain. A manual
 worker probe can succeed while the daemon's shorter recovery probe times out.
 If logs show that timeout, measure the complete inventory and give it enough
