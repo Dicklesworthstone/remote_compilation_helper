@@ -4293,26 +4293,32 @@ fn probe_load_average() -> Option<(f64, f64, f64)> {
 /// tmpfs whose free ratio sits just below a roomy data disk's derates a worker
 /// with terabytes free to zero slots.
 ///
-/// The third value is a warning about `/tmp` for the report.
+/// The third value holds warnings about `/tmp` and `/dev/shm` for the report.
 fn probe_disk_space(
     canonical: &std::path::Path,
     alias: &std::path::Path,
-) -> (DiskSamples, WorkerDiskMounts, Option<String>) {
+) -> (DiskSamples, WorkerDiskMounts, Vec<String>) {
     use std::path::Path;
     let roots = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
     let tmp = probe_disk_space_for(Path::new("/tmp"));
     #[cfg(target_os = "linux")]
-    let (tmp, warning) = match tmp {
-        Some(reading) => {
+    let (tmp, warnings) = {
+        let mut warnings = Vec::new();
+        let tmp = tmp.map(|reading| {
             let (reading, warning) = withhold_refused_room(reading, || {
                 reserve_unnamed(Path::new("/tmp"), TEMP_ROOM_CHECK_BYTES)
             });
-            (Some(reading), warning)
-        }
-        None => (None, None),
+            warnings.extend(warning);
+            reading
+        });
+        let shared = Path::new("/dev/shm");
+        warnings.extend(probe_disk_space_for(shared).and_then(|reading| {
+            shared_memory_warning(&reading, || reserve_unnamed(shared, TEMP_ROOM_CHECK_BYTES))
+        }));
+        (tmp, warnings)
     };
     #[cfg(not(target_os = "linux"))]
-    let warning = None;
+    let warnings = Vec::new();
     let build_samples = roots.each_ref().map(|root| root.as_ref().map(|r| r.space));
     let disk = summarize_disk_samples(&build_samples, tmp.as_ref().map(|r| r.space));
     // The reducer keeps the first project root on ties, including identical
@@ -4327,10 +4333,10 @@ fn probe_disk_space(
         tmp: tmp.and_then(|r| r.mount),
         staging: None,
     };
-    (disk, mounts, warning)
+    (disk, mounts, warnings)
 }
 
-/// Room that a report checks for in a `/tmp` kept in memory.
+/// Room that a report checks for in a `/tmp` or `/dev/shm` kept in memory.
 #[cfg(target_os = "linux")]
 const TEMP_ROOM_CHECK_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -4338,24 +4344,14 @@ const TEMP_ROOM_CHECK_BYTES: u64 = 16 * 1024 * 1024;
 /// write there: systemd limits every user of a tmpfs `/tmp` to 80 % of it. A
 /// worker at that limit kept getting builds, and each one was transferred
 /// before its receipt was refused (bd-tq80u). When a small reservation is
-/// refused for want of room, report none as free. Any other error keeps the
-/// reading, and only memory disks are tried: on a drive the reservation could
-/// wait for a stalled device.
+/// refused for want of room, report none as free.
 #[cfg(target_os = "linux")]
 fn withhold_refused_room(
     mut reading: DiskReading,
     reserve: impl FnOnce() -> rustix::io::Result<()>,
 ) -> (DiskReading, Option<String>) {
-    use rustix::io::Errno;
-
-    let in_memory = reading
-        .mount
-        .as_ref()
-        .is_some_and(|mount| mount.fs_type.as_deref() == Some("tmpfs"));
-    let reason = match in_memory.then(reserve) {
-        Some(Err(Errno::DQUOT)) => "this user's limit there is used up",
-        Some(Err(Errno::NOSPC)) => "the memory disk has no room left",
-        _ => return (reading, None),
+    let Some(reason) = refused_room(&reading, reserve) else {
+        return (reading, None);
     };
     let shown = std::mem::replace(&mut reading.space.0, 0.0);
     let warning = format!(
@@ -4363,6 +4359,43 @@ fn withhold_refused_room(
          builds stay away until files there are removed"
     );
     (reading, Some(warning))
+}
+
+/// A test that needs shared memory fails on such a worker with "Disk quota
+/// exceeded", which looks like a fault in the project under test (bd-tq80u).
+/// Most builds never write there, so this only warns and changes no reading.
+#[cfg(target_os = "linux")]
+fn shared_memory_warning(
+    reading: &DiskReading,
+    reserve: impl FnOnce() -> rustix::io::Result<()>,
+) -> Option<String> {
+    let reason = refused_room(reading, reserve)?;
+    let shown = reading.space.0;
+    Some(format!(
+        "nothing can be written to /dev/shm: {reason}, although df shows {shown:.1} GB free; \
+         builds still come here, but tests that need shared memory fail"
+    ))
+}
+
+/// Why a small reservation on a memory disk is refused for want of room. Any
+/// other error says nothing about room, and only memory disks are tried: on a
+/// drive the reservation could wait for a stalled device.
+#[cfg(target_os = "linux")]
+fn refused_room(
+    reading: &DiskReading,
+    reserve: impl FnOnce() -> rustix::io::Result<()>,
+) -> Option<&'static str> {
+    use rustix::io::Errno;
+
+    let in_memory = reading
+        .mount
+        .as_ref()
+        .is_some_and(|mount| mount.fs_type.as_deref() == Some("tmpfs"));
+    match in_memory.then(reserve) {
+        Some(Err(Errno::DQUOT)) => Some("this user's limit there is used up"),
+        Some(Err(Errno::NOSPC)) => Some("the memory disk has no room left"),
+        _ => None,
+    }
 }
 
 /// Reserve `bytes` in a file without a name. The kernel takes the room back
@@ -5417,6 +5450,36 @@ mod tests {
         // A drive is never asked: the reservation could wait for it.
         let (reading, warning) = withhold_refused_room(read("ext4"), || panic!("asked a drive"));
         assert_eq!((reading.space, warning), (shown, None));
+    }
+
+    /// hz3 on 2026-12-29: 6.4 GiB free for `df`, none for the user (bd-tq80u).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_memory_at_the_users_limit_is_named_in_a_warning() {
+        use rustix::io::Errno;
+
+        let read = |kind: &str| {
+            let row = format!(
+                "Type 1K-blocks Used Avail Use% Mounted on\n{kind} 33554432 26849280 6705152 81% /dev/shm\n"
+            );
+            parse_df_kb(&row, true).unwrap()
+        };
+        for (refusal, reason) in [
+            (Errno::DQUOT, "limit there is used up"),
+            (Errno::NOSPC, "no room left"),
+        ] {
+            let warning = shared_memory_warning(&read("tmpfs"), || Err(refusal)).unwrap();
+            for part in ["/dev/shm", reason, "df shows 6.4 GB free"] {
+                assert!(warning.contains(part), "{part:?} is not in {warning:?}");
+            }
+            // Only a full /tmp keeps builds away; this must not say so.
+            assert!(!warning.contains("stay away"), "{warning:?}");
+        }
+        for answer in [Ok(()), Err(Errno::OPNOTSUPP), Err(Errno::ACCESS)] {
+            assert_eq!(shared_memory_warning(&read("tmpfs"), || answer), None);
+        }
+        let asked = || panic!("asked a drive");
+        assert_eq!(shared_memory_warning(&read("ext4"), asked), None);
     }
 
     /// The kernel refuses at once what is larger than the whole memory disk.
