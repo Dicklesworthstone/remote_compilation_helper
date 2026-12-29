@@ -295,7 +295,10 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
 - `sync_timeout_ms` (u64, optional; `1000..=3600000`) — Per-attempt timeout for
   uploading source to the worker. When unset, RCH uses a payload-aware default:
   30 seconds plus four seconds per MiB (256 KiB/s, or a slower `bwlimit_kbps`),
-  capped at one hour. Up to version 2.1.48 it was one second per MiB. Each retry
+  and at least 30 seconds more than the silence limit below, capped at one hour.
+  A small upload that goes quiet is therefore retried on another worker instead
+  of failing the build. Up to version 2.1.48 it was one second per MiB, and up
+  to 2.1.53 a small upload could get less time than the silence limit. Each retry
   receives this full timeout and resumes the same partial
   immutable-base upload. This setting does not affect remote Cargo execution or
   artifact-return timeouts.
