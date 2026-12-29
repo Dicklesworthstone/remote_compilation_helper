@@ -1640,6 +1640,9 @@ fn result_digest_lookup_preserves_decimal_admission_and_never_uses_current_bytes
         assert!(!text.contains("private") && !text.contains("checkout"));
         assert!(!text.contains(".journal") && !text.contains("current_blake3"));
         validator.validate(&doc).unwrap();
+        let mut mixed = doc.clone();
+        mixed["data"]["current_blake3"] = Value::Null;
+        assert!(!validator.is_valid(&mixed));
         if matched {
             let files = &doc["data"]["result_digests"]["files"];
             assert_eq!(files.as_array().unwrap().len(), 2);
@@ -1899,10 +1902,40 @@ fn verify_result_only_succeeds_for_the_exact_published_file_across_formats() {
                 assert_eq!(envelope["error"]["context"]["reason"], reason);
             }
             validator.validate(&envelope).unwrap();
-            if success {
+            // Start with the actual CLI document. Changing only one field
+            // must not turn an omitted path into evidence of publication.
+            let reject = |key: &str, value: Value| {
                 let mut invalid = envelope.clone();
-                invalid["data"]["current"] = json!("changed");
+                invalid["data"][key] = value;
+                assert!(!validator.is_valid(&invalid), "{invalid}");
+            };
+            for key in ["blake3", "current_blake3"] {
+                let wrong = if envelope["data"][key].is_null() {
+                    json!("a".repeat(64))
+                } else {
+                    Value::Null
+                };
+                reject(key, wrong);
+            }
+            reject("observed_admission", Value::Null);
+            if success || reason == "not_published" {
+                let key = if success {
+                    "historical"
+                } else {
+                    "remote_build_id"
+                };
+                let mut invalid = envelope.clone();
+                invalid["data"].as_object_mut().unwrap().remove(key);
                 assert!(!validator.is_valid(&invalid));
+            }
+            if success {
+                reject("current", json!("changed"));
+            } else if reason == "not_published" {
+                reject("historical", json!("published"));
+                reject("reason", json!("history_busy"));
+            } else if reason == "file_missing" {
+                reject("current", json!("unverifiable"));
+                reject("reason", json!("digest_mismatch"));
             }
             assert_eq!(
                 first.get_or_insert_with(|| envelope["data"].clone()),
@@ -1949,6 +1982,10 @@ fn verify_result_only_succeeds_for_the_exact_published_file_across_formats() {
     let ordinary = fixture.command("show", None).output().unwrap();
     assert_eq!(output_json(&ordinary)["exit_code"], 17);
     drop(gate);
+    let mut pending = fixture.lease.clone();
+    pending.terminal_acknowledged = false;
+    write_lease(&fixture.lease_path, &pending);
+    check(relative, "unacknowledged");
     let mut legacy = fixture.lease.clone();
     legacy.schema_version = 1;
     legacy.daemon_socket_path = None;

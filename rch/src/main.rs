@@ -3720,10 +3720,23 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         });
     }
     if path == "jobs show" {
+        // A missing discriminator must not turn a malformed verification
+        // into an ordinary job status or a historical digest lookup.
+        let inspection_fields = json!({"anyOf":[
+            {"required":["historical"]},{"required":["current"]},
+            {"required":["blake3"]},{"required":["current_blake3"]}
+        ]});
         let inspection = json!({
             "type":"object",
             "required":["version","wrapper_id","relative_path","historical","current","reason",
                 "guidance","blake3","current_blake3"],
+            "not":{"anyOf":[{"required":["observed_admission"]},{"required":["result_digests"]}]},
+            "if":{"properties":{"historical":{"enum":["published","absent"]}}},
+            "then":{
+                "required":["remote_build_id","worker_id","command_fingerprint","result_dir",
+                    "payload_exit_code","wrapper_exit_code","delivery"],
+                "properties":{"wrapper_id":{"type":"string"},"relative_path":{"type":"string"}}
+            },
             "properties":{
                 "version":{"const":1},
                 "wrapper_id":{"type":["string","null"]},
@@ -3742,19 +3755,37 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
                 "reason":{"type":"string"},"guidance":{"type":"string"}
             }
         });
-        schema["then"]["properties"]["data"]["if"] = json!({"required":["historical"]});
-        schema["then"]["properties"]["data"]["then"] = json!({"allOf":[inspection,{
-            "required":["remote_build_id","worker_id","command_fingerprint","result_dir",
-                "payload_exit_code","wrapper_exit_code","delivery"],
-            "properties":{"historical":{"const":"published"},"current":{"const":"unchanged"},
-                "blake3":{"type":"string"},"current_blake3":{"type":"string"},"reason":{"const":"match"}}
-        }]});
+        // inspect_at observes the current path only after proving publication.
+        // A failed observation can still carry the original published digest.
+        let observation = |historical: &str, current: &str, reasons: &[&str]| {
+            let published = historical == "published";
+            let hashed = matches!(current, "unchanged" | "changed");
+            json!({"properties":{
+                "historical":{"const":historical},"current":{"const":current},
+                "blake3":{"type":if published { "string" } else { "null" }},
+                "current_blake3":{"type":if hashed { "string" } else { "null" }},
+                "reason":{"enum":reasons}
+            }})
+        };
+        schema["then"]["properties"]["data"]["if"] = inspection_fields.clone();
+        schema["then"]["properties"]["data"]["then"] = json!({"allOf":[
+            inspection, observation("published", "unchanged", &["match"])
+        ]});
         schema["else"]["if"] = json!({"properties":{"error":{"properties":{
             "code":{"const":ErrorCode::BuildJobResultUnverified.code_string()}
         },"required":["code"]}}});
-        let failed_inspection = json!({"allOf":[inspection,{
-            "properties":{"current":{"not":{"const":"unchanged"}}}
-        }]});
+        let failed_inspection = json!({"allOf":[inspection,{"oneOf":[
+            observation("published", "changed", &["digest_mismatch"]),
+            observation("published", "missing", &["file_missing"]),
+            observation("published", "unverifiable", &["file_limit", "unsafe_or_unstable"]),
+            observation("absent", "unchecked", &["not_published"]),
+            observation("pending", "unchecked", &["unacknowledged", "incomplete_phase"]),
+            observation("invalid", "unchecked", &["invalid_request", "invalid_history"]),
+            observation("unavailable", "unchecked", &[
+                "history_busy", "history_missing", "history_limit", "unbound_history",
+                "undeclared_path", "delivery_failed", "no_journal"
+            ])
+        ]}]});
         #[cfg(unix)]
         let failed_inspection = {
             let lookup = hook::digest_lookup_schema();
@@ -3773,7 +3804,7 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             }]);
             json!({"oneOf":[failed_inspection,{"allOf":[lookup,{
                 "required":["observed_admission"],
-                "not":{"required":["result_digests"]},
+                "not":{"anyOf":[{"required":["result_digests"]},inspection_fields]},
                 "properties":{"reason":{"not":{"const":"matched"}}}
             }]}]})
         };
