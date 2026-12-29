@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 const ACTION: &str = "accepted-action";
 const MANIFEST: &str = "committed-manifest";
 const PREFIX: &[u8] = b"{\"$message_type\":\"artifact\",\"artifact\":\"/fixture/libdemo.rmeta\"}\n";
+/// Install budget of the tests in which Cargo stops reading. The wrapper's clock
+/// starts when it accepts the hit, so the budget also pays for receiving and
+/// decoding the 1 MiB transcript, sent as 2 MiB of hex, in an unoptimized build.
+/// With 500 ms a busy worker spent all of it there and Cargo got no byte at all.
+/// Keep it well under the 5 s after which these tests call a wrapper stuck.
+const STALLED_PIPE_BUDGET_MS: &str = "2000";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -770,7 +776,7 @@ fn refuse_blocked_prefix(lane: Lane) {
     let mut child = ChildGuard(
         fixture
             .command()
-            .env("RABS_INSTALL_WAIT_MS", "500")
+            .env("RABS_INSTALL_WAIT_MS", STALLED_PIPE_BUDGET_MS)
             .spawn()
             .unwrap(),
     );
@@ -824,7 +830,7 @@ fn terminal_transcripts_cannot_escape_the_install_deadline_or_retry_the_compiler
             let mut child = ChildGuard(
                 fixture
                     .command()
-                    .env("RABS_INSTALL_WAIT_MS", "500")
+                    .env("RABS_INSTALL_WAIT_MS", STALLED_PIPE_BUDGET_MS)
                     .spawn()
                     .unwrap(),
             );
