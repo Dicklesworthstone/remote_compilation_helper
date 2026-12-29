@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use rch_common::{ExactRelease, RequiredRuntime, ToolchainInfo};
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -589,18 +589,80 @@ fn probe_remaining(until: Instant) -> std::io::Result<Duration> {
         })
 }
 
-/// Bound the wait and parsed bytes without pipe-drainer threads. An inherited
-/// stdout pipe must not keep a completed query alive. Private scratch receives
-/// stdout; stderr is discarded rather than retained or used as selection data.
-/// Filesystem and process-spawn syscalls themselves are not preemptible.
+/// Receives a query's stdout through a pipe that is read without waiting. The
+/// answer needs no disk, so a full temporary folder cannot refuse every build
+/// (bd-ptmp7).
+#[cfg(unix)]
+struct ToolchainProbeOutput {
+    pipe: std::io::PipeReader,
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl ToolchainProbeOutput {
+    fn open() -> std::io::Result<(Self, Stdio)> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+        let (pipe, stdout) = std::io::pipe()?;
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+        let bytes = Vec::new();
+        Ok((Self { pipe, bytes }, stdout.into()))
+    }
+
+    /// Take what has arrived, up to one byte over the limit, and count it all.
+    fn received(&mut self) -> std::io::Result<u64> {
+        let room = (MAX_TOOLCHAIN_PROBE_BYTES + 1).saturating_sub(self.bytes.len() as u64);
+        match (&self.pipe).take(room).read_to_end(&mut self.bytes) {
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => Err(error),
+            _ => Ok(self.bytes.len() as u64),
+        }
+    }
+
+    fn into_bytes(self) -> std::io::Result<Vec<u8>> {
+        Ok(self.bytes)
+    }
+}
+
+/// Without such a pipe, private scratch receives a query's stdout.
+#[cfg(not(unix))]
+struct ToolchainProbeOutput(std::fs::File);
+
+#[cfg(not(unix))]
+impl ToolchainProbeOutput {
+    fn open() -> std::io::Result<(Self, Stdio)> {
+        let scratch = tempfile::tempfile()?;
+        let stdout = scratch.try_clone()?.into();
+        Ok((Self(scratch), stdout))
+    }
+
+    fn received(&mut self) -> std::io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn into_bytes(mut self) -> std::io::Result<Vec<u8>> {
+        use std::io::Seek as _;
+
+        let mut bytes = Vec::new();
+        self.0.rewind()?;
+        self.0
+            .take(MAX_TOOLCHAIN_PROBE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Bound the wait and parsed bytes without pipe-drainer threads. A program that
+/// inherited stdout must not keep a completed query alive, so nothing waits for
+/// the end of the output. Stderr is discarded rather than retained or used as
+/// selection data. Process-spawn syscalls themselves are not preemptible.
 /// `None` means only that the requested executable could not be found at spawn.
 fn run_toolchain_probe(
     mut command: Command,
     until: Instant,
 ) -> Result<Option<String>, ToolchainError> {
     probe_remaining(until)?;
-    let mut output = tempfile::tempfile()?;
-    command.stdout(output.try_clone()?).stderr(Stdio::null());
+    let (mut output, stdout) = ToolchainProbeOutput::open()?;
+    command.stdout(stdout).stderr(Stdio::null());
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -609,12 +671,14 @@ fn run_toolchain_probe(
     let mut child = ToolchainProbeChild(child);
     loop {
         let remaining = probe_remaining(until)?;
-        if output.metadata()?.len() > MAX_TOOLCHAIN_PROBE_BYTES {
+        // Before the output: all that a finished query wrote is there then.
+        let finished = child.0.try_wait()?;
+        if output.received()? > MAX_TOOLCHAIN_PROBE_BYTES {
             return Err(ToolchainError::Resolution(
                 "query output exceeds byte limit".into(),
             ));
         }
-        if let Some(status) = child.0.try_wait()? {
+        if let Some(status) = finished {
             if !status.success() {
                 return Err(ToolchainError::Resolution(format!(
                     "query exited with {status}"
@@ -625,11 +689,7 @@ fn run_toolchain_probe(
         std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
     probe_remaining(until)?;
-    output.rewind()?;
-    let mut bytes = Vec::new();
-    output
-        .take(MAX_TOOLCHAIN_PROBE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = output.into_bytes()?;
     if bytes.len() as u64 > MAX_TOOLCHAIN_PROBE_BYTES {
         return Err(ToolchainError::Resolution(
             "query output exceeds byte limit".into(),
@@ -1608,6 +1668,52 @@ mod tests {
         assert_eq!(
             run_toolchain_probe(command, Instant::now() + TOOLCHAIN_PROBE_BUDGET).unwrap(),
             Some(String::new())
+        );
+    }
+
+    /// Runs itself again with a temporary folder that does not exist, because a
+    /// test must not change the variables of the tests beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_is_answered_where_no_temporary_file_can_be_made() {
+        const SECOND_RUN: &str = "RCH_TEST_QUERY_WITHOUT_TEMP_FOLDER";
+        if std::env::var_os(SECOND_RUN).is_some() {
+            assert!(tempfile::tempfile().is_err(), "the folder must be unusable");
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf answer"]);
+            assert_eq!(
+                run_toolchain_probe(command, Instant::now() + TOOLCHAIN_PROBE_BUDGET).unwrap(),
+                Some("answer".to_string())
+            );
+            return;
+        }
+        let missing = TempDir::new().unwrap().path().join("missing");
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::a_query_is_answered_where_no_temporary_file_can_be_made");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(SECOND_RUN, "1")
+            .env("TMPDIR", missing)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_keeps_stdout_open_cannot_hold_a_finished_query() {
+        let mut command = Command::new("/bin/sh");
+        // It outlives the whole budget, so waiting for the end would fail.
+        let holder = TOOLCHAIN_PROBE_BUDGET.as_secs() + 5;
+        command.args(["-c", &format!("sleep {holder} & printf answer")]);
+        assert_eq!(
+            run_toolchain_probe(command, Instant::now() + TOOLCHAIN_PROBE_BUDGET).unwrap(),
+            Some("answer".to_string())
         );
     }
 

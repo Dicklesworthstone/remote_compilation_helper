@@ -436,10 +436,55 @@ async fn detect_rchd_launchd_target() -> Option<String> {
     None
 }
 
+/// How long a restarted daemon may take to answer once it can be started.
+const RESTART_READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// Seconds between two starts of a launchd job without `ThrottleInterval`.
+const LAUNCHD_DEFAULT_MINIMUM_RUNTIME: u64 = 10;
+
+/// How long to wait for a restarted daemon. launchd remembers the hash of an
+/// ad-hoc signed program, so macOS kills the first start of a replaced rchd
+/// ("Launch Constraint Violation"). launchd lets the job's minimum runtime pass
+/// before each start: it can delay the start that is killed, and it delays the
+/// next one, which works (bd-lw3cr).
+async fn restart_limit(launchd: Option<&str>) -> Duration {
+    let Some(target) = launchd else {
+        return RESTART_READY_LIMIT;
+    };
+    let printed = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("/bin/launchctl")
+            .args(["print", target])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let printed = match &printed {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout),
+        _ => "".into(),
+    };
+    RESTART_READY_LIMIT + launchd_minimum_runtime(&printed) * 2
+}
+
+/// The job's own `minimum runtime = N` line (one tab deep) in `launchctl print`
+/// output, at most ten minutes.
+fn launchd_minimum_runtime(printed: &str) -> Duration {
+    let seconds = printed
+        .lines()
+        .find_map(|line| {
+            let value = line.strip_prefix("\tminimum runtime = ")?;
+            value.trim().parse::<u64>().ok()
+        })
+        .unwrap_or(LAUNCHD_DEFAULT_MINIMUM_RUNTIME);
+    Duration::from_secs(seconds.min(600))
+}
+
 /// Start the agent without `-k`: a respawned daemon may already have new work.
-async fn start_via_launchd(target: &str) -> std::result::Result<(), String> {
+async fn start_via_launchd(target: &str, limit: Duration) -> std::result::Result<(), String> {
     let status = tokio::time::timeout(
-        Duration::from_secs(10),
+        limit,
         Command::new("/bin/launchctl")
             .args(["kickstart", target])
             .stdout(Stdio::null())
@@ -1902,8 +1947,8 @@ async fn wait_for_maintenance_retirement(
     }
 }
 
-async fn restart_ready(path: &Path, previous: Option<&str>) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+async fn restart_ready(path: &Path, previous: Option<&str>, limit: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
     let mut last = "daemon endpoint has not appeared".to_string();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1953,22 +1998,23 @@ async fn start_after_maintenance(
     systemd: Option<SystemdUnitScope>,
     launchd: Option<&str>,
 ) -> Result<()> {
+    let limit = restart_limit(launchd).await;
     // A service manager may have already restarted the daemon. Never kill or
     // cycle that new process: it can have accepted unrelated builds already.
     // Starting its service once more changes nothing.
     if path.try_exists()? && !endpoint_is_stale(path).await {
-        return restart_ready(path, previous).await;
+        return restart_ready(path, previous, limit).await;
     }
     if let Some(scope) = systemd {
         start_via_systemd(scope).await.map_err(anyhow::Error::msg)?;
     } else if let Some(target) = launchd {
-        start_via_launchd(target)
+        start_via_launchd(target, limit)
             .await
             .map_err(anyhow::Error::msg)?;
     } else {
         spawn_unmanaged(path)?;
     }
-    restart_ready(path, previous).await
+    restart_ready(path, previous, limit).await
 }
 
 async fn daemon_maintenance(
@@ -2407,6 +2453,56 @@ mod tests {
                        \tendpoints = {\n\t\tpid = 99\n\t}\n\tpid = 10447\n}\n";
         assert_eq!(super::launchd_job_pid(printed), Some(10447));
         assert_eq!(super::launchd_job_pid("\tstate = not running\n"), None);
+    }
+
+    #[test]
+    fn launchd_minimum_runtime_reads_only_the_job_line() {
+        for (printed, seconds) in [
+            // The nested line belongs to something else.
+            (
+                "gui/501/com.rch.daemon = {\n\tstate = running\n\tspawn = {\n\
+                 \t\tminimum runtime = 5\n\t}\n\tminimum runtime = 60\n\texit timeout = 5\n}\n",
+                60,
+            ),
+            ("\tstate = running\n\t\tminimum runtime = 60\n", 10),
+            ("\tminimum runtime = soon\n", 10),
+            ("", 10),
+            ("\tminimum runtime = 18446744073709551615\n", 600),
+        ] {
+            assert_eq!(
+                super::launchd_minimum_runtime(printed),
+                Duration::from_secs(seconds),
+                "{printed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_launchd_job_gets_longer_to_come_up() {
+        assert_eq!(super::restart_limit(None).await, Duration::from_secs(20));
+        // launchd does not know this job, and Linux has no launchctl.
+        let unknown = super::restart_limit(Some("gui/0/com.rch.no-such-job")).await;
+        assert_eq!(unknown, Duration::from_secs(40));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_wait_for_a_restarted_daemon_ends_at_its_limit() {
+        let root = rch_common::testing::short_socket_dir();
+        let limit = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let error = super::restart_ready(&root.path().join("d.sock"), None, limit)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("restart readiness"),
+            "{error:#}"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= limit && waited < Duration::from_secs(15),
+            "{waited:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
