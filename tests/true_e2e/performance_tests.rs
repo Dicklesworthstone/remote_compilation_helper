@@ -1384,8 +1384,17 @@ fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
     };
     let nonce = || uuid::Uuid::new_v4().simple().to_string();
     let (lost, kept) = (nonce(), nonce());
-    let (first, second) = (start(&lost, "103", true)?, start(&kept, "120", false)?);
-    let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
+    // Either job can win the worker. Drain both while they run so a full
+    // diagnostic pipe cannot keep the winner from releasing its reservation.
+    let (first, second) = std::thread::scope(|scope| {
+        let first = start(&lost, "103", true)?;
+        let reader = scope.spawn(move || first.wait_with_output());
+        let second = start(&kept, "120", false)?.wait_with_output()?;
+        let first = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("lost-receipt reader panicked"))??;
+        Ok::<_, anyhow::Error>((first, second))
+    })?;
     for (output, exit, own, other) in [(&first, 103, &lost, &kept), (&second, 120, &kept, &lost)] {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let starts = stderr
@@ -1410,51 +1419,60 @@ fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
         .with_context(|| format!("no job named: {stderr}"))?;
     let wrapper = rest.split('`').next().context("no job named")?;
     let receipt: Value = serde_json::from_slice(&second.stdout)?;
+    let admission = &receipt["admission"];
     ensure!(
-        receipt["outcome"] == "completed" && receipt["admission"]["local_wrapper_id"] != wrapper,
-        "{wrapper} belongs to the other job: {receipt}"
+        receipt["location"] == "remote"
+            && receipt["outcome"] == "completed"
+            && receipt["remote_exit_code"] == 120
+            && receipt["remote_attempts"] == 1
+            && admission["strict_remote"] == true
+            && admission["worker_id"] == worker
+            && admission["terminal_acknowledged"] == true
+            && admission["local_wrapper_id"] != wrapper,
+        "expected a separate completed delivery for {kept}: {receipt}"
     );
     let shown = Command::new(rch)
         .args(["--json", "jobs", "show", wrapper])
         .output()?;
+    ensure!(shown.status.success(), "{shown:?}");
     let shown: Value = serde_json::from_slice(&shown.stdout)?;
     let job = &shown["data"];
     // The two programs end differently, so this tells their jobs apart.
     ensure!(
-        job["local_wrapper_id"] == wrapper
+        shown["success"] == true
+            && job["local_wrapper_id"] == wrapper
             && job["worker_id"] == worker
-            && job["remote_build_id"] != receipt["admission"]["remote_build_id"]
+            && job["remote_build_id"] != admission["remote_build_id"]
             && job["exit_code"] == 103
             && job["terminal_acknowledged"] == true
             && job["job_result"]["payload_exit_code"] == 103
             && job["job_result"]["delivery"] == "delivered",
         "{lost}: {shown}"
     );
-    // Both jobs used the same worker. Reconcile the lost stdout against
-    // the durable admission, with the other job's events mixed in twice.
-    let mut events = upload_events(&stderr);
-    let kept_events = upload_events(&String::from_utf8_lossy(&second.stderr));
-    events.extend_from_slice(&kept_events);
-    events.reverse();
-    events.extend(kept_events);
     let build = |owner: &Value| -> anyhow::Result<u64> {
         Ok(owner["remote_build_id"]
             .as_str()
             .context("missing remote build")?
             .parse()?)
     };
-    let lost_sent = delivered_upload(&events, wrapper, &worker, build(job)?)?;
-    let kept_wrapper = receipt["admission"]["local_wrapper_id"]
+    let kept_wrapper = admission["local_wrapper_id"]
         .as_str()
         .context("missing second wrapper")?;
-    let kept_sent = delivered_upload(
-        &events,
-        kept_wrapper,
-        &worker,
-        build(&receipt["admission"])?,
-    )?;
+    let (lost_build, kept_build) = (build(job)?, build(admission)?);
+    let mut events = upload_events(&stderr);
+    let kept_events = upload_events(&String::from_utf8_lossy(&second.stderr));
+    let lost_sent = delivered_upload(&events, wrapper, &worker, lost_build)?;
+    let kept_sent = delivered_upload(&kept_events, kept_wrapper, &worker, kept_build)?;
     ensure!(lost_sent > 0 && Some(kept_sent) == receipt["transfer"]["upload_bytes"].as_u64());
-    eprintln!("lost={lost} wrapper={wrapper} sent={lost_sent} kept={kept} sent={kept_sent}");
+    // Duplicating and reordering the other job's events must preserve both
+    // totals, including the one with no stdout receipt to compare against.
+    events.extend_from_slice(&kept_events);
+    events.reverse();
+    events.extend(kept_events);
+    ensure!(delivered_upload(&events, wrapper, &worker, lost_build)? == lost_sent);
+    ensure!(delivered_upload(&events, kept_wrapper, &worker, kept_build)? == kept_sent);
+    eprintln!("lost={lost} wrapper={wrapper} build={lost_build} sent={lost_sent}");
+    eprintln!("kept={kept} wrapper={kept_wrapper} build={kept_build} sent={kept_sent}");
     Ok(())
 }
 

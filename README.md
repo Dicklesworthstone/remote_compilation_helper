@@ -2010,6 +2010,24 @@ worker can start the right command and still return an old report or split
 `two words` into two arguments. Reattaching by wrapper ID checks that the
 daemon and the caller agree about which attempt finished.
 
+#### Find the right job after losing a receipt
+
+Use the same dispatcher setup and a dedicated Linux worker with two free
+slots. The test submits two similar jobs and closes the reader of the
+first job's stdout before launch.
+
+```bash
+RCH_WORKER=builder-1 RCH_BUILD_SLOTS=1 RCH_E2E_RCH_BIN=/opt/candidate/rch \
+  scripts/run_true_e2e.sh --lost-receipt /opt/candidate/true_e2e
+```
+
+The first program exits 103 and the second exits 120. Both must start
+exactly once and deliver their own argument files. The test follows the
+`rch jobs show` advice on stderr for the lost receipt and checks the
+acknowledged job against the other job's saved receipt. It also checks
+that duplicate and out-of-order upload events from the second job leave
+the first job's byte count intact.
+
 #### Verify which job published a report
 
 On a dedicated Linux dispatcher and worker, run the report test from the

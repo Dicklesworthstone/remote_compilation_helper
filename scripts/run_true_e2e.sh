@@ -15,6 +15,8 @@
 #                        Put rch-hook beside the candidate named rch.
 #   --strict-delivery BIN
 #                        Check delivered bytes, exits and same-job reattachment.
+#   --lost-receipt BIN   Check recovery advice when one of two concurrent jobs
+#                        loses stdout. The worker needs two free slots.
 #   --report-attribution BIN
 #                        Check sealed report membership and digests.
 #                        Set RCH_E2E_PACKAGED_RCH for a cross-version pair.
@@ -72,6 +74,7 @@ PREBUILT_TEST=""
 readonly REPORT_TEST='performance_tests::strict_remote_report_attribution'
 readonly IDENTITY_TEST='performance_tests::hook_and_shim_run_a_literal_command_once'
 readonly DELIVERY_TEST='performance_tests::strict_remote_delivery'
+readonly LOST_RECEIPT_TEST='performance_tests::a_lost_receipt_leads_to_its_own_job'
 VERBOSE=0
 CI_MODE=0
 JUNIT_FILE=""
@@ -175,7 +178,7 @@ die_config() {
 # ============================================================================
 
 usage() {
-    sed -n '1,60p' "$0" | grep '^#' | sed 's/^# \?//'
+    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
 }
 
 parse_args() {
@@ -185,7 +188,7 @@ parse_args() {
                 FILTER="${2:-}"
                 shift 2
                 ;;
-            --report-attribution|--command-identity|--strict-delivery)
+            --report-attribution|--command-identity|--strict-delivery|--lost-receipt)
                 [[ -z "$PREBUILT_BIN" ]] || die_config "Select just one prebuilt test"
                 PREBUILT_BIN="${2:-}"
                 [[ -n "$PREBUILT_BIN" ]] || die_config "Missing true_e2e binary"
@@ -193,6 +196,7 @@ parse_args() {
                     --report-attribution) PREBUILT_TEST="$REPORT_TEST" ;;
                     --command-identity) PREBUILT_TEST="$IDENTITY_TEST" ;;
                     --strict-delivery) PREBUILT_TEST="$DELIVERY_TEST" ;;
+                    --lost-receipt) PREBUILT_TEST="$LOST_RECEIPT_TEST" ;;
                 esac
                 shift 2
                 ;;
@@ -542,12 +546,13 @@ parse_test_results() {
     local result_line
     result_line=$(grep "test result:" "$log_file" | tail -1 || echo "")
 
-    if [[ -n "$result_line" ]]; then
-        TESTS_PASSED=$(echo "$result_line" | grep -oP '\d+(?= passed)' || echo "0")
-        TESTS_FAILED=$(echo "$result_line" | grep -oP '\d+(?= failed)' || echo "0")
-        local ignored
-        ignored=$(echo "$result_line" | grep -oP '\d+(?= ignored)' || echo "0")
-        TESTS_SKIPPED=$((TESTS_SKIPPED + ignored))
+    # The dispatcher may be a Mac without GNU grep. Read all three counts
+    # from one libtest summary before enforcing the exact prebuilt test.
+    local summary='^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;'
+    if [[ "$result_line" =~ $summary ]]; then
+        TESTS_PASSED=${BASH_REMATCH[2]}
+        TESTS_FAILED=${BASH_REMATCH[3]}
+        TESTS_SKIPPED=$((TESTS_SKIPPED + BASH_REMATCH[4]))
         TESTS_RUN=$((TESTS_PASSED + TESTS_FAILED))
     fi
 
