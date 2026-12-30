@@ -487,6 +487,12 @@ fn source_release_budget() -> Duration {
     rch_common::timing::scale_duration(rch_common::timing::SOURCE_RELEASE_CLIENT_BUDGET)
 }
 
+/// The release channel ended without a verdict. Only the worker's durable
+/// records can resolve it. A contradictory acknowledgement is a hard error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct SourceReleaseInterrupted(String);
+
 /// The scaled wait to take back a source lock whose holder session is gone.
 fn source_reattach_budget() -> Duration {
     rch_common::timing::scale_duration(rch_common::timing::SOURCE_REATTACH_BUDGET)
@@ -775,13 +781,21 @@ impl RemoteSourceAuthorityLock {
                 join_lock_drain(self.stderr_drain.as_mut()),
             )?;
             if !status.success() {
-                anyhow::bail!(
+                let detail = format!(
                     "remote source-authority lock on {} exited unexpectedly: {}; stdout={}; stderr={}",
                     self.worker_id,
                     status,
                     String::from_utf8_lossy(&stdout).trim(),
                     String::from_utf8_lossy(&stderr).trim()
                 );
+                let expired = status.code() == Some(73)
+                    && stderr
+                        .split(|byte| *byte == b'\n')
+                        .any(|line| line.starts_with(b"RCH_SOURCE_LOCK_RELEASE_TIMEOUT:"));
+                if stdout.is_empty() && (status.code() == Some(255) || expired) {
+                    return Err(SourceReleaseInterrupted(detail).into());
+                }
+                anyhow::bail!(detail);
             }
             if let Some(request) = self.release_request.as_ref()
                 && stdout != format!("{request}\n").as_bytes()
@@ -797,10 +811,11 @@ impl RemoteSourceAuthorityLock {
         // pipes. The same deadline must cover the write, wait and BOTH drains.
         match control_timeout_at(deadline, collect).await {
             Ok(result) => result,
-            Err(_) => anyhow::bail!(
+            Err(_) => Err(SourceReleaseInterrupted(format!(
                 "timed out releasing remote source-authority lock on {}",
                 self.worker_id
-            ),
+            ))
+            .into()),
         }
     }
 }
@@ -9800,6 +9815,7 @@ exec /bin/ln \"$@\"\n",
         tokio::time::advance(budget).await;
         let error = release.await.unwrap_err();
         assert!(error.to_string().contains("timed out releasing"));
+        assert!(error.is::<SourceReleaseInterrupted>());
     }
 
     #[cfg(unix)]
@@ -10012,6 +10028,12 @@ exec /bin/ln \"$@\"\n",
             ("printf 'WRONG\\n'", false),
             ("printf '%s\\n' \"$request\" \"$request\"", false),
             ("printf '%s\\n' \"$request\"; exit 37", false),
+            ("echo WRONG; exit 255", false),
+            (
+                "echo RCH_SOURCE_LOCK_HEARTBEAT_EXPIRED: >&2; exit 73",
+                false,
+            ),
+            ("echo RCH_SOURCE_LOCK_RELEASE_TIMEOUT: >&2; exit 1", false),
         ] {
             let script = format!("printf 'READY\\n'; IFS= read -r request; {reply}");
             let child = Command::new("/bin/sh")
@@ -10035,6 +10057,12 @@ exec /bin/ln \"$@\"\n",
             guard.release_request = Some("RELEASE".to_owned());
             let result = guard.release_with_timeout(Duration::from_secs(2)).await;
             assert_eq!(result.is_ok(), expected, "{reply}: {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    !error.is::<SourceReleaseInterrupted>(),
+                    "{reply}: {error:#}"
+                );
+            }
         }
     }
 

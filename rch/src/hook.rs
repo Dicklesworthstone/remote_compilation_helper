@@ -657,6 +657,31 @@ struct ReportedRefusal {
     phase: &'static str,
 }
 
+/// A durable command exit survived a failure to release its source locks.
+/// This is diagnostic evidence only. Keep the reservation until recovery
+/// proves release, even when the command succeeded.
+#[derive(Debug, thiserror::Error)]
+#[error("remote command on {worker} exited {payload_exit_code}, source release unconfirmed")]
+struct SourceReleasePending {
+    worker: WorkerId,
+    build_id: u64,
+    wrapper_id: String,
+    payload_exit_code: i32,
+}
+
+fn pending_release_exit(
+    error: &anyhow::Error,
+    worker: &str,
+    build_id: u64,
+    wrapper_id: &str,
+) -> Option<i32> {
+    let pending = error.downcast_ref::<SourceReleasePending>()?;
+    (pending.worker.as_str() == worker
+        && pending.build_id == build_id
+        && pending.wrapper_id == wrapper_id)
+        .then_some(pending.payload_exit_code)
+}
+
 fn unconfirmed_after_supervisor(
     error: anyhow::Error,
     worker: &WorkerId,
@@ -1045,6 +1070,13 @@ fn remote_pipeline_failure_summary(worker_id: &WorkerId, error: &anyhow::Error) 
     {
         return format!("[RCH] remote {worker_id} completed; {pending}");
     }
+    if let Some(pending) = error.downcast_ref::<SourceReleasePending>()
+        && pending.worker == *worker_id
+    {
+        return format!(
+            "[RCH] {pending}. Ownership retained for recovery. Do not rerun the command"
+        );
+    }
     if is_remote_execution_unconfirmed(error) {
         return format!(
             "[RCH] remote {} completion unconfirmed; ownership retained for recovery (no local fallback)",
@@ -1107,7 +1139,7 @@ fn remote_failure_summary_with_limit(
     kind: Option<CompilationKind>,
 ) -> String {
     let summary = remote_pipeline_failure_summary(worker_id, error);
-    if ssh_command_timeout(error).is_none() {
+    if error.is::<SourceReleasePending>() || ssh_command_timeout(error).is_none() {
         return summary;
     }
     format!("{summary}. {}", time_limit_advice(config, kind))
@@ -4539,6 +4571,13 @@ fn unconfirmed_attempt_incident(
     });
     if let Some(phase) = error.and_then(|error| reported_refusal_phase(error, worker)) {
         event = event.with_detail("reported_refusal", phase);
+    }
+    if let Some(exit) = error.and_then(|error| {
+        pending_release_exit(error, worker, build, &lease.identity.local_wrapper_id)
+    }) {
+        event = event
+            .with_detail("reason", "source_release_unconfirmed")
+            .with_detail("payload_exit_code", exit.to_string());
     }
     Some(event)
 }
@@ -8473,7 +8512,7 @@ pub async fn run_exec(
                             error
                         );
                     }
-                    emit_exec_envelope(&ExecResultEnvelope {
+                    let envelope = ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
                         outcome: if cancelled_failure {
@@ -8501,7 +8540,15 @@ pub async fn run_exec(
                             remote_build_id,
                             &worker.id,
                         )?,
-                    });
+                    };
+                    // A payload exit is evidence for the caller, never a
+                    // terminal status or permission to publish result digests.
+                    remote_result::emit_terminal_result(
+                        &envelope,
+                        pending_release_exit(&e, worker.id.as_str(), remote_build_id, &wrapper_id),
+                        &durable_lease,
+                        &[],
+                    );
                     exit_process(remote_failure_exit_code(&e));
                 }
 

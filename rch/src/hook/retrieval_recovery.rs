@@ -4404,6 +4404,18 @@ impl RecoverySession {
     }
 
     fn verify_live_reattachment(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.exit_code.is_none()
+                && self.recipe.returned.is_none()
+                && !self.recipe.tree_retired
+                && !self.recipe.pair_released
+                && !self.recipe.sources_released,
+            "source reattachment requires the original unfinished execution"
+        );
+        self.verify_live_owner()
+    }
+
+    fn verify_live_owner(&self) -> anyhow::Result<()> {
         let owner = self
             .writer
             .recovery_ownership
@@ -4418,11 +4430,6 @@ impl RecoverySession {
                 && self.recipe.execution_started
                 && !self.recipe.preparation_cancelled
                 && self.recipe.source_cancellation_settled.is_none()
-                && self.recipe.exit_code.is_none()
-                && self.recipe.returned.is_none()
-                && !self.recipe.tree_retired
-                && !self.recipe.pair_released
-                && !self.recipe.sources_released
                 && !self.recipe.retired
                 && !lease.terminal_acknowledged
                 && lease.exit_code.is_none()
@@ -6258,6 +6265,96 @@ impl RecoverySession {
         let _ = (evidence, observe);
         Ok(())
     }
+    /// The live command already has its exact exit, delivery decision and
+    /// retired tree. Keep the normal pair-before-sources release order. If a
+    /// reply is lost, only the failed lock needs to be looked up again.
+    pub(super) async fn retire_after_delivery(
+        &mut self,
+        sources: Option<RemoteSourceAuthorityLock>,
+        pair: Option<RemoteSourceAuthorityLock>,
+        reporter: &HookReporter,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recipe.execution_started
+                && self.recipe.exit_code.is_some()
+                && self.recipe.returned.is_some()
+                && self.recipe.tree_retired,
+            crate::transfer::RemoteExecutionUnconfirmed
+        );
+        if let Some(pair) = pair {
+            if let Err(error) = pair.release().await {
+                return self
+                    .finish_interrupted_release(error, sources, reporter)
+                    .await;
+            }
+            self.pair_released()?;
+        }
+        if let Some(sources) = sources {
+            if let Err(error) = sources.release().await {
+                return self.finish_interrupted_release(error, None, reporter).await;
+            }
+            self.sources_released()?;
+        }
+        self.retire_returned().await
+    }
+
+    async fn finish_interrupted_release(
+        &mut self,
+        error: anyhow::Error,
+        mut sources: Option<RemoteSourceAuthorityLock>,
+        reporter: &HookReporter,
+    ) -> anyhow::Result<()> {
+        let Some(exit) = self.recipe.exit_code else {
+            return Err(error);
+        };
+        if self.recipe.source_resources_retired() {
+            return Err(error);
+        }
+        let error = if error.is::<super::super::ssh::SourceReleaseInterrupted>() {
+            // Same path as jobs recover for a returned command. It probes
+            // exact receipts first, reattaches only the existing grant and
+            // never opens a retired tree. Keep any still-live holder.
+            let window =
+                rch_common::timing::scale_duration(rch_common::timing::SOURCE_RELEASE_WINDOW);
+            let worker = self.recipe.worker.id.clone();
+            tracing::warn!(%worker, exit, %error, "checking interrupted source release");
+            reporter.summary(&format!(
+                "[RCH] Checking the source release on {worker} without rerunning the command."
+            ));
+            let result = retry_while_worker_late(
+                window,
+                || tracing::debug!(%worker, "waiting for source release"),
+                async || {
+                    self.verify_live_owner()?;
+                    self.validate_source_pair()?;
+                    self.retire_returned_holding(sources.take(), None).await
+                },
+            )
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(failure) if self.recipe.source_resources_retired() => return Err(failure),
+                Err(failure) => {
+                    failure.context(format!("initial source release failed: {error:#}"))
+                }
+            }
+        } else {
+            error
+        };
+        // Never attach an old payload status to a different admission,
+        // including a journal that changed during a worker call.
+        self.verify_live_owner()
+            .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        Err(error
+            .context(super::super::SourceReleasePending {
+                worker: self.recipe.worker.id.clone(),
+                build_id: self.recipe.build_id,
+                wrapper_id: self.recipe.wrapper_id.clone(),
+                payload_exit_code: exit,
+            })
+            .context(crate::transfer::RemoteExecutionUnconfirmed))
+    }
+
     pub(crate) async fn retire_returned(&mut self) -> anyhow::Result<()> {
         self.retire_returned_holding(None, None).await
     }
@@ -6677,26 +6774,26 @@ pub(in crate::hook) async fn withdraw_failed_attempt(
             window.as_secs()
         ));
     };
-    repeat_late_withdrawal(window, announce, async || {
+    retry_while_worker_late(window, announce, async || {
         cancel_preparation(writer, exit).await
     })
     .await
 }
 
-/// Repeat `withdraw` while the worker is late. The last try can start at the
+/// Retry source settlement while the worker is late. The last try can start at the
 /// end of `window` and then takes its own time limits.
-async fn repeat_late_withdrawal<T>(
+async fn retry_while_worker_late<T>(
     window: Duration,
     announce: impl FnOnce(),
-    mut withdraw: impl AsyncFnMut() -> anyhow::Result<T>,
+    mut settle: impl AsyncFnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     const PAUSE: Duration = Duration::from_secs(1);
     let deadline = tokio::time::Instant::now() + window;
     let mut announce = Some(announce);
     loop {
-        match withdraw().await {
+        match settle().await {
             Err(error) if worker_was_late(&error) && tokio::time::Instant::now() < deadline => {
-                tracing::debug!("source claim not withdrawn yet: {error:#}");
+                tracing::debug!("source claim not settled yet: {error:#}");
                 if let Some(announce) = announce.take() {
                     announce();
                 }
@@ -21034,7 +21131,7 @@ func TestValue(t *testing.T) {{
         ] {
             // The third try would work.
             let (mut tries, mut told) = (0, 0);
-            let result = repeat_late_withdrawal(
+            let result = retry_while_worker_late(
                 WINDOW,
                 || told += 1,
                 async || {
@@ -21053,7 +21150,7 @@ func TestValue(t *testing.T) {{
 
             // No try works. The last one starts when the window ends.
             let started = tokio::time::Instant::now();
-            let error = repeat_late_withdrawal(
+            let error = retry_while_worker_late(
                 WINDOW,
                 || (),
                 async || {
@@ -21795,6 +21892,11 @@ exit "$code"
             "cancelled",
             "journal",
             "journal-during-reclaim",
+            "release-committed",
+            "release-late",
+            "release-pair",
+            "release-wrong-ack",
+            "release-journal",
         ];
         let Some(PrivateSourceJob {
             base,
@@ -21828,7 +21930,7 @@ exit "$code"
         let client = session.writer.clone();
         let journal = client.snapshot().recovery;
         let exit = match case.as_str() {
-            "both" => 101,
+            "both" | "release-late" => 101,
             "sources" => 255,
             _ => 0,
         };
@@ -21846,7 +21948,7 @@ exit "$code"
                 }
             } => {}
         }
-        if case != "healthy" && case != "sources" {
+        if case != "healthy" && case != "sources" && !case.starts_with("release-") {
             pair.interrupt_heartbeat_for_test().await;
         }
         if case == "sources" || case == "both" {
@@ -22001,10 +22103,80 @@ exit "$code"
         sources.as_mut().unwrap().ensure_held().unwrap();
         assert_eq!(load_recipe(&client).unwrap().exit_code, Some(exit));
         session.returned(exit).unwrap();
-        session
-            .retire_returned_holding(sources, pair)
-            .await
-            .unwrap();
+        if case.starts_with("release-") {
+            let reporter = HookReporter::new(OutputVisibility::None);
+            let before = client.snapshot();
+            let early = session
+                .retire_after_delivery(None, None, &reporter)
+                .await
+                .unwrap_err();
+            assert!(crate::hook::requires_recovery_before_release(&early));
+            assert_eq!(client.snapshot(), before);
+            assert!(folder.join("starts").exists());
+            assert!(!retained.exists());
+
+            // Only interrupt the reply channel. The actual command, source
+            // grants, retained tree and worker receipts are all real.
+            session.retire_source_tree(&pipeline).await.unwrap();
+            let (holder, kind) = if case == "release-pair" || case == "release-journal" {
+                (&mut pair, "PAIR")
+            } else {
+                (&mut sources, "AUTHORITY")
+            };
+            let original = holder.take().unwrap();
+            let reply = match case.as_str() {
+                "release-committed" => {
+                    original.release().await.unwrap();
+                    "exit 255"
+                }
+                "release-wrong-ack" => {
+                    drop(original);
+                    "echo RCH_SOURCE_AUTHORITY_RELEASE:foreign"
+                }
+                _ => {
+                    drop(original);
+                    "echo 'RCH_SOURCE_LOCK_RELEASE_TIMEOUT: durable ownership retained; release_window_seconds=120' >&2; exit 73"
+                }
+            };
+            *holder = Some(
+                ssh::local_lock_holder(
+                    &format!("echo READY; IFS= read -r request; {reply}"),
+                    format!("RCH_SOURCE_{kind}_RELEASE:{}", session.recipe.identity),
+                )
+                .await,
+            );
+            if case == "release-journal" {
+                change_admission();
+            }
+            let before = logins();
+            let release = session
+                .retire_after_delivery(sources, pair, &reporter)
+                .await;
+            if case == "release-wrong-ack" || case == "release-journal" {
+                let error = release.unwrap_err();
+                assert!(crate::hook::requires_recovery_before_release(&error));
+                assert_eq!(
+                    crate::hook::pending_release_exit(
+                        &error,
+                        worker.id.as_str(),
+                        41,
+                        &client.wrapper_id()
+                    ),
+                    (case == "release-wrong-ack").then_some(exit)
+                );
+                assert_eq!(logins(), before, "must not try to claim a different owner");
+                assert!(!session.recipe.retired);
+                assert!(!client.snapshot().terminal_acknowledged);
+                assert_eq!(std::fs::read(retained.join("starts")).unwrap(), b"start\n");
+                return;
+            }
+            release.unwrap();
+        } else {
+            session
+                .retire_returned_holding(sources, pair)
+                .await
+                .unwrap();
+        }
         client.record_exit(exit).unwrap();
         client.acknowledge_terminal().unwrap();
         let done = DurableLeaseWriter::load(&session.recipe.wrapper_id).unwrap();

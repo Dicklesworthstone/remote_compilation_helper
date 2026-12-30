@@ -21235,6 +21235,82 @@ fn source_receipt_failure_never_infers_completion_from_diagnostics() {
 }
 
 #[test]
+fn source_release_preserves_the_command_exit_without_acknowledging_the_attempt() {
+    let _guard = test_guard!();
+    let dir = create_test_state_dir();
+    let writer = queued_selection_test_lease(dir.path().join("lease.json"));
+    let worker = WorkerId::new("selected");
+    let wrapper = writer.wrapper_id();
+    writer.admit(41, &worker).unwrap();
+    let before = std::fs::read(&writer.path).unwrap();
+    let validator = jsonschema::validator_for(&crate::exec_response_schema()).unwrap();
+    for exit in [0, 101, 120, 255] {
+        let error = anyhow::anyhow!("private-marker")
+            .context(SourceReleasePending {
+                worker: worker.clone(),
+                build_id: 41,
+                wrapper_id: wrapper.clone(),
+                payload_exit_code: exit,
+            })
+            .context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert!(requires_recovery_before_release(&error));
+        assert_eq!(remote_failure_exit_code(&error), EXIT_BUILD_ERROR);
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        assert_eq!(ResourceRefusal::observed(&error, &worker), None);
+        let summary = remote_pipeline_failure_summary(&worker, &error);
+        assert!(summary.contains(&format!("exited {exit}")));
+        assert!(summary.contains("source release unconfirmed"));
+        assert!(summary.contains("Do not rerun"));
+        assert!(!summary.contains("private-marker"));
+        for (id, build, job) in [
+            ("other", 41, wrapper.as_str()),
+            ("selected", 42, wrapper.as_str()),
+            ("selected", 41, "other"),
+        ] {
+            assert_eq!(pending_release_exit(&error, id, build, job), None);
+        }
+        let incident =
+            unconfirmed_attempt_incident(&writer, "demo", "finalize", Some(&error), false, 1)
+                .unwrap();
+        assert_eq!(incident.reason_code, IncidentReasonCode::QueueAmbiguity);
+        assert_eq!(incident.details["reason"], "source_release_unconfirmed");
+        assert_eq!(incident.details["payload_exit_code"], exit.to_string());
+        assert!(!incident.details.contains_key("exit_code"));
+
+        let env = ExecResultEnvelope {
+            api_version: "1.0",
+            command: "cargo test",
+            outcome: "transport_error",
+            location: "remote",
+            fallback_reason: Some("fail_closed_no_local_fallback"),
+            worker_id: Some(worker.as_str()),
+            measurements: ExecMeasurements::default(),
+            result_dirs: None,
+            remote_exit_code: None,
+            error_code: None,
+            refusal: None,
+            admission: Some(writer.admission_reference(&wrapper, 41, &worker).unwrap()),
+        };
+        let receipt = serde_json::to_value(remote_result::terminal_result(
+            &env,
+            pending_release_exit(&error, worker.as_str(), 41, &wrapper),
+            &writer,
+            &[],
+        ))
+        .unwrap();
+        assert!(validator.is_valid(&receipt), "{receipt}");
+        assert_eq!(receipt["payload_exit_code"], exit);
+        assert_eq!(receipt["admission"]["terminal_acknowledged"], false);
+        assert!(receipt.get("remote_exit_code").is_none());
+        assert!(receipt.get("result_digests").is_none());
+    }
+    assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+}
+
+#[test]
 fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay() {
     let _guard = test_guard!();
     let dir = create_test_state_dir();

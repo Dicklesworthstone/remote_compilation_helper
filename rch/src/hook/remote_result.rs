@@ -622,7 +622,7 @@ fn command_result(env: &ExecResultEnvelope<'_>) -> CommandResult {
     }
 }
 
-/// Only failed collection needs a second field for the command's own exit.
+/// A collection or source release failure can outlive a known command exit.
 /// Selected publication evidence belongs to this same terminal document.
 #[derive(serde::Serialize)]
 pub(super) struct TerminalResult<'a> {

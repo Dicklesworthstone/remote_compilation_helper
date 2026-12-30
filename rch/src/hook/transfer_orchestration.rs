@@ -5819,29 +5819,33 @@ async fn execute_remote_compilation_inner(
     {
         session.tree_retired()?;
     }
-    if retrieval_complete && let Some(lock) = source_pair_lock.take() {
-        // The explicit acknowledgment also verifies that the root is gone.
-        // Never release this lease from an error/Drop path: a remote process
-        // or transfer may still be alive after its client disconnects.
-        lock.release().await?;
+    let cargo_setup_refused = clean_overlay_cargo
+        && result.exit_code == 113
+        && stderr_capture.contains("RCH-E413 clean-overlay unselected Cargo configuration");
+    if retrieval_complete {
+        // Never release from an error/Drop path. A remote process or transfer
+        // may still be alive after its client disconnects.
         if let Some(session) = recovery_session.as_mut() {
-            session.pair_released()?;
+            let sources = source_authority_lock.take();
+            let pair = source_pair_lock.take();
+            if cargo_setup_refused {
+                // As with other setup refusals, the launcher has a status
+                // but there is no Cargo payload exit to report.
+                Box::pin(session.retire_returned_holding(sources, pair)).await?;
+            } else {
+                Box::pin(session.retire_after_delivery(sources, pair, reporter)).await?;
+            }
+        } else {
+            if let Some(lock) = source_pair_lock.take() {
+                lock.release().await?;
+            }
+            if let Some(lock) = source_authority_lock.take() {
+                lock.release().await?;
+            }
         }
-    }
-    if retrieval_complete && let Some(lock) = source_authority_lock.take() {
-        lock.release().await?;
-        if let Some(session) = recovery_session.as_mut() {
-            session.sources_released()?;
-        }
-    }
-    if retrieval_complete && let Some(session) = recovery_session.as_mut() {
-        session.retire_returned().await?;
     }
 
-    if clean_overlay_cargo
-        && result.exit_code == 113
-        && stderr_capture.contains("RCH-E413 clean-overlay unselected Cargo configuration")
-    {
+    if cargo_setup_refused {
         return Err(clean_overlay_source_policy_failure(
             &normalized_project_root,
             &worker_config.id.to_string(),

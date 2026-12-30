@@ -2557,6 +2557,20 @@ for worker selection.
 | `RCH-E326` | A transfer matched no expected build outputs. Check the selected profile, target and artifact patterns before using an older binary. |
 | `RCH-E327` | The target platform is incompatible with the caller. Check the worker and target triple before running the output. |
 
+#### The command exited and source release is still pending
+
+When a worker takes too long to release the source folder, RCH checks the
+release receipts for that job. If the worker still holds the original
+locks, RCH can finish releasing them without running the command again.
+
+If release remains unconfirmed, `rch exec` exits 1. For a known command
+exit, the JSON receipt shows `outcome` set to `transport_error`, preserves
+the command's exit in `payload_exit_code` and omits `remote_exit_code`.
+Even a payload exit of 0 leaves the job open. Keep
+`admission.local_wrapper_id` and check `rch jobs show <local_wrapper_id>`
+for the final status. If the job still needs recovery, run
+`rch jobs recover <local_wrapper_id>`. Do not submit a second build.
+
 #### Choosing where job results land
 
 `--result-dest ROOT` publishes each declared directory beneath an existing,
