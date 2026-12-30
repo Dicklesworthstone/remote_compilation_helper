@@ -20,6 +20,8 @@
 #   --report-attribution BIN
 #                        Check sealed report membership and digests.
 #                        Set RCH_E2E_PACKAGED_RCH for a cross-version pair.
+#                        RCH_E2E_PROBE_BIN selects an absolute path to the
+#                        worker's prebuilt hello_world executable.
 #   Each BIN selects one test from a prebuilt true_e2e on this dispatcher.
 #   Set RCH_WORKER to one dedicated Linux worker and RCH_E2E_RCH_BIN to
 #   the absolute path of the candidate rch.
@@ -251,6 +253,11 @@ parse_args() {
             die_config "Expected an executable true_e2e binary"
         [[ "${RCH_E2E_RCH_BIN:-}" == /* && -f "$RCH_E2E_RCH_BIN" && -x "$RCH_E2E_RCH_BIN" ]] ||
             die_config "Set RCH_E2E_RCH_BIN to the absolute path of the candidate rch"
+        if [[ "$PREBUILT_TEST" == "$REPORT_TEST" && ${RCH_E2E_PROBE_BIN+x} ]]; then
+            [[ "$RCH_E2E_PROBE_BIN" == /* && -f "$RCH_E2E_PROBE_BIN" &&
+               -s "$RCH_E2E_PROBE_BIN" && -x "$RCH_E2E_PROBE_BIN" ]] ||
+                die_config "Set RCH_E2E_PROBE_BIN to an absolute, nonempty executable file"
+        fi
         if [[ "$PREBUILT_TEST" == "$IDENTITY_TEST" ]]; then
             local hook="${RCH_E2E_RCH_BIN%/*}/rch-hook"
             [[ "${RCH_E2E_RCH_BIN##*/}" == rch && -f "$hook" && -x "$hook" ]] ||
@@ -481,16 +488,19 @@ run_tests() {
         test_args+=("--nocapture")
     fi
 
-    local client_identity=""
+    local client_identity="" probe_identity=""
     if [[ -n "$PREBUILT_BIN" ]]; then
         # The dispatcher owns the journals. Keep this invocation here even
         # when Cargo builds the binaries on a different host.
         test_cmd=("$PREBUILT_BIN")
         test_args=(--ignored --exact "$PREBUILT_TEST" --show-output --test-threads=1)
-        if [[ "$PREBUILT_TEST" != "$REPORT_TEST" ]]; then
+        if [[ "$PREBUILT_TEST" != "$REPORT_TEST" || ${RCH_E2E_PROBE_BIN+x} ]]; then
             # Older harnesses use the builder's rch for these tests. Check
             # client selection offline before allowing a live invocation.
             local check='performance_tests::live_probe_client_identity'
+            if [[ "$PREBUILT_TEST" == "$REPORT_TEST" ]]; then
+                check='performance_tests::report_probe_identity'
+            fi
             local check_log="$LOG_DIR/client.log"
             if ! "$PREBUILT_BIN" --exact "$check" --show-output --test-threads=1 >"$check_log" 2>&1 ||
                ! grep -Fxq "test $check ... ok" "$check_log"; then
@@ -501,6 +511,15 @@ run_tests() {
                 grep -E ' blake3=[0-9a-f]{64}$') || [[ "$client_identity" == *$'\n'* ]]; then
                 log "ERROR" "TEST" "Expected one version and fingerprint for the selected rch in $check_log"
                 return 1
+            fi
+            if [[ "$PREBUILT_TEST" == "$REPORT_TEST" ]]; then
+                if ! probe_identity=$(grep -F "probe=$RCH_E2E_PROBE_BIN blake3=" "$check_log" |
+                    grep -E ' blake3=[0-9a-f]{64}$') || [[ "$probe_identity" == *$'\n'* ]]; then
+                    log "ERROR" "TEST" "Expected one publication probe fingerprint in $check_log"
+                    return 1
+                fi
+                # Check the bytes again before the first worker admission.
+                export RCH_E2E_PROBE_BLAKE3="${probe_identity##*blake3=}"
             fi
         fi
     fi
@@ -531,6 +550,10 @@ run_tests() {
         fi
         if [[ -n "$client_identity" ]] && ! grep -Fxq "$client_identity" "$test_log"; then
             log "ERROR" "TEST" "The live client fingerprint differs from the preflight"
+            return 1
+        fi
+        if [[ -n "$probe_identity" ]] && ! grep -Fxq "$probe_identity" "$test_log"; then
+            log "ERROR" "TEST" "The live publication probe fingerprint differs from the preflight"
             return 1
         fi
     fi

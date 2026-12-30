@@ -2040,6 +2040,14 @@ RCH_WORKER=builder-1 RCH_E2E_RCH_BIN=/opt/candidate/rch \
   scripts/run_true_e2e.sh --report-attribution /opt/candidate/true_e2e
 ```
 
+By default each job runs the fixture with `cargo run --offline`. To test
+publication without compiling on the worker, set `RCH_E2E_PROBE_BIN` to
+the absolute path on the dispatcher of the
+[`hello_world` executable](tests/true_e2e/fixtures/hello_world) built for
+that Linux worker. The runner checks the executable's BLAKE3 digest
+before dispatch. Both jobs in every pair run the same bytes via
+`rch exec --job --require-remote`.
+
 The test compares [saved digests](#saving-a-report-digest) with
 [journal lookups](#looking-up-a-published-digest) and current files in
 JSON and TOON. Two jobs can both exit 17 and deliver reports to the same

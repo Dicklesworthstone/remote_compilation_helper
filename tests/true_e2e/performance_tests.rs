@@ -945,6 +945,75 @@ fn report_query(
     previous.context("missing result inspection")
 }
 
+/// Read once so every job in a report run uses the same worker executable.
+/// A dispatcher need not be able to execute a Linux binary itself.
+#[cfg(unix)]
+fn publication_probe() -> anyhow::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path) = std::env::var_os("RCH_E2E_PROBE_BIN").map(std::path::PathBuf::from) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        path.is_absolute() && path.is_file() && path.metadata()?.permissions().mode() & 0o111 != 0,
+        "RCH_E2E_PROBE_BIN must name an absolute executable file"
+    );
+    let bytes = std::fs::read(&path)?;
+    anyhow::ensure!(!bytes.is_empty(), "empty publication probe");
+    let hash = blake3::hash(&bytes).to_hex();
+    if let Some(expected) = std::env::var_os("RCH_E2E_PROBE_BLAKE3") {
+        anyhow::ensure!(
+            expected == std::ffi::OsStr::new(hash.as_str()),
+            "publication probe changed since preflight"
+        );
+    }
+    eprintln!("probe={} blake3={hash}", path.display());
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn publication_command(
+    root: &std::path::Path,
+    probe: Option<&[u8]>,
+) -> anyhow::Result<&'static [&'static str]> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let Some(bytes) = probe else {
+        return Ok(&["cargo", "run", "--quiet", "--offline", "-j", "1", "--"]);
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(root.join("probe"))?
+        .write_all(bytes)?;
+    Ok(&["./probe"])
+}
+
+#[cfg(unix)]
+#[test]
+fn report_probe_identity() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    live_probe_client()?;
+    // Print the requested executable's fingerprint before any live job.
+    // Exercise staging separately with a small file in the private fixture.
+    let _ = publication_probe()?;
+    let project = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+    let root = project.path();
+    assert_eq!(
+        publication_command(root, None)?,
+        ["cargo", "run", "--quiet", "--offline", "-j", "1", "--"]
+    );
+    let file = root.join("probe");
+    assert!(!file.try_exists()?);
+    assert_eq!(publication_command(root, Some(b"first"))?, ["./probe"]);
+    assert!(publication_command(root, Some(b"second")).is_err());
+    assert_eq!(std::fs::read(&file)?, b"first");
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o700);
+    Ok(())
+}
+
 /// Separate from the nonempty delivery pilot. The only oracle for historical
 /// membership is which bytes the selected fixture case writes or receives.
 #[cfg(unix)]
@@ -956,6 +1025,7 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
     let candidate = live_probe_client()?;
+    let probe = publication_probe()?;
     let packaged = std::env::var_os("RCH_E2E_PACKAGED_RCH").map(PathBuf::from);
     if let Some(other) = &packaged {
         identify_live_client(other)?;
@@ -984,9 +1054,14 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
         let (worker, project) = live_probe_project(&candidate)?;
         let root = project.path();
         ensure!(!root.join(".git").try_exists()?);
+        let payload = publication_command(root, probe.as_deref())?;
+        let mut add = vec!["add", "--", "Cargo.toml", "src"];
+        if probe.is_some() {
+            add.push("probe");
+        }
         for args in [
             &["init", "--initial-branch=main"][..],
-            &["add", "--", "Cargo.toml", "src"],
+            add.as_slice(),
             &["ls-files", "--error-unmatch", "--", "src/main.rs"],
         ] {
             let git = Command::new("git")
@@ -1053,16 +1128,8 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
                 .open(&log)?;
             let start = Instant::now();
             let output = cmd
-                .args([
-                    "--",
-                    "cargo",
-                    "run",
-                    "--quiet",
-                    "--offline",
-                    "-j",
-                    "1",
-                    "--",
-                ])
+                .arg("--")
+                .args(payload)
                 .args(["--rch-publication-probe", &nonce, action])
                 .stderr(errors)
                 .output()?;
@@ -1300,12 +1367,23 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
                     && selected["command_fingerprint"] == admission["caller_command_fingerprint"]
             );
             for (name, bytes) in names.into_iter().zip(expected) {
-                let reason = match bytes {
-                    None => "not_published",
-                    Some(value) if fs::read(dir.join(name))? == value => "match",
-                    Some(_) => "digest_mismatch",
+                let (reason, current_hash) = match bytes {
+                    None => ("not_published", Value::Null),
+                    Some(value) => {
+                        let observed = fs::read(dir.join(name))?;
+                        let reason = if observed == value {
+                            "match"
+                        } else {
+                            "digest_mismatch"
+                        };
+                        (reason, Value::String(digest(&observed)))
+                    }
                 };
                 let report = inspect(job, name, reason)?;
+                ensure!(
+                    report.get("current_blake3") == Some(&current_hash),
+                    "{report}"
+                );
                 ensure!(report["remote_build_id"] == admission["remote_build_id"]);
                 ensure!(report["worker_id"] == worker && report["payload_exit_code"] == 17);
                 let files = selected["files"]
@@ -1330,7 +1408,11 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
                     };
                     ensure!(report["current"] == current);
                 } else {
-                    ensure!(report["historical"] == "absent" && report["blake3"].is_null());
+                    ensure!(
+                        report["historical"] == "absent"
+                            && report.get("blake3") == Some(&Value::Null),
+                        "{report}"
+                    );
                     ensure!(row.get("blake3").is_none() && report["current"] == "unchecked");
                 }
             }
@@ -1339,11 +1421,22 @@ fn strict_remote_report_attribution() -> anyhow::Result<()> {
         inspect(&a, names[1], "history_missing")?;
         let path = a_dir.join(names[1]);
         fs::rename(&path, a_dir.join("retained-copy"))?;
-        ensure!(inspect(&a, names[1], "file_missing")?["current"] == "missing");
+        let missing = inspect(&a, names[1], "file_missing")?;
+        ensure!(
+            missing["current"] == "missing"
+                && missing.get("current_blake3") == Some(&Value::Null)
+                && missing["blake3"] == digest(retained),
+            "{missing}"
+        );
         ensure!(lookup(&a, &a, "matched")? == original);
         fs::File::create_new(path)?.write_all(b"later edit")?;
         let edited = inspect(&a, names[1], "digest_mismatch")?;
-        ensure!(edited["current"] == "changed" && edited["blake3"] == digest(retained));
+        ensure!(
+            edited["current"] == "changed"
+                && edited["blake3"] == digest(retained)
+                && edited["current_blake3"] == digest(b"later edit"),
+            "{edited}"
+        );
         ensure!(lookup(&a, &a, "matched")? == original);
     }
     Ok(())
