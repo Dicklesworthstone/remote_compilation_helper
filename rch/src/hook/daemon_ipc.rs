@@ -1047,7 +1047,7 @@ async fn query_daemon_with_mode_excluding(
 
     let route = selection_route(disk_headroom_gib, false, !required_tools.is_empty());
     let DaemonResponseTimeout { budget, batch_wait } =
-        daemon_response_timeout(wait_for_worker, job_mode);
+        selection_response_timeout(intent, wait_for_worker, job_mode);
     // Classification time for AGENTS.md compliance tracking. Every rchd treats
     // the parameter as optional, so leaving it out records nothing. Asking
     // again is not another classification.
@@ -1837,6 +1837,11 @@ fn append_urlencoded(result: &mut String, s: &str) {
 }
 
 pub(super) const DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS: u64 = 30;
+/// How long a build that a worker let down waits until the daemon names another
+/// one. It ends for good without that answer, and a worker that has gone silent
+/// can hold the answer up for 36 seconds: 15 for its disk figures and 21 for
+/// its toolchain (bd-qu9ag).
+const RETRY_RESPONSE_TIMEOUT_SECS: u64 = 90;
 pub(super) const DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS: u64 = 330;
 /// A `--job` never falls back to local, so it waits for admission much longer
 /// than a compilation (bd-decdd). The daemon grants a job up to 24 h.
@@ -1946,10 +1951,35 @@ pub(super) fn daemon_response_timeout_for(
     }
 }
 
-fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonResponseTimeout {
+/// [`daemon_response_timeout_for`], but a retry that does not wait for a
+/// worker gets longer than a first question.
+fn selection_response_timeout_for(
+    intent: SelectionQueryIntent<'_>,
+    wait_for_worker: bool,
+    job_mode: bool,
+    global_override: Option<&str>,
+    wait_override: Option<&str>,
+) -> DaemonResponseTimeout {
+    let mut timeout =
+        daemon_response_timeout_for(wait_for_worker, job_mode, global_override, wait_override);
+    if !wait_for_worker
+        && matches!(intent, SelectionQueryIntent::Retry { .. })
+        && global_override.and_then(parse_timeout_secs).is_none()
+    {
+        timeout.budget = Duration::from_secs(RETRY_RESPONSE_TIMEOUT_SECS);
+    }
+    timeout
+}
+
+fn selection_response_timeout(
+    intent: SelectionQueryIntent<'_>,
+    wait_for_worker: bool,
+    job_mode: bool,
+) -> DaemonResponseTimeout {
     let global_override = std::env::var("RCH_DAEMON_RESPONSE_TIMEOUT_SECS").ok();
     let wait_override = std::env::var("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS").ok();
-    daemon_response_timeout_for(
+    selection_response_timeout_for(
+        intent,
         wait_for_worker,
         job_mode,
         global_override.as_deref(),

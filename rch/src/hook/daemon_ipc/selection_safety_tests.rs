@@ -1096,10 +1096,37 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
     // The whole wait (330 s by default) minus the second the daemon gets to
     // answer, then each question at least the 10 to 15 s pause less. A loaded
     // machine can add a few seconds to an answer.
-    let budget = daemon_response_timeout(true, false).budget.as_secs();
+    let budget = selection_response_timeout(SelectionQueryIntent::Admit, true, false)
+        .budget
+        .as_secs();
     assert_eq!(waits[0], budget - 1, "{requests:#?}");
     for pair in waits.windows(2) {
         let shorter = pair[0] - pair[1];
         assert!((10..=20).contains(&shorter), "{waits:?}");
+    }
+}
+
+/// bd-qu9ag: a build that a worker had refused gave up after 30 seconds, while
+/// the daemon still waited for the next worker, which had gone silent.
+#[test]
+fn a_retry_outlasts_a_silent_worker_and_nothing_else_waits_longer() {
+    let retry = SelectionQueryIntent::Retry {
+        original_workers: &[],
+    };
+    let admit = SelectionQueryIntent::Admit;
+    let preview = SelectionQueryIntent::Preview;
+    for (case, intent, wait, global, queue, expected) in [
+        ("retry", retry, false, None, None, 90),
+        ("retry of a job", retry, false, None, Some("900"), 90),
+        ("retry, own limit", retry, false, Some("45"), None, 45),
+        ("retry, bad limit", retry, false, Some("soon"), None, 90),
+        ("retry that waits", retry, true, None, None, 330),
+        ("retry, own wait", retry, true, None, Some("60"), 60),
+        ("first question", admit, false, None, None, 30),
+        ("preview", preview, false, None, None, 30),
+        ("first, waits", admit, true, None, None, 330),
+    ] {
+        let limit = selection_response_timeout_for(intent, wait, false, global, queue);
+        assert_eq!(limit.budget, Duration::from_secs(expected), "{case}");
     }
 }

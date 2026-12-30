@@ -706,6 +706,10 @@ pub(crate) struct WaitRules {
     /// The excluded workers that would take the request, but stand held for an
     /// older one. They serve this one later.
     pub(crate) held_for_others: HashSet<String>,
+    /// The workers that let a toolchain check of this request run out. It looks
+    /// at them several times, and a check without an answer leaves no verdict:
+    /// waiting for it each time took longer than the client does (bd-qu9ag).
+    pub(crate) silent: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// The workers on which a command would not fit by what it is known to need,
@@ -1404,6 +1408,7 @@ impl WorkerSelector {
     ) -> Self {
         let mut round = self.clone();
         round.preview = true;
+        round.wait.silent = Arc::default();
         round.queue_candidates = Arc::default();
         round.short_of_memory = Arc::default();
         round.waits = Arc::default();
@@ -4671,12 +4676,31 @@ impl WorkerSelector {
         worker: &Arc<WorkerState>,
         requirements: &ExecutionRequirements<'_>,
     ) -> Option<String> {
+        const NO_ANSWER: &str = "toolchain_preflight_timeout";
         if let Some(reason) = requirements.preflight_requirement_error() {
             return Some(reason.to_owned());
         }
         let toolchain_name = requirements.preflight_toolchain()?;
         let cache_key = requirements.preflight_cache_key()?;
 
+        let worker_id = worker.config.read().await.id.to_string();
+        let silent = || {
+            self.wait
+                .silent
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        let gave_no_answer = silent().contains(&worker_id);
+        if gave_no_answer
+            && !worker
+                .toolchain_preflight_status(cache_key)
+                .await
+                .is_some_and(|verdict| {
+                    verdict.is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+                })
+        {
+            return Some(NO_ANSWER.to_owned());
+        }
         let failure =
             coalesced_toolchain_preflight_with(worker, cache_key, |endpoint, deadline| {
                 probe_worker_toolchain(
@@ -4688,6 +4712,9 @@ impl WorkerSelector {
                 )
             })
             .await;
+        if failure.as_deref() == Some(NO_ANSWER) {
+            silent().insert(worker_id);
+        }
         if failure.is_none() {
             self.spawn_toolchain_refresh_ahead(
                 worker,
@@ -13954,6 +13981,119 @@ printf 'cargo 1.99.0\n'
                     .find(|one| one.worker_id.as_str() == "free-small");
                 assert_eq!(told.unwrap().reason_codes, ["memory.insufficient"]);
             }
+        }
+    }
+
+    /// bd-qu9ag: a build that a worker had refused asked for the next one, and
+    /// lost the answer. That one was silent and a third was short of RAM. Each
+    /// look at the workers waited for the toolchain check anew, and in the end
+    /// for longer than the client does.
+    #[tokio::test(start_paused = true)]
+    async fn a_choice_waits_once_for_a_toolchain_check_without_an_answer() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        const TOOLCHAIN: &str = "nightly-2026-07-05";
+        // Whether the request names the silent worker and asks again, and
+        // whom it gets.
+        for (case, named, asks_again, expected) in [
+            ("a retry", true, true, None),
+            ("a retry for any worker", false, true, None),
+            ("a pin", true, false, None),
+            ("any worker", false, false, Some("full")),
+        ] {
+            let pool = WorkerPool::new();
+            for (id, reserved_gib) in [("silent", 0), ("full", 9)] {
+                let worker = make_worker(id, 8, 50.0);
+                worker
+                    .set_capabilities(WorkerCapabilities {
+                        rustc_version: Some("rustc 1.88.0-nightly".into()),
+                        rustup_toolchains: vec![format!("{TOOLCHAIN}-x86_64-unknown-linux-gnu")],
+                        num_cpus: Some(8),
+                        disk_free_gb: Some(100.0),
+                        disk_total_gb: Some(200.0),
+                        build_disk_free_gb: Some(100.0),
+                        build_disk_total_gb: Some(200.0),
+                        projects_root_ok: Some(true),
+                        build_memory_reservation_v1: Some(
+                            rch_common::types::BuildMemoryReservation {
+                                capacity_bytes: 28 * GIB,
+                                reserved_bytes: reserved_gib * GIB,
+                            },
+                        ),
+                        ..Default::default()
+                    })
+                    .await;
+                if id == "full" {
+                    worker
+                        .record_toolchain_preflight(TOOLCHAIN.into(), true, None)
+                        .await;
+                }
+                pool.add_worker_state(worker).await;
+            }
+            let mut request = pinned_component_request("heavy", "cargo build");
+            if named {
+                request.preferred_workers = vec![WorkerId::new("silent")];
+            }
+            let mut selector = WorkerSelector::default();
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            let seen = crate::history::BuildHistory::new(1).start_active_build(
+                request.project.clone(),
+                "elsewhere".into(),
+                request.command.clone().unwrap(),
+                1,
+                1,
+                rch_common::BuildLocation::Remote,
+            );
+            history.learn_memory(&seen, MemoryOf::WholeBuild, 20 * GIB);
+
+            // Everybody waits for this check, and it never ends.
+            let silent = pool.get(&WorkerId::new("silent")).await.unwrap();
+            let ToolchainPreflightAdmission::Owner(check) =
+                silent.claim_toolchain_preflight(TOOLCHAIN).await
+            else {
+                panic!("{case}: nobody else checks this worker");
+            };
+            let one_check = toolchain_preflight_deadline().unwrap() - tokio::time::Instant::now();
+            let little = Duration::from_secs(1);
+            let excluded = HashSet::new();
+            let ask = async |rules: WaitRules| {
+                let asked = tokio::time::Instant::now();
+                let (result, _) = selector
+                    .select_with_queue_candidates_and_convergence(
+                        &pool, &request, &excluded, rules, None,
+                    )
+                    .await;
+                let chosen = match &result.worker {
+                    Some(worker) => Some(worker.config.read().await.id.to_string()),
+                    None => None,
+                };
+                (chosen, asked.elapsed())
+            };
+            let new_request = || WaitRules {
+                asks_again,
+                ..WaitRules::default()
+            };
+
+            let rules = new_request();
+            let (chosen, took) = ask(rules.clone()).await;
+            assert_eq!(chosen.as_deref(), expected, "{case}");
+            assert!(took >= one_check, "{case}: it did not wait, {took:?}");
+            assert!(took < one_check + little, "{case}: {took:?}");
+            // The API looks again if the worker it chose has just filled up.
+            let (chosen, took) = ask(rules.clone()).await;
+            assert_eq!(chosen.as_deref(), expected, "{case}, second try");
+            assert!(took < little, "{case}, second try: {took:?}");
+            // That holds for one request. The next one finds out for itself.
+            let (_, took) = ask(new_request()).await;
+            assert!(took >= one_check, "{case}, next request: {took:?}");
+            // An answer that has come meanwhile counts.
+            drop(check);
+            silent
+                .record_toolchain_preflight(TOOLCHAIN.into(), true, None)
+                .await;
+            let (chosen, took) = ask(rules).await;
+            assert_eq!(chosen.as_deref(), Some("silent"), "{case}, answered");
+            assert!(took < little, "{case}, answered: {took:?}");
         }
     }
 
