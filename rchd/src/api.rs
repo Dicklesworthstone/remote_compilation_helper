@@ -4010,6 +4010,7 @@ async fn handle_select_worker_request_inner(
             // so a request the worker would refuse anyway keeps its own reason.
             let held_worker = ctx.history.queue_hold_against(waiter);
             let mut steered_off_holds = std::collections::HashSet::<String>::new();
+            let silent = Arc::default();
 
             loop {
                 // Start anew for every retry and waiter promotion. Only the
@@ -4026,6 +4027,7 @@ async fn handle_select_worker_request_inner(
                     }),
                     asks_again,
                     held_for_others: steered_off_holds.clone(),
+                    silent: Arc::clone(&silent),
                     full_lanes: project_holds
                         .iter()
                         .filter(|(_, cause)| matches!(cause, ProjectExclusion::LanesFull(_)))
